@@ -38,8 +38,9 @@ import { startGeminationHttpServer } from "./http-server.ts";
 import { acquireInstanceLock, readInstanceLock } from "./lock.ts";
 import {
   detectLocalClients,
-  isLocalMcpClientId,
+  localMcpClientIds,
   registerLocalClient,
+  resolveLocalMcpClientId,
   unregisterLocalClient,
 } from "./mcp-clients.ts";
 import { installOmpIntegration, uninstallOmpIntegration } from "./omp-integration.ts";
@@ -276,8 +277,8 @@ Usage:
 Commands:
   gui           Launch Gemination Studio desktop/web GUI (workbench + Chrome login + tunnel control)
   up            One-click start: interactive tunnel/workspace picker, auto-init, probe, dashboard & copy URL
-  stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Claude, Cursor)
-  connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | claude-desktop | cursor | omp | remove | snippet)
+  stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
+  connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | agy | omp | claude-desktop | cursor | status | snippet | remove)
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -1627,20 +1628,20 @@ function runConnectCommand(parsed: ParsedArgs): void {
     console.log("");
     console.log("등록 예시:");
     console.log("  bun run connect gemini-cli       # 한국 리전 Google 계정 로그인 Gemini CLI");
+    console.log("  bun run connect agy              # Google Antigravity (설정 후 앱 재시작)");
+    console.log("  bun run connect omp              # Oh My Pi (omp) — mcp__gemination__* 도구 + gemination 서브에이전트");
     console.log("  bun run connect claude-desktop   # Claude Desktop");
     console.log("  bun run connect cursor           # Cursor IDE");
-    console.log("  bun run connect omp              # Oh My Pi (omp) — mcp__gemination__* 도구 + gemination 서브에이전트");
     console.log("");
-    console.log("기타 MCP 클라이언트(VS Code / Antigravity 등)용 JSON:");
-    console.log(snippetJson.trimEnd());
+    console.log("기타 MCP 클라이언트(VS Code 등)용 JSON:");
     return;
   }
 
   if (arg0 === "remove" || parsed.subArgs.includes("--remove")) {
-    const target = arg0 === "remove" ? arg1 : arg0;
-    if (!isLocalMcpClientId(target)) {
+    const target = resolveLocalMcpClientId(arg0 === "remove" ? arg1 : arg0);
+    if (!target) {
       throw new Error(
-        `지원하지 않는 클라이언트입니다: ${target ?? "(none)"} (gemini-cli | claude-desktop | cursor | omp)`,
+        `지원하지 않는 클라이언트입니다: ${(arg0 === "remove" ? arg1 : arg0) ?? "(none)"} (${localMcpClientIds().join(" | ")})`,
       );
     }
     const res = unregisterLocalClient(target);
@@ -1661,9 +1662,10 @@ function runConnectCommand(parsed: ParsedArgs): void {
     return;
   }
 
-  if (!isLocalMcpClientId(arg0)) {
+  const target = resolveLocalMcpClientId(arg0);
+  if (!target) {
     throw new Error(
-      `알 수 없는 connect 대상 "${arg0}". status, snippet, gemini-cli, claude-desktop, cursor, omp, remove 중 하나를 사용하세요.`,
+      `알 수 없는 connect 대상 "${arg0}". status, snippet, ${localMcpClientIds().join(", ")}, remove 중 하나를 사용하세요.`,
     );
   }
 
@@ -1675,14 +1677,14 @@ function runConnectCommand(parsed: ParsedArgs): void {
     saveConfig(cfg, configDir);
   }
 
-  const res = registerLocalClient(arg0, projectRoot, configDir);
-  console.log(`[완료] ${arg0}에 Gemination stdio MCP를 등록했습니다.`);
+  const res = registerLocalClient(target, projectRoot, configDir);
+  console.log(`[완료] ${target}에 Gemination stdio MCP를 등록했습니다.`);
   console.log(`  설정 파일: ${res.configPath}`);
   if (res.backupPath) {
     console.log(`  기존 백업: ${res.backupPath}`);
   }
   console.log(`  Perm Roots: ${loadConfig(configDir).roots.join(", ")}`);
-  if (arg0 === "gemini-cli") {
+  if (target === "gemini-cli") {
     console.log("");
     console.log("다음 단계:");
     if (!Bun.which("gemini")) {
@@ -1693,7 +1695,7 @@ function runConnectCommand(parsed: ParsedArgs): void {
     }
     console.log("  3. Gemini CLI 안에서 `/mcp` 입력해 `gemination` 도구 12종 연결 확인");
   }
-  if (arg0 === "omp") {
+  if (target === "omp") {
     const omp = installOmpIntegration();
     console.log(`  서브에이전트: ${omp.agentPath}`);
     if (omp.agentBackupPath) console.log(`  기존 백업: ${omp.agentBackupPath}`);
@@ -1704,6 +1706,13 @@ function runConnectCommand(parsed: ParsedArgs): void {
     console.log("  1. omp 세션에서 /mcp reload → `mcp__gemination__*` 도구 12종 노출 확인");
     console.log('  2. task 도구에 agent: "gemination" 지정 → 감사·격리된 도구 표면으로 호스트 작업 위임');
     console.log("  3. 지침: skill://agents/gemination (superkit 워크플로와 조합 방법 포함)");
+  }
+  if (target === "antigravity") {
+    console.log("");
+    console.log("다음 단계:");
+    console.log("  1. Antigravity를 완전히 종료했다가 다시 실행 (MCP 설정은 앱 시작 시 읽는다)");
+    console.log("  2. 채팅에서 gemination 도구 12종이 보이는지 확인");
+    console.log("  3. 안 보이면 Antigravity 설정의 MCP 목록에서 gemination 항목을 확인");
   }
 }
 

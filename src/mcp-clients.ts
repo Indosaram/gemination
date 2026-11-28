@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export type LocalMcpClientId = "gemini-cli" | "claude-desktop" | "cursor" | "omp";
+export type LocalMcpClientId = "gemini-cli" | "claude-desktop" | "cursor" | "omp" | "antigravity";
 
 export interface StdioServerEntry {
   command: string;
@@ -29,10 +29,32 @@ export interface ClientPathOptions {
   overridePath?: string;
 }
 
-const VALID_CLIENT_IDS: readonly LocalMcpClientId[] = ["gemini-cli", "claude-desktop", "cursor", "omp"];
+const VALID_CLIENT_IDS: readonly LocalMcpClientId[] = [
+  "gemini-cli",
+  "claude-desktop",
+  "cursor",
+  "omp",
+  "antigravity",
+];
+
+/** `agy` is what the Antigravity CLI and its users call the app; both spellings register the same file. */
+const CLIENT_ALIASES: Readonly<Record<string, LocalMcpClientId>> = { agy: "antigravity" };
 
 export function isLocalMcpClientId(value: unknown): value is LocalMcpClientId {
   return typeof value === "string" && (VALID_CLIENT_IDS as readonly string[]).includes(value);
+}
+
+/** Resolve a user-typed client name (including `agy`) to a canonical client id. */
+export function resolveLocalMcpClientId(value: unknown): LocalMcpClientId | null {
+  if (typeof value !== "string") return null;
+  const name = value.trim().toLowerCase();
+  const aliased = CLIENT_ALIASES[name];
+  if (aliased) return aliased;
+  return isLocalMcpClientId(name) ? name : null;
+}
+
+export function localMcpClientIds(): readonly LocalMcpClientId[] {
+  return VALID_CLIENT_IDS;
 }
 
 export function buildStdioServerEntry(
@@ -83,6 +105,10 @@ export function getClientConfigPath(
         ? join(configRoot, "profiles", profile, "agent", "mcp.json")
         : join(configRoot, "agent", "mcp.json");
     }
+    case "antigravity":
+      // The Antigravity language server reads the shared Gemini config root, not
+      // ~/.gemini/antigravity/mcp_config.json (verified against 2.36.0: that file is never opened).
+      return join(env.GEMINI_CONFIG_DIR?.trim() || join(home, ".gemini"), "config", "mcp_config.json");
   }
 }
 
@@ -96,6 +122,8 @@ function getClientLabel(clientId: LocalMcpClientId): string {
       return "Cursor";
     case "omp":
       return "Oh My Pi (omp)";
+    case "antigravity":
+      return "Google Antigravity (agy)";
   }
 }
 

@@ -829,7 +829,9 @@
           showToast(
             c.id === "gemini-cli"
               ? "Gemini CLI 등록 완료! 터미널에서 `gemini` 실행 후 `/mcp`로 연결하세요."
-              : `${c.label}에 Gemination stdio MCP를 등록했습니다.`,
+              : c.id === "antigravity"
+                ? "Antigravity 등록 완료! 앱을 완전히 종료했다가 다시 실행해야 도구가 나타납니다."
+                : `${c.label}에 Gemination stdio MCP를 등록했습니다.`,
           );
           await refresh();
         } catch (err) {

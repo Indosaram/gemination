@@ -10,6 +10,7 @@ import {
   detectLocalClients,
   getClientConfigPath,
   registerLocalClient,
+  resolveLocalMcpClientId,
   unregisterLocalClient,
 } from "../src/mcp-clients.ts";
 import { OAuthServer } from "../src/oauth.ts";
@@ -31,7 +32,7 @@ afterEach(() => {
 });
 
 describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
-  test("resolves OS-specific config paths for gemini-cli, claude-desktop, cursor, and omp", () => {
+  test("resolves OS-specific config paths for gemini-cli, claude-desktop, cursor, omp, and antigravity", () => {
     expect(getClientConfigPath("gemini-cli", { homeDir: "/home/alice", platform: "linux" })).toBe(
       join("/home/alice", ".gemini", "settings.json"),
     );
@@ -72,6 +73,26 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
         env: { PI_CONFIG_DIR: "/srv/omp-config" },
       }),
     ).toBe(join("/srv/omp-config", "agent", "mcp.json"));
+    expect(getClientConfigPath("antigravity", { homeDir: "/Users/alice", platform: "darwin", env: {} })).toBe(
+      join("/Users/alice", ".gemini", "config", "mcp_config.json"),
+    );
+    expect(
+      getClientConfigPath("antigravity", {
+        homeDir: "/home/alice",
+        platform: "linux",
+        env: { GEMINI_CONFIG_DIR: "/srv/gemini" },
+      }),
+    ).toBe(join("/srv/gemini", "config", "mcp_config.json"));
+  });
+
+  test("accepts agy as the Antigravity client name and rejects unknown names", () => {
+    expect(resolveLocalMcpClientId("agy")).toBe("antigravity");
+    expect(resolveLocalMcpClientId(" AGY ")).toBe("antigravity");
+    expect(resolveLocalMcpClientId("antigravity")).toBe("antigravity");
+    expect(resolveLocalMcpClientId("omp")).toBe("omp");
+    expect(resolveLocalMcpClientId("gemini-cli")).toBe("gemini-cli");
+    expect(resolveLocalMcpClientId("vscode")).toBeNull();
+    expect(resolveLocalMcpClientId(undefined)).toBeNull();
   });
 
   test("registerLocalClient preserves existing keys & sibling servers, backs up existing config, and unregisters cleanly", () => {
@@ -207,6 +228,45 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
 
     expect(unregisterLocalClient("omp", { overridePath: ompConfig }).removed).toBe(true);
     const after = JSON.parse(readFileSync(ompConfig, "utf8")) as { mcpServers: Record<string, unknown> };
+    expect(after.mcpServers.gemination).toBeUndefined();
+    expect(after.mcpServers.rea).toBeDefined();
+  });
+
+  test("registers Antigravity through its shared Gemini config and leaves its other servers alone", () => {
+    const dir = makeTempDir("gemination-agy-client-");
+    const agyConfig = join(dir, "config", "mcp_config.json");
+    mkdirSync(join(dir, "config"), { recursive: true });
+    writeFileSync(
+      agyConfig,
+      JSON.stringify({ mcpServers: { rea: { command: "/usr/local/bin/rea-mcp", args: [] } } }),
+      "utf8",
+    );
+
+    // The owner-facing name is `agy`; it resolves to the same file as `antigravity`.
+    expect(resolveLocalMcpClientId("agy")).toBe("antigravity");
+    const reg = registerLocalClient("antigravity", process.cwd(), dir, {
+      overridePath: agyConfig,
+      bunPath: "/custom/bun",
+    });
+    expect(reg.configPath).toBe(agyConfig);
+
+    const written = JSON.parse(readFileSync(agyConfig, "utf8")) as {
+      mcpServers: Record<string, { type?: string; command?: string; args?: string[] }>;
+    };
+    expect(written.mcpServers.gemination?.command).toBe("/custom/bun");
+    expect(written.mcpServers.gemination?.args).toContain("stdio");
+    expect(written.mcpServers.rea?.command).toBe("/usr/local/bin/rea-mcp");
+
+    const detected = detectLocalClients(process.cwd(), dir, {
+      bunPath: "/custom/bun",
+      overrides: { antigravity: agyConfig },
+    });
+    const agyStatus = detected.clients.find((c) => c.id === "antigravity");
+    expect(agyStatus?.registered).toBe(true);
+    expect(agyStatus?.upToDate).toBe(true);
+
+    expect(unregisterLocalClient("antigravity", { overridePath: agyConfig }).removed).toBe(true);
+    const after = JSON.parse(readFileSync(agyConfig, "utf8")) as { mcpServers: Record<string, unknown> };
     expect(after.mcpServers.gemination).toBeUndefined();
     expect(after.mcpServers.rea).toBeDefined();
   });

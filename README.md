@@ -193,9 +193,10 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 ```sh
 bun run gui                                       # Gemination Studio GUI + 로컬 MCP 1클릭 연동 + Chrome 로그인
 bun run connect gemini-cli                        # 한국 리전용 Gemini CLI stdio MCP 자동 등록 (터널 불필요)
+bun run connect agy                               # Google Antigravity stdio MCP 자동 등록 (~/.gemini/config/mcp_config.json, 재시작 필요)
+bun run connect omp                               # Oh My Pi (omp) stdio MCP 자동 등록 (~/.omp/agent/mcp.json)
 bun run connect claude-desktop                    # Claude Desktop stdio MCP 자동 등록
 bun run connect cursor                            # Cursor stdio MCP 자동 등록
-bun run connect omp                               # Oh My Pi (omp) stdio MCP 자동 등록 (~/.omp/agent/mcp.json)
 bun run stdio                                     # MCP stdio 서버 직접 실행 (JSON-RPC over stdin/stdout)
 bun run up                                        # 터널 선택창 + 자동 초기화 + Studio UI 안내 + URL 복사
 bun run setup                                     # 작업 폴더(Finder 선택)·보안 모드·기본 터널 마법사
@@ -269,6 +270,25 @@ bun run connect status     # omp: 등록됨 (최신) 확인
 - omp 설정 위치는 `PI_CODING_AGENT_DIR` → `PI_CONFIG_DIR`/`OMP_PROFILE` 순서로 따릅니다. 스킬은 항상 `~/.agents/skills/`(omp `agents` provider가 스캔하는 루트)에 설치됩니다.
 - superkit과의 조합: 계획·워크플로(`/super`, `/super-plan`, `/super-run`, `/super-loop`, `/super-graph`, `/super-research`, `/superstack`)는 superkit이, 호스트 실행은 gemination이 맡습니다. 계획은 메인 스레드에 두고 호스트 슬라이스만 `gemination` 서브에이전트로 보냅니다.
 - 등록되는 bun 경로는 PATH의 `bun`(예: `/opt/homebrew/bin/bun`)이라 brew 업그레이드 후에도 유지됩니다.
+
+---
+
+## Google Antigravity (agy) 연동
+
+`bun run connect agy` (또는 `connect antigravity`) 한 번으로 stdio MCP가 등록됩니다.
+
+| 항목 | 값 |
+| --- | --- |
+| 설정 파일 | `~/.gemini/config/mcp_config.json` (`mcpServers.gemination`) |
+| 읽는 시점 | **앱 시작 시** — 등록 후 Antigravity를 완전히 종료했다가 다시 실행해야 도구가 나타납니다 |
+| 확인 | 채팅에서 gemination 도구 12종(`local_info`, `read_file`, `run_command`, `git_inspect` 등) 노출 |
+
+주의할 점:
+
+- Antigravity 2.36.0의 언어 서버가 실제로 읽는 파일은 위 경로 하나입니다. `~/.gemini/antigravity/mcp_config.json`은 이 버전에서 열리지 않으므로 그쪽에 쓰면 등록해도 도구가 뜨지 않습니다.
+- 이 파일은 다른 MCP 서버(예: `rea`)와 공유됩니다. 등록은 `gemination` 키만 추가·교체하고 나머지 서버와 최상위 키는 그대로 둡니다. 기존 파일은 `mcp_config.json.gemination.bak`로 백업됩니다.
+- 해제: `bun run connect remove agy` — `gemination` 키만 지우고 다른 서버는 유지합니다.
+- Gemini CLI(`connect gemini-cli`)는 개인 Google 계정 경로가 폐지되어 "migrate to Antigravity" 안내만 나오는 경우가 있습니다. 그때는 `agy`를 쓰세요.
 
 ---
 
