@@ -32,7 +32,8 @@ Bun Listener 2 — Loopback-Only Studio UI Server (127.0.0.1:3848, src/dashboard
    ├─ Zero CORS headers; POST mutations gated by `X-Gemination-Local-Token` CSRF token + Origin check
    └─ Controls TunnelController, Local MCP Clients (`src/mcp-clients.ts`), Context Pack (`/_local/context-pack`), OAuth PIN/Revoke, Workspace Roots + native folder picker, Secret-Shielded File/Git Explorer, Chrome Login Launcher (`src/browser-launcher.ts`)
 
-Local MCP Clients (Gemini CLI / Claude Desktop / Cursor — zero region lock / zero tunnel)
+Local MCP Clients (Gemini CLI / Claude Desktop / Cursor / Oh My Pi — zero region lock / zero tunnel)
+   └─ omp also receives a task agent (`~/.omp/agent/agents/gemination.md`) and skill (`~/.agents/skills/gemination/SKILL.md`) via `src/omp-integration.ts`
    ▼ JSON-RPC over stdin/stdout (`bun run src/cli.ts stdio`)
 StdioServerTransport (`src/cli.ts`)
    └─ Shares identical `createGeminationMcpServer` (`src/tools.ts`, Path Jail, Secret Shield, ProcessManager, AuditLogger)

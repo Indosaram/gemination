@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
-  test("resolves OS-specific config paths for gemini-cli, claude-desktop, and cursor", () => {
+  test("resolves OS-specific config paths for gemini-cli, claude-desktop, cursor, and omp", () => {
     expect(getClientConfigPath("gemini-cli", { homeDir: "/home/alice", platform: "linux" })).toBe(
       join("/home/alice", ".gemini", "settings.json"),
     );
@@ -48,6 +48,30 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
     expect(getClientConfigPath("cursor", { homeDir: "/home/alice", platform: "linux" })).toBe(
       join("/home/alice", ".cursor", "mcp.json"),
     );
+    expect(getClientConfigPath("omp", { homeDir: "/home/alice", platform: "linux", env: {} })).toBe(
+      join("/home/alice", ".omp", "agent", "mcp.json"),
+    );
+    expect(
+      getClientConfigPath("omp", {
+        homeDir: "/home/alice",
+        platform: "linux",
+        env: { PI_CODING_AGENT_DIR: "/srv/omp-agent" },
+      }),
+    ).toBe(join("/srv/omp-agent", "mcp.json"));
+    expect(
+      getClientConfigPath("omp", {
+        homeDir: "/home/alice",
+        platform: "linux",
+        env: { OMP_PROFILE: "work" },
+      }),
+    ).toBe(join("/home/alice", ".omp", "profiles", "work", "agent", "mcp.json"));
+    expect(
+      getClientConfigPath("omp", {
+        homeDir: "/home/alice",
+        platform: "linux",
+        env: { PI_CONFIG_DIR: "/srv/omp-config" },
+      }),
+    ).toBe(join("/srv/omp-config", "agent", "mcp.json"));
   });
 
   test("registerLocalClient preserves existing keys & sibling servers, backs up existing config, and unregisters cleanly", () => {
@@ -149,6 +173,42 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
     );
     expect(statusRes.exitCode).toBe(0);
     expect(Buffer.from(statusRes.stdout).toString("utf8")).toContain("gemini-cli");
+  });
+  test("registerLocalClient writes an explicit stdio transport for omp and keeps sibling servers", () => {
+    const dir = makeTempDir("gemination-omp-client-");
+    const ompConfig = join(dir, "agent", "mcp.json");
+    mkdirSync(join(dir, "agent"), { recursive: true });
+    writeFileSync(
+      ompConfig,
+      JSON.stringify({ mcpServers: { rea: { type: "stdio", command: "npx", args: ["-y", "rea"] } } }),
+      "utf8",
+    );
+
+    const reg = registerLocalClient("omp", process.cwd(), dir, {
+      overridePath: ompConfig,
+      bunPath: "/custom/bun",
+    });
+    const written = JSON.parse(readFileSync(ompConfig, "utf8")) as {
+      mcpServers: Record<string, { type?: string; command?: string; args?: string[] }>;
+    };
+    expect(written.mcpServers.gemination?.type).toBe("stdio");
+    expect(written.mcpServers.gemination?.command).toBe("/custom/bun");
+    expect(written.mcpServers.gemination?.args).toContain("stdio");
+    expect(written.mcpServers.rea?.command).toBe("npx");
+    expect(reg.configPath).toBe(ompConfig);
+
+    const detected = detectLocalClients(process.cwd(), dir, {
+      bunPath: "/custom/bun",
+      overrides: { omp: ompConfig },
+    });
+    const ompStatus = detected.clients.find((c) => c.id === "omp");
+    expect(ompStatus?.registered).toBe(true);
+    expect(ompStatus?.upToDate).toBe(true);
+
+    expect(unregisterLocalClient("omp", { overridePath: ompConfig }).removed).toBe(true);
+    const after = JSON.parse(readFileSync(ompConfig, "utf8")) as { mcpServers: Record<string, unknown> };
+    expect(after.mcpServers.gemination).toBeUndefined();
+    expect(after.mcpServers.rea).toBeDefined();
   });
 });
 

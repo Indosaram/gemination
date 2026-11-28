@@ -26,6 +26,7 @@ import {
   registerLocalClient,
   unregisterLocalClient,
 } from "./mcp-clients.ts";
+import { installOmpIntegration, uninstallOmpIntegration } from "./omp-integration.ts";
 import type { OAuthServer } from "./oauth.ts";
 import { getPlatformUiMeta, killProcessGracefully } from "./platform.ts";
 import type { KeepAwakeController } from "./power.ts";
@@ -802,9 +803,11 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           persistConfig();
           try {
             const res = registerLocalClient(body.client, projectRoot, options.configDir);
+            const omp = body.client === "omp" ? installOmpIntegration() : undefined;
             return localJson({
               ok: true,
               ...res,
+              ...(omp ? { omp } : {}),
               localClients: detectLocalClients(projectRoot, options.configDir),
             });
           } catch (err) {
@@ -825,9 +828,11 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           }
           try {
             const res = unregisterLocalClient(body.client);
+            const omp = body.client === "omp" ? uninstallOmpIntegration() : undefined;
             return localJson({
               ok: true,
               ...res,
+              ...(omp ? { omp } : {}),
               localClients: detectLocalClients(projectRoot, options.configDir),
             });
           } catch (err) {

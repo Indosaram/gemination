@@ -16,7 +16,7 @@ Google의 현재 정책상 **`gemini.google.com` 웹 채팅의 '맞춤 앱(Custo
 Gemination `v0.2.0`은 이를 **공식 경로로 완전 해결**하기 위해 아래 두 가지를 기본 제공합니다:
 
 1. **한국 리전 즉시 연동 — `stdio` MCP + 1클릭 클라이언트 등록 (`bun run connect`)**:
-   - 외부 HTTPS 터널(Tailscale/Cloudflare)이나 웹 '맞춤 앱' 설정 없이 로컬 **Gemini CLI (`@google/gemini-cli`)**, **Claude Desktop**, **Cursor**, VS Code / Antigravity 등에 바로 연동됩니다.
+   - 외부 HTTPS 터널(Tailscale/Cloudflare)이나 웹 '맞춤 앱' 설정 없이 로컬 **Gemini CLI (`@google/gemini-cli`)**, **Claude Desktop**, **Cursor**, **Oh My Pi (omp)**, VS Code / Antigravity 등에 바로 연동됩니다.
    - 특히 Google 공식 **Gemini CLI**는 **한국 개인 Google 계정 로그인**으로 12개 로컬 MCP 도구를 리전 제한 없이 즉시 사용할 수 있습니다.
    ```sh
    npm install -g @google/gemini-cli   # (미설치 시)
@@ -187,6 +187,7 @@ bun run gui                                       # Gemination Studio GUI + 로�
 bun run connect gemini-cli                        # 한국 리전용 Gemini CLI stdio MCP 자동 등록 (터널 불필요)
 bun run connect claude-desktop                    # Claude Desktop stdio MCP 자동 등록
 bun run connect cursor                            # Cursor stdio MCP 자동 등록
+bun run connect omp                               # Oh My Pi (omp) stdio MCP 자동 등록 (~/.omp/agent/mcp.json)
 bun run stdio                                     # MCP stdio 서버 직접 실행 (JSON-RPC over stdin/stdout)
 bun run up                                        # 터널 선택창 + 자동 초기화 + Studio UI 안내 + URL 복사
 bun run setup                                     # 작업 폴더(Finder 선택)·보안 모드·기본 터널 마법사
@@ -209,6 +210,30 @@ bun run typecheck && bun test tests               # 타입체크 및 테스트
 ```
 
 자세한 아키텍처와 UI 설계는 [docs/architecture.md](docs/architecture.md) 및 [docs/design.md](docs/design.md)를 참고하세요.
+
+---
+
+## Oh My Pi (omp) 서브에이전트 연동
+
+`bun run connect omp` 한 번으로 세 가지가 함께 등록됩니다 (전부 `managed-by: gemination connect omp` 마커가 붙어 있어 `bun run connect remove omp`가 자기 파일만 지웁니다):
+
+| 대상 | 경로 | 역할 |
+| --- | --- | --- |
+| MCP 서버 | `~/.omp/agent/mcp.json` (`mcpServers.gemination`, `type: "stdio"`) | `mcp__gemination__*` 도구 12종 |
+| 서브에이전트 | `~/.omp/agent/agents/gemination.md` | `agent: "gemination"`으로 호스트 작업 위임 (읽기 도구 + MCP만, 자체 spawn 없음) |
+| 지침 카테고리 | `~/.agents/skills/gemination/SKILL.md` | `skill://gemination` / `/skill:gemination` — 도구 계약, 위임 형식, omp-superkit 조합, 모델 프롬프트 register |
+
+동작 확인:
+
+```sh
+bun run connect omp        # 등록 (기존 mcp.json은 .gemination.bak로 백업)
+bun run connect status     # omp: 등록됨 (최신) 확인
+# omp 세션에서 /mcp reload → mcp__gemination__* 노출, task 도구에 agent: "gemination"
+```
+
+- omp 설정 위치는 `PI_CODING_AGENT_DIR` → `PI_CONFIG_DIR`/`OMP_PROFILE` 순서로 따릅니다. 스킬은 항상 `~/.agents/skills/`(omp `agents` provider가 스캔하는 루트)에 설치됩니다.
+- superkit과의 조합: 계획·워크플로(`/super`, `/super-plan`, `/super-run`, `/super-loop`, `/super-graph`, `/super-research`, `/superstack`)는 superkit이, 호스트 실행은 gemination이 맡습니다. 계획은 메인 스레드에 두고 호스트 슬라이스만 `gemination` 서브에이전트로 보냅니다.
+- 등록되는 bun 경로는 PATH의 `bun`(예: `/opt/homebrew/bin/bun`)이라 brew 업그레이드 후에도 유지됩니다.
 
 ---
 

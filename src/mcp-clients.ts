@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export type LocalMcpClientId = "gemini-cli" | "claude-desktop" | "cursor";
+export type LocalMcpClientId = "gemini-cli" | "claude-desktop" | "cursor" | "omp";
 
 export interface StdioServerEntry {
   command: string;
@@ -29,7 +29,7 @@ export interface ClientPathOptions {
   overridePath?: string;
 }
 
-const VALID_CLIENT_IDS: readonly LocalMcpClientId[] = ["gemini-cli", "claude-desktop", "cursor"];
+const VALID_CLIENT_IDS: readonly LocalMcpClientId[] = ["gemini-cli", "claude-desktop", "cursor", "omp"];
 
 export function isLocalMcpClientId(value: unknown): value is LocalMcpClientId {
   return typeof value === "string" && (VALID_CLIENT_IDS as readonly string[]).includes(value);
@@ -40,7 +40,8 @@ export function buildStdioServerEntry(
   configDir: string,
   options?: { bunPath?: string },
 ): StdioServerEntry {
-  const bunPath = options?.bunPath?.trim() || process.execPath;
+  // A PATH-resolved bun survives a brew upgrade; process.execPath can be a version-pinned Cellar path.
+  const bunPath = options?.bunPath?.trim() || Bun.which("bun") || process.execPath;
   const cliEntry = join(resolve(projectRoot), "src", "cli.ts");
   return {
     command: bunPath,
@@ -73,6 +74,15 @@ export function getClientConfigPath(
       return join(env.XDG_CONFIG_HOME?.trim() || join(home, ".config"), "Claude", "claude_desktop_config.json");
     case "cursor":
       return join(home, ".cursor", "mcp.json");
+    case "omp": {
+      const explicitAgentDir = env.PI_CODING_AGENT_DIR?.trim();
+      if (explicitAgentDir) return join(explicitAgentDir, "mcp.json");
+      const configRoot = env.PI_CONFIG_DIR?.trim() || join(home, ".omp");
+      const profile = (env.OMP_PROFILE ?? env.PI_PROFILE)?.trim();
+      return profile
+        ? join(configRoot, "profiles", profile, "agent", "mcp.json")
+        : join(configRoot, "agent", "mcp.json");
+    }
   }
 }
 
@@ -84,11 +94,24 @@ function getClientLabel(clientId: LocalMcpClientId): string {
       return "Claude Desktop";
     case "cursor":
       return "Cursor";
+    case "omp":
+      return "Oh My Pi (omp)";
   }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// OMP distinguishes transports explicitly; the other clients infer stdio from a command entry.
+function buildClientServerEntry(
+  clientId: LocalMcpClientId,
+  entry: StdioServerEntry,
+): Record<string, unknown> {
+  if (clientId === "omp") {
+    return { type: "stdio", command: entry.command, args: entry.args };
+  }
+  return { command: entry.command, args: entry.args };
 }
 
 function entriesEqual(a: unknown, b: StdioServerEntry): boolean {
@@ -216,7 +239,7 @@ export function registerLocalClient(
 
   rootObj.mcpServers = {
     ...(isPlainRecord(existingServers) ? existingServers : {}),
-    gemination: entry,
+    gemination: buildClientServerEntry(clientId, entry),
   };
 
   writeJsonAtomic(configPath, rootObj);
