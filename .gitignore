@@ -15,3 +15,5 @@ browser-profile/
 ui-window-profile/
 gemination.lock
 undefined/
+crates/rotation-core/bin/
+crates/rotation-core/target/
