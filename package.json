@@ -48,6 +48,9 @@
     "credentials": "bun run src/cli.ts credentials",
     "revoke": "bun run src/cli.ts revoke",
     "typecheck": "bunx tsc --noEmit",
+    "core:build": "bun run scripts/build-rotation-core.ts",
+    "core:test": "cargo test --manifest-path crates/rotation-core/Cargo.toml",
+    "core:bench": "cargo run --release --manifest-path crates/rotation-core/Cargo.toml --bin rotation-core-bench",
     "test": "bun test tests"
   },
   "dependencies": {

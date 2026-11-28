@@ -1,0 +1,996 @@
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  atomicWriteFile,
+  defaultConfig,
+  ensureDirSecure,
+  getConfigDir,
+  loadConfig,
+  PROFILE_NAME_RE,
+  saveConfig,
+} from "./config.ts";
+import {
+  type BrowserKind,
+  discoverBrowserProfiles,
+  type DiscoveredProfile,
+  getBrowserDriver,
+  type OpenResult,
+} from "./browser-driver.ts";
+import { getRotationCore, type RotationCoreClient } from "./rotation-client.ts";
+
+/**
+ * Multi-account registry, rotation policy, and quota-recovery polling for Gemini Web accounts.
+ *
+ * One Google account = one config profile directory (`<base>/profiles/<name>`) = one browser profile
+ * binding (a Chromium `--user-data-dir` or an existing browser profile the user already signed in
+ * to). The base config directory itself is the implicit `default` account, so a single-account
+ * install keeps working unchanged.
+ *
+ * Persistence lives here (JSON at 0600, no credentials); the hot paths — selection, cooldown math,
+ * failure classification, status snapshot, work-context merge — run in the Rust `rotation-core`
+ * sidecar so there is exactly one implementation of the policy.
+ */
+
+export const ACCOUNTS_FILENAME = "accounts.json";
+export const WORK_CONTEXT_FILENAME = "work-contexts.json";
+export const DEFAULT_ACCOUNT = "default";
+export const ACCOUNTS_FILE_VERSION = 1;
+
+export const DEFAULT_ROTATION_POLL_INTERVAL_MS = 60_000;
+export const DEFAULT_ROTATION_POLL_MAX_INTERVAL_MS = 900_000;
+export const DEFAULT_ROTATION_WAIT_MAX_MS = 600_000;
+
+export type FailureSignal =
+  | "quota_exceeded"
+  | "rate_limited"
+  | "login_expired"
+  | "blocked"
+  | "unknown";
+
+export type CooldownSource = "retry-after" | "backoff";
+
+export type LoginState = "unknown" | "profile-present" | "signed-in-hint" | "reauth-required";
+
+export interface AccountRecord {
+  lastSuccessAt?: number;
+  lastFailureAt?: number;
+  lastFailureSignal?: FailureSignal;
+  consecutiveFailures: number;
+  cooldownUntil?: number;
+  cooldownSource?: CooldownSource;
+  requiresReauth?: boolean;
+  browser?: BrowserKind;
+  profileRef?: string;
+  profileLabel?: string;
+  loginState?: LoginState;
+}
+
+export interface RotationPolicy {
+  pollIntervalMs: number;
+  pollMaxIntervalMs: number;
+  waitMaxMs: number;
+}
+
+export interface AccountsFile {
+  version: typeof ACCOUNTS_FILE_VERSION;
+  rotationEnabled: boolean;
+  active: string | null;
+  order: string[];
+  accounts: Record<string, AccountRecord>;
+  policy: RotationPolicy;
+}
+
+export interface AccountStatus {
+  name: string;
+  configDir: string;
+  browserProfileDir: string;
+  browserProfileInitialized: boolean;
+  active: boolean;
+  selected: boolean;
+  available: boolean;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  lastFailureSignal: FailureSignal | null;
+  consecutiveFailures: number;
+  cooldownUntil: string | null;
+  cooldownSource: CooldownSource | null;
+  cooldownRemainingMs: number;
+  requiresReauth: boolean;
+  browser?: BrowserKind;
+  profileRef?: string;
+  profileLabel?: string;
+  loginState?: LoginState;
+}
+
+export type RotationState = "ready" | "waiting_for_quota" | "no-accounts";
+
+export interface AccountsSnapshot {
+  baseDir: string;
+  profilesRoot: string;
+  rotationEnabled: boolean;
+  state: RotationState;
+  active: string | null;
+  selected: string | null;
+  selectionReason: "no-accounts" | "active" | "rotated" | "all-cooling";
+  nextRetryAt: string | null;
+  policy: RotationPolicy;
+  accounts: AccountStatus[];
+}
+
+export const COOLDOWN_POLICY: Record<FailureSignal, { baseMs: number; capMs: number }> = {
+  quota_exceeded: { baseMs: 30 * 60_000, capMs: 6 * 3_600_000 },
+  rate_limited: { baseMs: 60_000, capMs: 30 * 60_000 },
+  login_expired: { baseMs: 12 * 3_600_000, capMs: 24 * 3_600_000 },
+  blocked: { baseMs: 15 * 60_000, capMs: 2 * 3_600_000 },
+  unknown: { baseMs: 5 * 60_000, capMs: 60 * 60_000 },
+};
+
+const SIGNAL_LABELS: Record<FailureSignal, string> = {
+  quota_exceeded: "한도/쿼터 초과",
+  rate_limited: "요청 제한(429)",
+  login_expired: "로그인 만료",
+  blocked: "차단/캡차",
+  unknown: "알 수 없음",
+};
+
+export function getSignalLabel(signal: FailureSignal): string {
+  return SIGNAL_LABELS[signal];
+}
+
+export function isValidAccountName(name: string): boolean {
+  const trimmed = name.trim();
+  return PROFILE_NAME_RE.test(trimmed) && !trimmed.includes("..");
+}
+
+/** Base config directory that owns `profiles/`, resolved from either the base dir or a profile dir. */
+export function getAccountsBaseDir(configDir?: string): string {
+  const dir = configDir?.trim() ? resolve(configDir) : getConfigDir();
+  return basename(dirname(dir)) === "profiles" ? dirname(dirname(dir)) : dir;
+}
+
+export function getProfilesRoot(baseDir: string): string {
+  return join(baseDir, "profiles");
+}
+
+export function getAccountConfigDir(baseDir: string, name: string): string {
+  return name === DEFAULT_ACCOUNT ? baseDir : join(getProfilesRoot(baseDir), name);
+}
+
+export function getAccountBrowserProfileDir(baseDir: string, name: string): string {
+  return join(getAccountConfigDir(baseDir, name), "browser-profile");
+}
+
+function isBrowserProfileInitialized(profileDir: string): boolean {
+  return existsSync(join(profileDir, "Default")) || existsSync(join(profileDir, "Local State"));
+}
+
+export function getAccountsFilePath(baseDir: string): string {
+  return join(baseDir, ACCOUNTS_FILENAME);
+}
+
+export function defaultRotationPolicy(overrides: Partial<RotationPolicy> = {}): RotationPolicy {
+  return {
+    pollIntervalMs: overrides.pollIntervalMs ?? DEFAULT_ROTATION_POLL_INTERVAL_MS,
+    pollMaxIntervalMs: overrides.pollMaxIntervalMs ?? DEFAULT_ROTATION_POLL_MAX_INTERVAL_MS,
+    waitMaxMs: overrides.waitMaxMs ?? DEFAULT_ROTATION_WAIT_MAX_MS,
+  };
+}
+
+function emptyAccountsFile(): AccountsFile {
+  return {
+    version: ACCOUNTS_FILE_VERSION,
+    rotationEnabled: true,
+    active: null,
+    order: [],
+    accounts: {},
+    policy: defaultRotationPolicy(),
+  };
+}
+
+function parseSignal(value: unknown): FailureSignal | undefined {
+  return value === "quota_exceeded"
+    || value === "rate_limited"
+    || value === "login_expired"
+    || value === "blocked"
+    || value === "unknown"
+    ? value
+    : undefined;
+}
+
+function parseLoginState(value: unknown): LoginState | undefined {
+  return value === "unknown"
+    || value === "profile-present"
+    || value === "signed-in-hint"
+    || value === "reauth-required"
+    ? value
+    : undefined;
+}
+
+function parseRecord(value: unknown): AccountRecord {
+  const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const record: AccountRecord = {
+    consecutiveFailures:
+      typeof raw.consecutiveFailures === "number" && raw.consecutiveFailures >= 0
+        ? Math.floor(raw.consecutiveFailures)
+        : 0,
+  };
+  if (typeof raw.lastSuccessAt === "number") record.lastSuccessAt = raw.lastSuccessAt;
+  if (typeof raw.lastFailureAt === "number") record.lastFailureAt = raw.lastFailureAt;
+  const signal = parseSignal(raw.lastFailureSignal);
+  if (signal) record.lastFailureSignal = signal;
+  if (typeof raw.cooldownUntil === "number") record.cooldownUntil = raw.cooldownUntil;
+  if (raw.cooldownSource === "retry-after" || raw.cooldownSource === "backoff") {
+    record.cooldownSource = raw.cooldownSource;
+  }
+  if (raw.requiresReauth === true) record.requiresReauth = true;
+  if (raw.browser === "chromium" || raw.browser === "safari") record.browser = raw.browser;
+  if (typeof raw.profileRef === "string" && raw.profileRef.trim()) record.profileRef = raw.profileRef;
+  if (typeof raw.profileLabel === "string" && raw.profileLabel.trim()) record.profileLabel = raw.profileLabel;
+  const loginState = parseLoginState(raw.loginState);
+  if (loginState) record.loginState = loginState;
+  return record;
+}
+
+function parsePolicy(value: unknown): RotationPolicy {
+  const raw = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const positive = (input: unknown): number | undefined =>
+    typeof input === "number" && Number.isFinite(input) && input > 0 ? Math.floor(input) : undefined;
+  return defaultRotationPolicy({
+    pollIntervalMs: positive(raw.pollIntervalMs),
+    pollMaxIntervalMs: positive(raw.pollMaxIntervalMs),
+    waitMaxMs: positive(raw.waitMaxMs),
+  });
+}
+
+/** Tolerant reader: a missing or corrupt registry degrades to defaults, never throws. */
+export function readAccountsFile(baseDir: string): AccountsFile {
+  const path = getAccountsFilePath(baseDir);
+  if (!existsSync(path)) return emptyAccountsFile();
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    const file = emptyAccountsFile();
+    file.rotationEnabled = raw.rotationEnabled !== false;
+    file.active = typeof raw.active === "string" && isValidAccountName(raw.active) ? raw.active : null;
+    file.order = Array.isArray(raw.order)
+      ? raw.order.filter((item): item is string => typeof item === "string" && isValidAccountName(item))
+      : [];
+    file.policy = parsePolicy(raw.policy);
+    if (raw.accounts && typeof raw.accounts === "object") {
+      for (const [name, value] of Object.entries(raw.accounts as Record<string, unknown>)) {
+        if (!isValidAccountName(name)) continue;
+        file.accounts[name] = parseRecord(value);
+      }
+    }
+    return file;
+  } catch {
+    return emptyAccountsFile();
+  }
+}
+
+export function writeAccountsFile(baseDir: string, file: AccountsFile): string {
+  const path = getAccountsFilePath(baseDir);
+  atomicWriteFile(path, `${JSON.stringify(file, null, 2)}\n`, 0o600);
+  return path;
+}
+
+/** Account names present on disk: `default` first, then profile directories in sorted order. */
+export function listAccountNames(baseDir: string): string[] {
+  const profilesRoot = getProfilesRoot(baseDir);
+  const names = [DEFAULT_ACCOUNT];
+  if (!existsSync(profilesRoot)) return names;
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(profilesRoot);
+  } catch {
+    return names;
+  }
+  for (const entry of entries.sort()) {
+    if (!isValidAccountName(entry)) continue;
+    try {
+      if (!statSync(join(profilesRoot, entry)).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    names.push(entry);
+  }
+  return names;
+}
+
+/**
+ * Accounts that take part in rotation.
+ *
+ * The roster is the registered order filtered to accounts that still exist on disk, plus any
+ * profile directory nobody registered yet. A single-account install (nothing registered) keeps
+ * serving `default`, so upgrading changes nothing. `default` stays in the roster once registered,
+ * which is why creating or attaching an account registers `default` too.
+ */
+export function getRotationRoster(baseDir: string, file: AccountsFile = readAccountsFile(baseDir)): string[] {
+  const onDisk = listAccountNames(baseDir);
+  const registered = file.order.filter((name) => onDisk.includes(name));
+  if (registered.length === 0) return onDisk;
+  const roster = [...registered];
+  for (const name of onDisk) {
+    // `default` only rotates when it is registered; it is always on disk.
+    if (name === DEFAULT_ACCOUNT || roster.includes(name)) continue;
+    roster.push(name);
+  }
+  return roster;
+}
+
+function profileMetaFor(baseDir: string, names: string[]): Record<string, {
+  configDir: string;
+  browserProfileDir: string;
+  browserProfileInitialized: boolean;
+}> {
+  const meta: Record<string, { configDir: string; browserProfileDir: string; browserProfileInitialized: boolean }> = {};
+  for (const name of names) {
+    const browserProfileDir = getAccountBrowserProfileDir(baseDir, name);
+    meta[name] = {
+      configDir: getAccountConfigDir(baseDir, name),
+      browserProfileDir,
+      browserProfileInitialized: isBrowserProfileInitialized(browserProfileDir),
+    };
+  }
+  return meta;
+}
+
+/** Rust-facing view of the registry. Field names match the core's serde contract. */
+function toCoreState(file: AccountsFile): Record<string, unknown> {
+  return {
+    version: file.version,
+    rotationEnabled: file.rotationEnabled,
+    active: file.active,
+    order: file.order,
+    accounts: file.accounts,
+  };
+}
+
+/** Merge the core's updated state back into the persisted file, keeping policy and unknown fields. */
+function applyCoreState(file: AccountsFile, updated: unknown): AccountsFile {
+  const next = (updated && typeof updated === "object" ? updated : {}) as Record<string, unknown>;
+  // The core's records are authoritative: a cleared cooldown is omitted from its JSON, so merging
+  // the previous record back in would resurrect the stale cooldown.
+  const accounts: Record<string, AccountRecord> = {};
+  if (next.accounts && typeof next.accounts === "object") {
+    for (const [name, value] of Object.entries(next.accounts as Record<string, unknown>)) {
+      if (!isValidAccountName(name)) continue;
+      accounts[name] = parseRecord(value);
+    }
+  }
+  return {
+    ...file,
+    rotationEnabled: next.rotationEnabled === false ? false : true,
+    active: typeof next.active === "string" && isValidAccountName(next.active) ? next.active : null,
+    order: Array.isArray(next.order)
+      ? next.order.filter((item): item is string => typeof item === "string" && isValidAccountName(item))
+      : file.order,
+    accounts: Object.keys(accounts).length > 0 ? accounts : file.accounts,
+  };
+}
+
+function core(client?: RotationCoreClient): RotationCoreClient {
+  return client ?? getRotationCore();
+}
+
+export function buildAccountsSnapshot(
+  baseDir: string,
+  file: AccountsFile,
+  names: string[],
+  now: number,
+  client?: RotationCoreClient,
+): Promise<AccountsSnapshot> {
+  return core(client).snapshot<AccountsSnapshot>({
+    baseDir,
+    profilesRoot: getProfilesRoot(baseDir),
+    state: toCoreState(file),
+    names,
+    profiles: profileMetaFor(baseDir, names),
+    now,
+    policy: file.policy,
+  });
+}
+
+export async function getAccountsSnapshot(configDir?: string, now = Date.now()): Promise<AccountsSnapshot> {
+  const baseDir = getAccountsBaseDir(configDir);
+  const file = readAccountsFile(baseDir);
+  return buildAccountsSnapshot(baseDir, file, getRotationRoster(baseDir), now);
+}
+
+export function setRotationEnabled(baseDir: string, enabled: boolean): AccountsFile {
+  const file = readAccountsFile(baseDir);
+  file.rotationEnabled = enabled;
+  writeAccountsFile(baseDir, file);
+  return file;
+}
+
+export function setRotationPolicy(baseDir: string, patch: Partial<RotationPolicy>): AccountsFile {
+  const file = readAccountsFile(baseDir);
+  file.policy = defaultRotationPolicy({ ...file.policy, ...patch });
+  writeAccountsFile(baseDir, file);
+  return file;
+}
+
+export function activateAccount(baseDir: string, name: string): AccountsFile {
+  const names = getRotationRoster(baseDir);
+  if (!names.includes(name)) {
+    throw new Error(`Unknown account "${name}". Known accounts: ${names.join(", ")}`);
+  }
+  const file = readAccountsFile(baseDir);
+  file.active = name;
+  if (!file.order.includes(name)) file.order.push(name);
+  writeAccountsFile(baseDir, file);
+  return file;
+}
+
+/**
+ * Register an account for rotation. `default` joins the order the first time another account is
+ * added, so the account that was already in use is not silently dropped from the rotation.
+ */
+function registerAccount(file: AccountsFile, name: string): void {
+  if (file.order.length === 0 && !file.order.includes(DEFAULT_ACCOUNT)) {
+    file.order.push(DEFAULT_ACCOUNT);
+  }
+  if (!file.order.includes(name)) file.order.push(name);
+  if (!file.active) file.active = name;
+}
+
+export interface CreateAccountOptions {
+  /** Bind an existing browser profile instead of the Gemination-owned dedicated profile. */
+  profileRef?: string;
+  browser?: BrowserKind;
+  chromiumUserDataDir?: string;
+}
+
+export function createAccount(
+  baseDir: string,
+  name: string,
+  options: CreateAccountOptions = {},
+): { name: string; configDir: string; profileRef?: string } {
+  const trimmed = name.trim();
+  if (!isValidAccountName(trimmed)) {
+    throw new Error(
+      `Invalid account name "${name}". Use 1-48 alphanumeric, '.', '_', or '-' characters starting with a letter or digit.`,
+    );
+  }
+  if (trimmed === DEFAULT_ACCOUNT) {
+    throw new Error(`"${DEFAULT_ACCOUNT}" is the implicit base account and always exists.`);
+  }
+  const configDir = getAccountConfigDir(baseDir, trimmed);
+  if (existsSync(configDir)) {
+    throw new Error(`Account "${trimmed}" already exists at ${configDir}`);
+  }
+
+  let profile: (DiscoveredProfile & { browser: BrowserKind }) | undefined;
+  if (options.profileRef) {
+    const discovery = discoverBrowserProfiles({ chromiumUserDataDir: options.chromiumUserDataDir });
+    profile = discovery.profiles.find((item) => item.ref === options.profileRef);
+    if (!profile) {
+      throw new Error(
+        `Unknown browser profile "${options.profileRef}". Available: ${discovery.profiles.map((p) => p.ref).join(", ") || "(none)"}`,
+      );
+    }
+  }
+
+  ensureDirSecure(getProfilesRoot(baseDir));
+  ensureDirSecure(configDir);
+  // New accounts inherit the base workspace roots so every account serves the same work.
+  const base = loadConfig(baseDir);
+  saveConfig({ ...defaultConfig(), roots: base.roots, port: base.port }, configDir);
+
+  const file = readAccountsFile(baseDir);
+  const record: AccountRecord = { consecutiveFailures: 0 };
+  if (profile) {
+    record.browser = profile.browser;
+    record.profileRef = profile.ref;
+    record.profileLabel = profile.label;
+    record.loginState = profile.signedInHint ? "signed-in-hint" : "profile-present";
+  }
+  file.accounts[trimmed] = record;
+  registerAccount(file, trimmed);
+  writeAccountsFile(baseDir, file);
+  return { name: trimmed, configDir, profileRef: profile?.ref };
+}
+/**
+ * Map a browser profile the user already signed in to an account. No new login is created and no
+ * cookie is read: only the profile's identity and a read-only login hint are stored.
+ */
+export function attachProfile(
+  baseDir: string,
+  name: string,
+  profileRef: string,
+  options: { chromiumUserDataDir?: string } = {},
+): { account: string; profileRef: string; label: string; signedInHint: boolean } {
+  const names = getRotationRoster(baseDir);
+  if (!names.includes(name)) {
+    throw new Error(`Unknown account "${name}". Known accounts: ${names.join(", ")}`);
+  }
+  const discovery = discoverBrowserProfiles({ chromiumUserDataDir: options.chromiumUserDataDir });
+  const profile = discovery.profiles.find((item) => item.ref === profileRef);
+  if (!profile) {
+    throw new Error(
+      `Unknown browser profile "${profileRef}". Available: ${discovery.profiles.map((p) => p.ref).join(", ") || "(none)"}`,
+    );
+  }
+  const file = readAccountsFile(baseDir);
+  const record = file.accounts[name] ?? { consecutiveFailures: 0 };
+  record.browser = profile.browser;
+  record.profileRef = profile.ref;
+  record.profileLabel = profile.label;
+  record.loginState = profile.signedInHint ? "signed-in-hint" : "profile-present";
+  file.accounts[name] = record;
+  registerAccount(file, name);
+  writeAccountsFile(baseDir, file);
+  return { account: name, profileRef: profile.ref, label: profile.label, signedInHint: profile.signedInHint };
+}
+
+export function removeAccount(baseDir: string, name: string): { removed: boolean; configDir: string } {
+  const trimmed = name.trim();
+  if (trimmed === DEFAULT_ACCOUNT) {
+    throw new Error(`Cannot remove the implicit "${DEFAULT_ACCOUNT}" account.`);
+  }
+  if (!isValidAccountName(trimmed)) {
+    throw new Error(`Invalid account name "${name}".`);
+  }
+  const configDir = getAccountConfigDir(baseDir, trimmed);
+  if (!existsSync(configDir)) {
+    throw new Error(`Unknown account "${trimmed}".`);
+  }
+  rmSync(configDir, { recursive: true, force: true });
+
+  const file = readAccountsFile(baseDir);
+  delete file.accounts[trimmed];
+  file.order = file.order.filter((item) => item !== trimmed);
+  if (file.active === trimmed) {
+    file.active = listAccountNames(baseDir)[0] ?? null;
+  }
+  writeAccountsFile(baseDir, file);
+  return { removed: true, configDir };
+}
+
+export async function recordAccountSuccess(
+  baseDir: string,
+  name: string,
+  now = Date.now(),
+  client?: RotationCoreClient,
+): Promise<AccountsSnapshot> {
+  const names = getRotationRoster(baseDir);
+  if (!names.includes(name)) {
+    throw new Error(`Unknown account "${name}". Known accounts: ${names.join(", ")}`);
+  }
+  const file = readAccountsFile(baseDir);
+  const updated = await core(client).success<unknown>({ state: toCoreState(file), account: name, now });
+  const next = applyCoreState(file, updated);
+  writeAccountsFile(baseDir, next);
+  return buildAccountsSnapshot(baseDir, next, names, now, client);
+}
+
+export interface ReportInput {
+  signal?: string;
+  status?: number;
+  text?: string;
+  retryAfterMs?: number;
+  retryAfterSeconds?: number;
+}
+
+/** Report a real failure for one account; the core classifies the signal when it is not named. */
+export async function reportAccountFailure(
+  baseDir: string,
+  name: string,
+  input: ReportInput,
+  now = Date.now(),
+  client?: RotationCoreClient,
+): Promise<{ snapshot: AccountsSnapshot; signal: FailureSignal }> {
+  const names = getRotationRoster(baseDir);
+  if (!names.includes(name)) {
+    throw new Error(`Unknown account "${name}". Known accounts: ${names.join(", ")}`);
+  }
+  const file = readAccountsFile(baseDir);
+  const retryAfterMs = typeof input.retryAfterMs === "number"
+    ? input.retryAfterMs
+    : typeof input.retryAfterSeconds === "number"
+      ? input.retryAfterSeconds * 1_000
+      : undefined;
+  const result = await core(client).failure<{ signal: FailureSignal; state: unknown }>({
+    state: toCoreState(file),
+    account: name,
+    signal: input.signal,
+    status: input.status,
+    text: input.text,
+    retryAfterMs,
+    now,
+  });
+  const next = applyCoreState(file, result.state);
+  if (result.signal === "login_expired") {
+    next.accounts[name] = { ...next.accounts[name], loginState: "reauth-required" };
+  }
+  writeAccountsFile(baseDir, next);
+  const snapshot = await buildAccountsSnapshot(baseDir, next, names, now, client);
+  return { snapshot, signal: result.signal };
+}
+
+/** Open Gemini Web in the account's browser profile (browser-agnostic). */
+export function openAccountBrowser(
+  baseDir: string,
+  name: string,
+  url: string,
+  options: { chromiumUserDataDir?: string } = {},
+): OpenResult {
+  const names = getRotationRoster(baseDir);
+  if (!names.includes(name)) {
+    throw new Error(`Unknown account "${name}". Known accounts: ${names.join(", ")}`);
+  }
+  const file = readAccountsFile(baseDir);
+  const record = file.accounts[name];
+  const kind: BrowserKind = record?.browser ?? "chromium";
+  const driver = getBrowserDriver(kind, { chromiumUserDataDir: options.chromiumUserDataDir });
+  if (record?.profileRef) {
+    return driver.open({ ref: record.profileRef, url });
+  }
+  // No discovered profile bound: use the Gemination-owned dedicated profile (Chromium only).
+  if (kind === "safari") {
+    return driver.open({ url });
+  }
+  return driver.open({ dedicatedDir: getAccountBrowserProfileDir(baseDir, name), url });
+}
+
+/** Classify a real failure signal (delegates to the Rust core so one policy exists). */
+export async function classifyFailureSignal(
+  input: { signal?: string; status?: number; text?: string },
+  client?: RotationCoreClient,
+): Promise<FailureSignal> {
+  return (await core(client).classify(input)) as FailureSignal;
+}
+
+/** Account whose browser profile should open Gemini Web next (falls back to the sticky pointer). */
+export async function resolveActiveAccountName(configDir?: string, now = Date.now()): Promise<string> {
+  const baseDir = getAccountsBaseDir(configDir);
+  const file = readAccountsFile(baseDir);
+  const names = getRotationRoster(baseDir);
+  const selection = await core().select<{ account: string | null }>({
+    state: toCoreState(file),
+    names,
+    now,
+  });
+  if (selection.account) return selection.account;
+  if (file.active && names.includes(file.active)) return file.active;
+  return DEFAULT_ACCOUNT;
+}
+
+export interface WaitForRecoveryOptions {
+  policy?: Partial<RotationPolicy>;
+  /** Clock seam for deterministic tests. */
+  now?: () => number;
+  /** Sleep seam for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /**
+   * Real recovery check for one account whose cooldown expired. Returning false keeps the account
+   * out of this wait window, so recovery is never inferred from the clock alone.
+   */
+  probe?: (account: string, record: AccountRecord | undefined) => boolean | Promise<boolean>;
+  client?: RotationCoreClient;
+}
+
+export type WaitForRecoveryResult =
+  | {
+    ok: true;
+    account: string;
+    /** True only when recorded success evidence (or a probe) confirmed recovery. */
+    verified: boolean;
+    waitedMs: number;
+    attempts: number;
+    snapshot: AccountsSnapshot;
+  }
+  | {
+    ok: false;
+    reason: "timeout";
+    state: "waiting_for_quota";
+    retryAfter: string | null;
+    retryAfterMs: number;
+    waitedMs: number;
+    attempts: number;
+    snapshot: AccountsSnapshot;
+  }
+  | { ok: false; reason: "no-accounts"; state: "no-accounts"; snapshot: AccountsSnapshot };
+
+const realSleep = (ms: number): Promise<void> => {
+  const { promise, resolve: done } = Promise.withResolvers<void>();
+  setTimeout(done, ms);
+  return promise;
+};
+
+function hasRecoveryEvidence(record: AccountRecord | undefined): boolean {
+  if (!record || typeof record.lastFailureAt !== "number") return true;
+  return typeof record.lastSuccessAt === "number" && record.lastSuccessAt >= record.lastFailureAt;
+}
+
+/**
+ * Poll until some account can serve a request, then return it.
+ *
+ * Every iteration re-reads the registry, so a success/failure reported from the browser side while
+ * waiting is honoured. The interval starts at `pollIntervalMs` and doubles to `pollMaxIntervalMs`;
+ * sleeps never run past `waitMaxMs`, and a timeout carries `retryAfter` for the caller's error.
+ */
+export async function waitForAccountRecovery(
+  configDir?: string,
+  options: WaitForRecoveryOptions = {},
+): Promise<WaitForRecoveryResult> {
+  const baseDir = getAccountsBaseDir(configDir);
+  const file0 = readAccountsFile(baseDir);
+  const policy = defaultRotationPolicy({ ...file0.policy, ...options.policy });
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? realSleep;
+  const client = options.client ?? getRotationCore();
+
+  const startedAt = now();
+  let attempts = 0;
+  let interval = Math.max(1, policy.pollIntervalMs);
+  const rejected = new Set<string>();
+
+  for (;;) {
+    const at = now();
+    const file = readAccountsFile(baseDir);
+    const names = getRotationRoster(baseDir);
+    const snapshot = await buildAccountsSnapshot(baseDir, file, names, at, client);
+
+    if (snapshot.state === "no-accounts") {
+      return { ok: false, reason: "no-accounts", state: "no-accounts", snapshot };
+    }
+
+    const attemptable = snapshot.accounts
+      .filter((account) => account.available && !rejected.has(account.name))
+      .map((account) => account.name);
+    const candidate = snapshot.selected && attemptable.includes(snapshot.selected)
+      ? snapshot.selected
+      : attemptable[0];
+
+    if (candidate) {
+      attempts += 1;
+      const record = file.accounts[candidate];
+      const evidenced = hasRecoveryEvidence(record);
+      const confirmed = evidenced || !options.probe ? true : await options.probe(candidate, record);
+      if (confirmed) {
+        return { ok: true, account: candidate, verified: evidenced, waitedMs: at - startedAt, attempts, snapshot };
+      }
+      rejected.add(candidate);
+      continue;
+    }
+
+    const elapsed = at - startedAt;
+    const remaining = policy.waitMaxMs - elapsed;
+    const earliest = snapshot.nextRetryAt ? Date.parse(snapshot.nextRetryAt) : Number.NaN;
+    const untilEarliest = Number.isFinite(earliest) ? Math.max(0, earliest - at) : 0;
+
+    if (remaining <= 0) {
+      const finalAt = now();
+      const finalSnapshot = await buildAccountsSnapshot(
+        baseDir,
+        readAccountsFile(baseDir),
+        names,
+        finalAt,
+        client,
+      );
+      const retryAt = finalSnapshot.nextRetryAt ? Date.parse(finalSnapshot.nextRetryAt) : Number.NaN;
+      return {
+        ok: false,
+        reason: "timeout",
+        state: "waiting_for_quota",
+        retryAfter: finalSnapshot.nextRetryAt,
+        retryAfterMs: Number.isFinite(retryAt) ? Math.max(0, retryAt - finalAt) : 0,
+        waitedMs: finalAt - startedAt,
+        attempts,
+        snapshot: finalSnapshot,
+      };
+    }
+
+    const pause = Math.min(interval, remaining, untilEarliest > 0 ? untilEarliest : interval);
+    await sleep(Math.max(1, pause));
+    interval = Math.min(interval * 2, Math.max(policy.pollIntervalMs, policy.pollMaxIntervalMs));
+    // A new poll window may re-open accounts a probe rejected earlier.
+    rejected.clear();
+  }
+}
+
+export interface QuotaWaitOutcome {
+  ok: boolean;
+  account?: string;
+  verified?: boolean;
+  retryAfter?: string | null;
+  retryAfterMs?: number;
+  waitedMs?: number;
+  attempts?: number;
+  state: RotationState;
+  error?: string;
+  snapshot: AccountsSnapshot;
+}
+
+/**
+ * Wait for quota recovery, converting a timeout into a caller-facing error that carries
+ * `retry_after` — this is what an MCP tool returns instead of hanging forever.
+ */
+export async function waitForQuotaOrFail(
+  configDir?: string,
+  options: WaitForRecoveryOptions = {},
+): Promise<QuotaWaitOutcome> {
+  const result = await waitForAccountRecovery(configDir, options);
+  if (result.ok) {
+    return {
+      ok: true,
+      account: result.account,
+      verified: result.verified,
+      waitedMs: result.waitedMs,
+      attempts: result.attempts,
+      state: "ready",
+      snapshot: result.snapshot,
+    };
+  }
+  if (result.reason === "no-accounts") {
+    return {
+      ok: false,
+      state: "no-accounts",
+      error: "등록된 계정이 없습니다. `gemination profiles add <name>`로 계정을 추가하세요.",
+      snapshot: result.snapshot,
+    };
+  }
+  const waitMaxMs = options.policy?.waitMaxMs ?? result.snapshot.policy.waitMaxMs;
+  const formatDuration = (ms: number): string => {
+    const seconds = Math.round(ms / 1_000);
+    return seconds >= 120 ? `${Math.round(seconds / 60)}분` : `${seconds}초`;
+  };
+  return {
+    ok: false,
+    state: "waiting_for_quota",
+    retryAfter: result.retryAfter,
+    retryAfterMs: result.retryAfterMs,
+    waitedMs: result.waitedMs,
+    attempts: result.attempts,
+    error:
+      `모든 계정이 쿨다운 중입니다. 대기 상한(${formatDuration(waitMaxMs)})을 넘겨 중단했습니다.`
+      + ` 가장 빠른 회복 시각: ${result.retryAfter ?? "알 수 없음"} (약 ${formatDuration(result.retryAfterMs)} 후).`
+      + ` retry_after=${result.retryAfter ?? ""}`,
+    snapshot: result.snapshot,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Work-scoped context: one record per work key (project/thread), shared across accounts.
+// ---------------------------------------------------------------------------
+
+export interface WorkHandoff {
+  from: string;
+  to: string;
+  at: number;
+  note?: string;
+}
+
+export interface WorkContext {
+  workKey: string;
+  updatedAt: number;
+  lastSuccessAt: number;
+  lastAccount: string;
+  lastProgressSummary: string;
+  openFiles: string[];
+  threadId: string;
+  handoffs: WorkHandoff[];
+}
+
+export interface WorkContextPatch {
+  lastProgressSummary?: string;
+  openFiles?: string[];
+  threadId?: string;
+  lastSuccessAt?: number;
+  handoff?: WorkHandoff;
+}
+
+interface WorkContextFile {
+  version: 1;
+  contexts: Record<string, WorkContext>;
+}
+
+export function getWorkContextPath(baseDir: string): string {
+  return join(baseDir, WORK_CONTEXT_FILENAME);
+}
+
+function readWorkContextFile(baseDir: string): WorkContextFile {
+  const path = getWorkContextPath(baseDir);
+  if (!existsSync(path)) return { version: 1, contexts: {} };
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as { contexts?: Record<string, WorkContext> };
+    return { version: 1, contexts: raw.contexts && typeof raw.contexts === "object" ? raw.contexts : {} };
+  } catch {
+    return { version: 1, contexts: {} };
+  }
+}
+
+function writeWorkContextFile(baseDir: string, file: WorkContextFile): void {
+  atomicWriteFile(getWorkContextPath(baseDir), `${JSON.stringify(file, null, 2)}\n`, 0o600);
+}
+
+/** Record progress for a work key. The merge (file de-dup, tail trimming, handoff log) runs in Rust. */
+export async function recordWorkContext(
+  baseDir: string,
+  workKey: string,
+  patch: WorkContextPatch,
+  options: { account?: string; now?: number; client?: RotationCoreClient } = {},
+): Promise<WorkContext> {
+  const key = workKey.trim();
+  if (!key) throw new Error("작업 키(work key)가 필요합니다.");
+  const now = options.now ?? Date.now();
+  const merged = await core(options.client).contextPut<WorkContext>({
+    workKey: key,
+    patch: patch as Record<string, unknown>,
+    account: options.account,
+    now,
+  });
+  const file = readWorkContextFile(baseDir);
+  file.contexts[key] = merged;
+  writeWorkContextFile(baseDir, file);
+  return merged;
+}
+
+export async function getWorkContext(
+  baseDir: string,
+  workKey: string,
+  options: { client?: RotationCoreClient } = {},
+): Promise<WorkContext | null> {
+  const key = workKey.trim();
+  if (!key) return null;
+  const stored = readWorkContextFile(baseDir).contexts[key];
+  if (!stored) return null;
+  const fromCore = await core(options.client).contextGet<WorkContext>(key);
+  if (fromCore) return fromCore;
+  // The sidecar is stateless across restarts: rehydrate it from disk before answering.
+  await core(options.client).contextPut<WorkContext>({
+    workKey: key,
+    patch: {
+      lastProgressSummary: stored.lastProgressSummary,
+      openFiles: stored.openFiles,
+      threadId: stored.threadId,
+      lastSuccessAt: stored.lastSuccessAt,
+    },
+    account: stored.lastAccount,
+    now: stored.updatedAt,
+  });
+  return stored;
+}
+
+/** Context to attach when work moves to another account. */
+export async function buildHandoffContext(
+  baseDir: string,
+  workKey: string,
+  fromAccount: string,
+  toAccount: string,
+  options: { now?: number; note?: string; client?: RotationCoreClient } = {},
+): Promise<WorkContext> {
+  const existing = await getWorkContext(baseDir, workKey, options);
+  // The next account gets recorded facts only. When no summary was ever recorded the handoff says
+  // so instead of implying the work was captured.
+  const note = existing?.lastProgressSummary
+    ? options.note
+    : [options.note, "기록된 진행 요약 없음"].filter(Boolean).join(" · ");
+  return recordWorkContext(
+    baseDir,
+    workKey,
+    {
+      handoff: { from: fromAccount, to: toAccount, at: options.now ?? Date.now(), note },
+      lastProgressSummary: existing?.lastProgressSummary,
+      openFiles: existing?.openFiles,
+      threadId: existing?.threadId,
+      lastSuccessAt: existing?.lastSuccessAt,
+    },
+    { account: toAccount, now: options.now, client: options.client },
+  );
+}
+
+export async function listWorkContexts(
+  baseDir: string,
+  options: { client?: RotationCoreClient } = {},
+): Promise<WorkContext[]> {
+  const fromDisk = Object.values(readWorkContextFile(baseDir).contexts);
+  const { contexts } = await core(options.client).contextList<WorkContext>();
+  const merged = new Map<string, WorkContext>();
+  for (const item of fromDisk) merged.set(item.workKey, item);
+  for (const item of contexts) {
+    if (!merged.has(item.workKey)) merged.set(item.workKey, item);
+  }
+  return [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}

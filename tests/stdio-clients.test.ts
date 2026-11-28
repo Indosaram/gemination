@@ -213,7 +213,7 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
 });
 
 describe("MCP stdio transport end-to-end", () => {
-  test("serves all 12 tools over stdio without OAuth or tunnel, enforcing Secret Shield and path jail", async () => {
+  test("serves the 12 local tools plus account rotation over stdio without OAuth or tunnel", async () => {
     const ws = realpathSync(makeTempDir("gemination-stdio-ws-"));
     const outside = realpathSync(makeTempDir("gemination-stdio-out-"));
     const cfgDir = makeTempDir("gemination-stdio-cfg-");
@@ -236,7 +236,27 @@ describe("MCP stdio transport end-to-end", () => {
     try {
       await client.connect(transport);
       const listed = await client.listTools();
-      expect(listed.tools.length).toBe(12);
+      const names = listed.tools.map((tool) => tool.name);
+      for (const required of [
+        "local_info",
+        "read_file",
+        "write_file",
+        "list_directory",
+        "search_files",
+        "run_command",
+        "start_process",
+        "poll_process",
+        "stop_process",
+        "list_processes",
+        "git_inspect",
+        "accounts_status",
+        "accounts_wait_ready",
+        "work_context",
+      ]) {
+        expect(names).toContain(required);
+      }
+      // The original local tools keep their contracts; rotation adds tools, it does not replace any.
+      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(12);
 
       const info = await client.callTool({ name: "local_info", arguments: {} });
       expect(info.isError).not.toBe(true);

@@ -324,6 +324,22 @@
             <button class="btn btn-danger" id="btnResetBrowserProfile" type="button">전용 프로필 초기화</button>
           </div>
 
+          <div class="sub-divider" id="accountsPanel">
+            <div class="sub-head">
+              <strong>Gemini Web 계정 로테이션</strong>
+              <label class="toggle-inline">
+                <input type="checkbox" id="chkAccountsRotation" checked>
+                <span>로테이션</span>
+              </label>
+            </div>
+            <p class="panel-desc">
+              한 계정이 한도·차단에 걸리면 다음 계정으로 넘어갑니다. 성공한 계정에 머물며, 실패 신호가 있을 때만 전환합니다.
+              모든 계정이 쿨다운이면 회복 시각까지 폴링합니다.
+            </p>
+            <ul class="clean-list" id="accountsList"></ul>
+            <div class="muted-meta" id="accountsStateText">확인 중...</div>
+          </div>
+
           <div class="sub-divider">
             <div class="sub-head">
               <strong>연결된 OAuth 클라이언트 및 최근 인증 흐름</strong>

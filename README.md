@@ -166,6 +166,14 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 | `list_processes` | 현재 세션에서 실행한 백그라운드 프로세스 목록 | 읽기 |
 | `git_inspect` | `status`, `diff`, `log`, `branch` 읽기 전용 점검 | 읽기 |
 
+계정 로테이션 도구 3종이 추가로 제공됩니다(위 12종의 입출력 계약은 그대로):
+
+| 도구 | 설명 | 권한 |
+| --- | --- | --- |
+| `accounts_status` | 활성 계정, 계정별 마지막 성공/실패/쿨다운, `waiting_for_quota` 상태 | 읽기 |
+| `accounts_wait_ready` | 사용 가능한 계정이 나올 때까지 폴링, 상한 초과 시 `retry_after` 오류 | 읽기 |
+| `work_context` | 작업 키 단위 컨텍스트 조회/기록(진행 요약, 열린 파일, 스레드, 계정 인계) | 쓰기 |
+
 ---
 
 ## 보안 모델 요약
@@ -207,7 +215,34 @@ bun run credentials --rotate-static-client        # 수동/Enterprise용 정적 
 bun run revoke                                    # 발급된 모든 OAuth 토큰 폐기
 bun run doctor                                    # Bun, Tailscale, cloudflared, caffeinate, rg, git, 포트 점검
 bun run typecheck && bun test tests               # 타입체크 및 테스트
+bun run core:build                                # Rust rotation-core 사이드카 빌드 (최초 1회, 이후 자동)
+bun run core:test                                 # Rust 코어 단위 테스트
+bun run core:bench                                # 계정 선택/쿨다운/컨텍스트 핫패스 벤치마크
 ```
+
+### 웹 다계정 로테이션
+
+한 Google 계정이 한도·차단에 걸리면 다음 계정으로 넘어갑니다. 계정 1개 = 설정 프로필 1개
+(`~/.config/gemination/profiles/<name>`) = 브라우저 프로필 1개이고, 기존에 이미 로그인해 둔
+브라우저 프로필을 그대로 계정에 연결할 수 있습니다(쿠키·세션 파일은 읽거나 복사하지 않습니다).
+
+```sh
+bun run src/cli.ts profiles discover              # 이미 로그인된 Chrome/Brave/Edge/Safari 프로필 목록 (읽기 전용)
+bun run src/cli.ts profiles add work --profile-ref Chrome:Default   # 계정 추가 + 기존 프로필 연결
+bun run src/cli.ts profiles list                  # 계정 목록 (active/selected/쿨다운)
+bun run src/cli.ts profiles status --json         # 상태: active, selected, 계정별 성공/실패/쿨다운, next_retry_at
+bun run src/cli.ts profiles rotate on|off         # 로테이션 켜기/끄기
+bun run src/cli.ts profiles success work          # 실제 요청 성공 보고 (그 계정에 머묾)
+bun run src/cli.ts profiles failure work --text "usage limit reached"   # 실패 보고 → 신호 자동 분류
+bun run src/cli.ts profiles wait                  # 전 계정 쿨다운 시 회복까지 폴링 (상한 기본 10분)
+bun run src/cli.ts profiles open work             # 해당 계정 브라우저로 Gemini Web 열기
+```
+
+실패 신호는 실제 응답에서만 판단합니다: 한도/쿼터 초과, 429, 로그인 만료, 캡차·차단. 성공한 계정에
+머물며, 실패가 아닌 이유로는 전환하지 않습니다. 모든 계정이 쿨다운이면 60초부터 지수 백오프(상한
+15분)로 회복을 폴링하고, 대기 상한을 넘으면 `retry_after`와 함께 명확한 오류를 돌려줍니다
+(MCP: `accounts_wait_ready`). 계정이 바뀌어도 작업 컨텍스트는 작업 키 단위로 유지됩니다
+(MCP: `work_context`).
 
 자세한 아키텍처와 UI 설계는 [docs/architecture.md](docs/architecture.md) 및 [docs/design.md](docs/design.md)를 참고하세요.
 

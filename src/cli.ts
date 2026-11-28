@@ -5,7 +5,26 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  activateAccount,
+  attachProfile,
+  buildHandoffContext,
+  createAccount,
+  getAccountsBaseDir,
+  getAccountsSnapshot,
+  openAccountBrowser,
+  type RotationPolicy,
+  recordAccountSuccess,
+  recordWorkContext,
+  removeAccount,
+  reportAccountFailure,
+  setRotationEnabled,
+  setRotationPolicy,
+  waitForQuotaOrFail,
+} from "./accounts.ts";
 import { GEMINI_WEB_URL, openDesktopAppWindow } from "./browser-launcher.ts";
+import { discoverBrowserProfiles } from "./browser-driver.ts";
+import { closeRotationCore } from "./rotation-client.ts";
 import {
   DEFAULT_PORT,
   expandTilde,
@@ -76,6 +95,15 @@ interface ParsedArgs {
   noCopy: boolean;
   configDir?: string;
   profile?: string;
+  json: boolean;
+  profileRef?: string;
+  signal?: string;
+  responseText?: string;
+  retryAfterSeconds?: number;
+  pollIntervalMs?: number;
+  pollMaxIntervalMs?: number;
+  waitMaxMs?: number;
+  workKey?: string;
   help: boolean;
 }
 
@@ -96,6 +124,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     rotatePin: false,
     rotateStaticClient: false,
     noCopy: false,
+    json: false,
     help: false,
   };
 
@@ -175,6 +204,52 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.rotateStaticClient = true;
     } else if (token === "--remove") {
       parsed.subArgs.push("--remove");
+    } else if (token === "--json") {
+      parsed.json = true;
+    } else if (token === "--profile-ref") {
+      const next = argv[++i];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        throw new Error("--profile-ref requires a discovered browser profile reference");
+      }
+      parsed.profileRef = next.trim();
+    } else if (token === "--signal") {
+      const next = argv[++i];
+      if (!next) throw new Error("--signal requires a failure signal name");
+      parsed.signal = next.trim();
+    } else if (token === "--text") {
+      const next = argv[++i];
+      if (!next) throw new Error("--text requires response text to classify");
+      parsed.responseText = next;
+    } else if (token === "--retry-after") {
+      const next = Number(argv[++i]);
+      if (!Number.isFinite(next) || next < 0) {
+        throw new Error("--retry-after requires a non-negative number of seconds");
+      }
+      parsed.retryAfterSeconds = next;
+    } else if (token === "--poll-interval") {
+      const next = Number(argv[++i]);
+      if (!Number.isFinite(next) || next <= 0) {
+        throw new Error("--poll-interval requires a positive number of seconds");
+      }
+      parsed.pollIntervalMs = Math.round(next * 1_000);
+    } else if (token === "--poll-max-interval") {
+      const next = Number(argv[++i]);
+      if (!Number.isFinite(next) || next <= 0) {
+        throw new Error("--poll-max-interval requires a positive number of seconds");
+      }
+      parsed.pollMaxIntervalMs = Math.round(next * 1_000);
+    } else if (token === "--work-key") {
+      const next = argv[++i];
+      if (!next || !next.trim() || next.startsWith("-")) {
+        throw new Error("--work-key requires a work/project key");
+      }
+      parsed.workKey = next.trim();
+    } else if (token === "--wait-max") {
+      const next = Number(argv[++i]);
+      if (!Number.isFinite(next) || next <= 0) {
+        throw new Error("--wait-max requires a positive number of seconds");
+      }
+      parsed.waitMaxMs = Math.round(next * 1_000);
     } else if (token === "--no-copy") {
       parsed.noCopy = true;
     } else if (!token.startsWith("-")) {
@@ -207,6 +282,7 @@ Commands:
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | read-only | shell | secret-shield | keep-awake | tunnel)
   service       Manage OS background auto-start service (LaunchAgent / systemd --user / Startup VBS)
+  profiles      Manage Gemini Web accounts and rotation (list | status | add | remove | use | discover | attach | open | rotate | success | failure | wait)
   init          Initialize config, workspace roots, owner approval code, and static OAuth client
   credentials   Show summary and optionally rotate owner PIN or static OAuth client credentials
   revoke        Revoke all active OAuth access and refresh tokens
@@ -223,6 +299,15 @@ Options:
   --no-prompt                   Skip interactive selection menu
   --public-url <url>            Use an existing HTTPS URL (e.g. Cloudflare Named Tunnel)
   --profile <name>              Use an isolated named profile under ~/.config/gemination/profiles/<name>
+  --json                        Machine-readable output (profiles status/list, discover, failure, wait)
+  --profile-ref <ref>           Browser profile reference to bind (from 'profiles discover')
+  --signal <name>               Failure signal: quota_exceeded | rate_limited | login_expired | blocked | unknown
+  --text <response>             Raw Gemini response text to classify when no --signal is given
+  --retry-after <seconds>       Retry-After hint from the failure response (wins over backoff)
+  --poll-interval <seconds>     Quota-recovery poll interval (default 60)
+  --poll-max-interval <seconds> Maximum poll interval after backoff (default 900)
+  --wait-max <seconds>          Maximum time to wait for quota recovery (default 600)
+  --work-key <key>              Work/project key whose context follows the account switch
   --config-dir <dir>            Override config/state directory (mutually exclusive with --profile)
   --no-shell                    Disable run_command / start_process tools
   --read-only                   Disable write_file / edit_file tools
@@ -521,6 +606,218 @@ function runConfigCommand(parsed: ParsedArgs): void {
     default:
       throw new Error(
         `Unknown config action "${action}". Expected get, add-root, remove-root, read-only, shell, secret-shield, keep-awake, or tunnel.`,
+      );
+  }
+}
+
+function formatCooldown(account: { cooldownUntil: string | null; cooldownRemainingMs: number; cooldownSource: string | null }): string {
+  if (!account.cooldownUntil || account.cooldownRemainingMs <= 0) return "-";
+  const minutes = Math.ceil(account.cooldownRemainingMs / 60_000);
+  return `${account.cooldownUntil} (+${minutes}분, ${account.cooldownSource === "retry-after" ? "Retry-After" : "백오프"})`;
+}
+
+async function runProfilesCommand(parsed: ParsedArgs): Promise<void> {
+  const configDir = resolveConfigDir({ configDir: parsed.configDir, profile: parsed.profile });
+  const baseDir = getAccountsBaseDir(configDir);
+  const action = parsed.subArgs[0] ?? "list";
+  const rest = parsed.subArgs.slice(1);
+  const policyPatch: Partial<RotationPolicy> = {
+    ...(parsed.pollIntervalMs ? { pollIntervalMs: parsed.pollIntervalMs } : {}),
+    ...(parsed.pollMaxIntervalMs ? { pollMaxIntervalMs: parsed.pollMaxIntervalMs } : {}),
+    ...(parsed.waitMaxMs ? { waitMaxMs: parsed.waitMaxMs } : {}),
+  };
+  if (Object.keys(policyPatch).length > 0) {
+    setRotationPolicy(baseDir, policyPatch);
+  }
+
+  switch (action) {
+    case "list": {
+      const snapshot = await getAccountsSnapshot(configDir);
+      if (parsed.json) {
+        console.log(JSON.stringify(snapshot, null, 2));
+        return;
+      }
+      console.log(`계정 (설정 폴더: ${baseDir}, 로테이션: ${snapshot.rotationEnabled ? "on" : "off"})`);
+      for (const account of snapshot.accounts) {
+        const marks = [
+          account.active ? "active" : "",
+          account.selected ? "selected" : "",
+          account.available ? "" : "쿨다운",
+        ].filter(Boolean).join(",");
+        const profile = account.profileRef ? ` · ${account.profileRef}` : "";
+        console.log(
+          `  ${account.name.padEnd(16)} ${(marks || "-").padEnd(18)}`
+          + `${account.browserProfileInitialized ? "브라우저 프로필 준비됨" : "브라우저 프로필 없음"}${profile}`,
+        );
+      }
+      console.log(`상태: ${snapshot.state}${snapshot.nextRetryAt ? ` · 다음 재시도 ${snapshot.nextRetryAt}` : ""}`);
+      return;
+    }
+    case "status": {
+      const snapshot = await getAccountsSnapshot(configDir);
+      if (parsed.json) {
+        console.log(JSON.stringify(snapshot, null, 2));
+        return;
+      }
+      console.log(`상태:                 ${snapshot.state}`);
+      console.log(`로테이션:             ${snapshot.rotationEnabled ? "on" : "off"}`);
+      console.log(`활성 계정:            ${snapshot.active ?? "(없음)"}`);
+      console.log(`지금 사용 가능:       ${snapshot.selected ?? "(없음 — 전 계정 쿨다운)"}`);
+      console.log(`다음 재시도:          ${snapshot.nextRetryAt ?? "-"}`);
+      console.log(`폴링 간격/상한:       ${Math.round(snapshot.policy.pollIntervalMs / 1_000)}초 → `
+        + `${Math.round(snapshot.policy.pollMaxIntervalMs / 1_000)}초, 대기 상한 `
+        + `${Math.round(snapshot.policy.waitMaxMs / 60_000)}분`);
+      console.log("");
+      console.log("계정                 마지막 성공               마지막 실패/신호            쿨다운 만료");
+      for (const account of snapshot.accounts) {
+        const failure = account.lastFailureAt
+          ? `${account.lastFailureAt} (${account.lastFailureSignal ?? "?"}, ${account.consecutiveFailures}회)`
+          : "-";
+        console.log(
+          `  ${account.name.padEnd(18)} ${(account.lastSuccessAt ?? "-").padEnd(25)} `
+          + `${failure.padEnd(28)} ${formatCooldown(account)}`,
+        );
+      }
+      return;
+    }
+    case "add": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles add requires an account name");
+      const created = createAccount(baseDir, name, { profileRef: parsed.profileRef });
+      console.log(`계정 추가됨: ${created.name} (${created.configDir})`);
+      if (created.profileRef) console.log(`브라우저 프로필 연결: ${created.profileRef}`);
+      else console.log("브라우저 프로필: 미연결 — `gemination profiles attach <name> --profile-ref <ref>`");
+      return;
+    }
+    case "remove": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles remove requires an account name");
+      const removed = removeAccount(baseDir, name);
+      console.log(`계정 삭제됨: ${name} (${removed.configDir})`);
+      return;
+    }
+    case "use": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles use requires an account name");
+      activateAccount(baseDir, name);
+      const snapshot = await getAccountsSnapshot(configDir);
+      console.log(`활성 계정: ${snapshot.active} (사용 가능: ${snapshot.selected ?? "없음"})`);
+      return;
+    }
+    case "discover": {
+      const discovery = discoverBrowserProfiles();
+      if (parsed.json) {
+        console.log(JSON.stringify(discovery, null, 2));
+        return;
+      }
+      console.log("브라우저 드라이버:");
+      for (const driver of discovery.drivers) {
+        console.log(`  ${driver.kind.padEnd(10)} ${driver.available ? "사용 가능" : "미설치/미지원"} — ${driver.label}`);
+      }
+      console.log("");
+      console.log("발견된 프로필 (읽기 전용):");
+      if (discovery.profiles.length === 0) {
+        console.log("  (없음)");
+      }
+      for (const profile of discovery.profiles) {
+        console.log(`  ${profile.ref.padEnd(28)} ${profile.label} — ${profile.hint}`);
+      }
+      return;
+    }
+    case "attach": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles attach requires an account name");
+      if (!parsed.profileRef) throw new Error("profiles attach requires --profile-ref <ref> (see `profiles discover`)");
+      const attached = attachProfile(baseDir, name, parsed.profileRef);
+      console.log(
+        `프로필 연결됨: ${attached.account} → ${attached.profileRef} (${attached.label}, `
+        + `${attached.signedInHint ? "로그인 흔적 있음" : "로그인 흔적 없음"})`,
+      );
+      return;
+    }
+    case "open": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles open requires an account name");
+      const result = openAccountBrowser(baseDir, name, GEMINI_WEB_URL);
+      console.log(
+        result.opened
+          ? `Gemini Web 열림: ${name} (${result.mechanism}${result.note ? `, ${result.note}` : ""})`
+          : `열지 못했습니다: ${name} (${result.note ?? result.mechanism})`,
+      );
+      return;
+    }
+    case "rotate": {
+      const mode = rest[0];
+      if (mode !== "on" && mode !== "off") throw new Error("profiles rotate expects 'on' or 'off'");
+      setRotationEnabled(baseDir, mode === "on");
+      console.log(`로테이션: ${mode}`);
+      return;
+    }
+    case "success": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles success requires an account name");
+      const snapshot = await recordAccountSuccess(baseDir, name);
+      if (parsed.workKey) {
+        await recordWorkContext(baseDir, parsed.workKey, { lastSuccessAt: Date.now() }, { account: name });
+      }
+      console.log(`성공 기록: ${name} · 사용 가능 계정: ${snapshot.selected ?? "없음"}`);
+      if (parsed.json) console.log(JSON.stringify(snapshot, null, 2));
+      return;
+    }
+    case "failure": {
+      const name = rest[0];
+      if (!name) throw new Error("profiles failure requires an account name");
+      const result = await reportAccountFailure(baseDir, name, {
+        signal: parsed.signal,
+        text: parsed.responseText,
+        retryAfterSeconds: parsed.retryAfterSeconds,
+      });
+      // The work keeps going on the next account: carry its context across the switch.
+      const nextAccount = result.snapshot.selected;
+      if (parsed.workKey && nextAccount && nextAccount !== name) {
+        await buildHandoffContext(baseDir, parsed.workKey, name, nextAccount, {
+          note: `실패 신호 ${result.signal}`,
+        });
+        console.log(`작업 컨텍스트 인계: ${parsed.workKey} (${name} → ${nextAccount})`);
+      }
+      console.log(
+        `실패 기록: ${name} (${result.signal}) · 다음 계정: ${result.snapshot.selected ?? "전 계정 쿨다운"}`
+        + `${result.snapshot.nextRetryAt ? ` · 다음 재시도 ${result.snapshot.nextRetryAt}` : ""}`,
+      );
+      if (parsed.json) console.log(JSON.stringify(result.snapshot, null, 2));
+      return;
+    }
+    case "wait": {
+      const outcome = await waitForQuotaOrFail(configDir, {
+        policy: policyPatch,
+      });
+      if (parsed.json) {
+        console.log(JSON.stringify({
+          ok: outcome.ok,
+          state: outcome.state,
+          account: outcome.account ?? null,
+          verified: outcome.verified ?? null,
+          retry_after: outcome.retryAfter ?? null,
+          retry_after_ms: outcome.retryAfterMs ?? null,
+          waited_ms: outcome.waitedMs ?? null,
+          attempts: outcome.attempts ?? null,
+          error: outcome.error ?? null,
+        }, null, 2));
+        if (!outcome.ok) process.exitCode = 3;
+        return;
+      }
+      if (outcome.ok) {
+        console.log(`사용 가능 계정: ${outcome.account} (검증: ${outcome.verified ? "기록된 성공" : "쿨다운 만료 — 실제 요청 필요"}, `
+          + `${Math.round((outcome.waitedMs ?? 0) / 1_000)}초 대기, ${outcome.attempts}회 확인)`);
+        return;
+      }
+      console.error(outcome.error);
+      process.exitCode = 3;
+      return;
+    }
+    default:
+      throw new Error(
+        `Unknown profiles action "${action}". Expected list, status, add, remove, use, discover, attach, open, rotate, success, failure, or wait.`,
       );
   }
 }
@@ -1417,6 +1714,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  try {
+    await dispatchCommand(parsed);
+  } finally {
+    await closeRotationCore();
+  }
+}
+
+async function dispatchCommand(parsed: ParsedArgs): Promise<void> {
   switch (parsed.command) {
     case "gui":
       await runGui(parsed);
@@ -1441,6 +1746,9 @@ async function main(): Promise<void> {
       break;
     case "config":
       runConfigCommand(parsed);
+      break;
+    case "profiles":
+      await runProfilesCommand(parsed);
       break;
     case "service":
       runServiceCommand(parsed);

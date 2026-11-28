@@ -27,6 +27,13 @@ import {
   SecurityError,
 } from "./security.ts";
 import { maskSecrets, shieldToolResult } from "./secrets-shield.ts";
+import {
+  getAccountsSnapshot,
+  getWorkContext,
+  listWorkContexts,
+  recordWorkContext,
+  waitForQuotaOrFail,
+} from "./accounts.ts";
 import type { ToolContext } from "./types.ts";
 
 export const MAX_EDITABLE_FILE_BYTES = 10 * 1024 * 1024;
@@ -926,6 +933,108 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           stdout: res.stdout,
           stderr: res.stderr,
         });
+      }),
+  );
+
+  server.registerTool(
+    "accounts_status",
+    {
+      description:
+        "Inspect Gemini Web account rotation: active account, per-account last success/failure/cooldown, and whether every account is waiting for quota.",
+      inputSchema: {},
+      annotations: readOnlyAnn,
+    },
+    () =>
+      runTool("accounts_status", "inspect account rotation", async () =>
+        jsonResult(await getAccountsSnapshot(ctx.configDir)),
+      ),
+  );
+
+  server.registerTool(
+    "accounts_wait_ready",
+    {
+      description:
+        "Wait until some Gemini Web account can serve a request. While every account is cooling down this polls (60s, backing off to 15min) up to a bounded wait, then returns a clear error with retry_after instead of hanging.",
+      inputSchema: {
+        work_key: z.string().optional().describe("Work/project key to carry context across the account switch."),
+        wait_max_seconds: z.number().int().min(1).max(3600).optional(),
+      },
+      annotations: readOnlyAnn,
+    },
+    ({ work_key, wait_max_seconds }) =>
+      runTool("accounts_wait_ready", "wait for a usable account", async () => {
+        const outcome = await waitForQuotaOrFail(ctx.configDir, {
+          policy: wait_max_seconds ? { waitMaxMs: wait_max_seconds * 1_000 } : undefined,
+        });
+        const handoff = outcome.ok && work_key && outcome.account
+          ? await getWorkContext(ctx.configDir, work_key)
+          : null;
+        if (!outcome.ok) {
+          return {
+            isError: true,
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify({
+                error: outcome.error,
+                state: outcome.state,
+                retry_after: outcome.retryAfter,
+                retry_after_ms: outcome.retryAfterMs,
+                accounts: outcome.snapshot.accounts.map((account) => ({
+                  name: account.name,
+                  available: account.available,
+                  cooldownUntil: account.cooldownUntil,
+                  cooldownSource: account.cooldownSource,
+                })),
+              }, null, 2),
+            }],
+          };
+        }
+        return jsonResult({
+          ok: true,
+          account: outcome.account,
+          verified: outcome.verified,
+          state: outcome.state,
+          waitedMs: outcome.waitedMs,
+          context: handoff,
+        });
+      }),
+  );
+
+  server.registerTool(
+    "work_context",
+    {
+      description:
+        "Read or record the work-scoped context that survives an account switch: progress summary, open files, thread id, last success, and account handoffs. Stored per work key, not per account.",
+      inputSchema: {
+        action: z.enum(["get", "record", "list"]),
+        work_key: z.string().optional(),
+        progress_summary: z.string().optional(),
+        open_files: z.array(z.string()).optional(),
+        thread_id: z.string().optional(),
+        account: z.string().optional(),
+      },
+      annotations: writeAnn,
+    },
+    ({ action, work_key, progress_summary, open_files, thread_id, account }) =>
+      runTool("work_context", `work_context ${action} ${work_key ?? ""}`.trim(), async () => {
+        if (action === "list") {
+          return jsonResult({ contexts: await listWorkContexts(ctx.configDir) });
+        }
+        if (!work_key) throw new Error("work_key is required for get/record");
+        if (action === "get") {
+          return jsonResult({ context: await getWorkContext(ctx.configDir, work_key) });
+        }
+        const context = await recordWorkContext(
+          ctx.configDir,
+          work_key,
+          {
+            lastProgressSummary: progress_summary,
+            openFiles: open_files,
+            threadId: thread_id,
+          },
+          { account },
+        );
+        return jsonResult({ context });
       }),
   );
 

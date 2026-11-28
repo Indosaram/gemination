@@ -1,0 +1,491 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ACCOUNTS_FILENAME,
+  buildAccountsSnapshot,
+  buildHandoffContext,
+  COOLDOWN_POLICY,
+  classifyFailureSignal,
+  createAccount,
+  getAccountsBaseDir,
+  getAccountsSnapshot,
+  getRotationRoster,
+  getWorkContext,
+  listAccountNames,
+  listWorkContexts,
+  readAccountsFile,
+  recordAccountSuccess,
+  recordWorkContext,
+  reportAccountFailure,
+  resolveActiveAccountName,
+  waitForAccountRecovery,
+  waitForQuotaOrFail,
+  writeAccountsFile,
+  type AccountsFile,
+  type RotationPolicy,
+} from "../src/accounts.ts";
+import { RotationCoreClient } from "../src/rotation-client.ts";
+
+/**
+ * Rotation tests. No network, no browser: the Rust core is exercised through its real sidecar
+ * protocol, and the clock/sleep are injected so every assertion is deterministic.
+ */
+
+const tempDirs: string[] = [];
+const clients: RotationCoreClient[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function coreClient(): RotationCoreClient {
+  const client = new RotationCoreClient();
+  clients.push(client);
+  return client;
+}
+
+afterEach(async () => {
+  while (clients.length > 0) {
+    await clients.pop()!.close();
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+/** Base dir with a registry the test controls, plus account profile directories on disk. */
+function makeBase(accounts: string[], file?: Partial<AccountsFile>): string {
+  const base = makeTempDir("gemination-rot-");
+  for (const name of accounts) {
+    if (name === "default") continue;
+    createAccount(base, name);
+  }
+  if (file) {
+    const current = readAccountsFile(base);
+    writeAccountsFile(base, { ...current, ...file });
+  }
+  return base;
+}
+
+const FIXED_NOW = 1_764_000_000_000;
+
+describe("profile registry", () => {
+  test("default account always exists and new accounts become profile directories", () => {
+    const base = makeBase(["work"]);
+    expect(listAccountNames(base)).toEqual(["default", "work"]);
+    expect(existsSync(join(base, "profiles", "work"))).toBe(true);
+    // A profile directory is the account: the config file is created, no database.
+    expect(existsSync(join(base, "profiles", "work", "config.json"))).toBe(true);
+    const file = readAccountsFile(base);
+    expect(file.accounts.work).toBeDefined();
+    expect(file.order).toContain("work");
+  });
+
+  test("invalid and duplicate account names are rejected", () => {
+    const base = makeBase([]);
+    expect(() => createAccount(base, "../evil")).toThrow();
+    expect(() => createAccount(base, "default")).toThrow();
+    createAccount(base, "dup");
+    expect(() => createAccount(base, "dup")).toThrow();
+  });
+
+  test("base dir is derived from a profile dir so rotation is shared across profiles", () => {
+    const base = makeBase([]);
+    expect(getAccountsBaseDir(base)).toBe(base);
+    expect(getAccountsBaseDir(join(base, "profiles", "work"))).toBe(base);
+  });
+
+  test("adding an account keeps the already-used default account in the rotation", () => {
+    const base = makeBase([]);
+    expect(readAccountsFile(base).order).toEqual([]);
+    createAccount(base, "second");
+    const file = readAccountsFile(base);
+    expect(file.order).toEqual(["default", "second"]);
+    // A profile directory nobody registered still joins the roster.
+    expect(getRotationRoster(base, file)).toEqual(["default", "second"]);
+  });
+
+  test("a corrupt registry degrades to defaults instead of throwing", () => {
+    const base = makeTempDir("gemination-rot-corrupt-");
+    writeFileSync(join(base, ACCOUNTS_FILENAME), "{not json", "utf8");
+    const file = readAccountsFile(base);
+    expect(file.rotationEnabled).toBe(true);
+    expect(file.accounts).toEqual({});
+  });
+});
+
+describe("selection and cooldown", () => {
+  test("sticky: a successful account keeps serving while it is available", async () => {
+    const base = makeBase(["a", "b"], { active: "b", order: ["a", "b"] });
+    const client = coreClient();
+    await recordAccountSuccess(base, "b", FIXED_NOW, client);
+    const snapshot = await buildAccountsSnapshot(base, readAccountsFile(base), listAccountNames(base), FIXED_NOW + 1, client);
+    expect(snapshot.selected).toBe("b");
+    expect(snapshot.selectionReason).toBe("active");
+    // A second request minutes later still lands on b: no per-request spread.
+    const later = await buildAccountsSnapshot(base, readAccountsFile(base), listAccountNames(base), FIXED_NOW + 300_000, client);
+    expect(later.selected).toBe("b");
+  });
+
+  test("failure rotates to the next account and records cooldown with backoff source", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    await recordAccountSuccess(base, "a", FIXED_NOW, client);
+    const { snapshot, signal } = await reportAccountFailure(
+      base,
+      "a",
+      { text: "You have reached your usage limit for this model" },
+      FIXED_NOW + 1_000,
+      client,
+    );
+    expect(signal).toBe("quota_exceeded");
+    // The pointer moves off the failed account, so the next request lands on b.
+    expect(snapshot.active).toBe("b");
+    expect(snapshot.selected).toBe("b");
+    expect(snapshot.selectionReason).toBe("active");
+    const cooled = snapshot.accounts.find((account) => account.name === "a")!;
+    expect(cooled.available).toBe(false);
+    expect(cooled.cooldownSource).toBe("backoff");
+    expect(cooled.cooldownRemainingMs).toBe(COOLDOWN_POLICY.quota_exceeded.baseMs);
+  });
+
+  test("Retry-After wins over the backoff and is recorded as retry-after", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    const { snapshot } = await reportAccountFailure(
+      base,
+      "a",
+      { signal: "rate_limited", retryAfterSeconds: 90 },
+      FIXED_NOW,
+      client,
+    );
+    const cooled = snapshot.accounts.find((account) => account.name === "a")!;
+    expect(cooled.cooldownSource).toBe("retry-after");
+    expect(cooled.cooldownRemainingMs).toBe(90_000);
+    expect(snapshot.selected).toBe("b");
+  });
+
+  test("backoff doubles per consecutive failure and caps at the policy ceiling", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    let now = FIXED_NOW;
+    const delays: number[] = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const { snapshot } = await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, now, client);
+      const cooled = snapshot.accounts.find((account) => account.name === "a")!;
+      delays.push(cooled.cooldownRemainingMs);
+      now = Date.parse(cooled.cooldownUntil!);
+    }
+    expect(delays[0]).toBe(COOLDOWN_POLICY.quota_exceeded.baseMs);
+    expect(delays[1]).toBe(COOLDOWN_POLICY.quota_exceeded.baseMs * 2);
+    expect(delays[5]).toBe(COOLDOWN_POLICY.quota_exceeded.capMs);
+  });
+
+  test("rotation off keeps the active account even after a failure", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"], rotationEnabled: false });
+    const client = coreClient();
+    await recordAccountSuccess(base, "a", FIXED_NOW, client);
+    const { snapshot } = await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW + 1, client);
+    expect(snapshot.active).toBe("a");
+    expect(snapshot.selected).toBe("b");
+  });
+
+  test("all accounts cooling exposes waiting_for_quota and next_retry_at", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW, client);
+    const { snapshot } = await reportAccountFailure(base, "b", { signal: "quota_exceeded" }, FIXED_NOW + 1_000, client);
+    expect(snapshot.state).toBe("waiting_for_quota");
+    expect(snapshot.selected).toBeNull();
+    expect(snapshot.nextRetryAt).not.toBeNull();
+    // The earliest recovery is a's cooldown (started a second earlier).
+    const expected = new Date(FIXED_NOW + COOLDOWN_POLICY.quota_exceeded.baseMs).toISOString();
+    expect(snapshot.nextRetryAt).toBe(expected);
+  });
+
+  test("login expiry is classified as reauth-required and blocks that account", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    const { signal, snapshot } = await reportAccountFailure(
+      base,
+      "a",
+      { status: 401, text: "Session expired. Please sign in again." },
+      FIXED_NOW,
+      client,
+    );
+    expect(signal).toBe("login_expired");
+    const cooled = snapshot.accounts.find((account) => account.name === "a")!;
+    expect(cooled.requiresReauth).toBe(true);
+    expect(cooled.cooldownRemainingMs).toBe(COOLDOWN_POLICY.login_expired.baseMs);
+  });
+
+  test("signal classification covers quota, rate limit, captcha, and unknown", async () => {
+    const client = coreClient();
+    expect(await classifyFailureSignal({ text: "usage limit reached" }, client)).toBe("quota_exceeded");
+    expect(await classifyFailureSignal({ status: 429, text: "too many requests" }, client)).toBe("rate_limited");
+    expect(await classifyFailureSignal({ text: "unusual traffic from your computer" }, client)).toBe("blocked");
+    expect(await classifyFailureSignal({ text: "something odd happened" }, client)).toBe("unknown");
+    expect(await classifyFailureSignal({ signal: "quota_exceeded", text: "whatever" }, client)).toBe("quota_exceeded");
+  });
+
+  test("status json carries the fields the CLI prints", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    await recordAccountSuccess(base, "a", FIXED_NOW, client);
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW + 1_000, client);
+    const snapshot = await getAccountsSnapshot(base, FIXED_NOW + 2_000);
+    expect(snapshot.active).toBe("b");
+    expect(snapshot.selected).toBe("b");
+    expect(snapshot.rotationEnabled).toBe(true);
+    expect(snapshot.policy.pollIntervalMs).toBe(60_000);
+    expect(snapshot.policy.pollMaxIntervalMs).toBe(900_000);
+    expect(snapshot.policy.waitMaxMs).toBe(600_000);
+    const a = snapshot.accounts.find((account) => account.name === "a")!;
+    expect(a.lastSuccessAt).not.toBeNull();
+    expect(a.lastFailureAt).not.toBeNull();
+    expect(a.lastFailureSignal).toBe("quota_exceeded");
+    expect(a.cooldownUntil).not.toBeNull();
+    // Serializes to plain JSON with no undefined fields.
+    expect(JSON.parse(JSON.stringify(snapshot)).accounts).toHaveLength(2);
+  });
+});
+
+describe("quota recovery polling", () => {
+  /** Deterministic clock + sleep recorder: sleep advances virtual time. */
+  function fakeClock(start: number) {
+    let current = start;
+    const sleeps: number[] = [];
+    return {
+      now: () => current,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        current += ms;
+      },
+      advance: (ms: number) => {
+        current += ms;
+      },
+      sleeps,
+    };
+  }
+
+  test("waits through full cooldown, then resumes on the recovered account", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    // Both accounts hit a 1-minute rate limit at t0.
+    await reportAccountFailure(base, "a", { signal: "rate_limited", retryAfterSeconds: 60 }, FIXED_NOW, client);
+    await reportAccountFailure(base, "b", { signal: "rate_limited", retryAfterSeconds: 90 }, FIXED_NOW, client);
+    const before = await getAccountsSnapshot(base, FIXED_NOW + 1);
+    expect(before.state).toBe("waiting_for_quota");
+
+    const clock = fakeClock(FIXED_NOW + 1_000);
+    const result = await waitForAccountRecovery(base, {
+      client,
+      now: clock.now,
+      sleep: clock.sleep,
+      policy: { pollIntervalMs: 60_000, pollMaxIntervalMs: 900_000, waitMaxMs: 600_000 },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.account).toBe("a");
+    // Cooldown expired by the clock, no success recorded yet: the caller must attempt it.
+    expect(result.verified).toBe(false);
+    expect(clock.sleeps.length).toBeGreaterThan(0);
+    expect(Math.min(...clock.sleeps)).toBeGreaterThan(0);
+  });
+
+  test("a success recorded during the wait is honoured and reported as verified", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW, client);
+    await reportAccountFailure(base, "b", { signal: "quota_exceeded" }, FIXED_NOW, client);
+
+    const clock = fakeClock(FIXED_NOW);
+    let recorded = false;
+    const result = await waitForAccountRecovery(base, {
+      client,
+      now: clock.now,
+      sleep: async (ms) => {
+        await clock.sleep(ms);
+        if (!recorded) {
+          recorded = true;
+          // The browser side succeeded on a after quota reset.
+          await recordAccountSuccess(base, "a", clock.now(), client);
+        }
+      },
+      policy: { pollIntervalMs: 60_000, waitMaxMs: 600_000 },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.account).toBe("a");
+    expect(result.verified).toBe(true);
+  });
+
+  test("a probe that never confirms keeps the account out and ends in a retry_after timeout", async () => {
+    const base = makeBase(["a"], { active: "a", order: ["a"] });
+    const client = coreClient();
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW, client);
+
+    const clock = fakeClock(FIXED_NOW);
+    const result = await waitForQuotaOrFail(base, {
+      client,
+      now: clock.now,
+      sleep: clock.sleep,
+      probe: () => false,
+      policy: { pollIntervalMs: 60_000, pollMaxIntervalMs: 900_000, waitMaxMs: 600_000 },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.state).toBe("waiting_for_quota");
+    expect(result.retryAfter).not.toBeNull();
+    expect(result.retryAfterMs).toBeGreaterThan(0);
+    expect(result.error).toContain("retry_after=");
+    // The wait never exceeded its budget.
+    const total = clock.sleeps.reduce((sum, ms) => sum + ms, 0);
+    expect(total).toBeLessThanOrEqual(600_000);
+  });
+
+  test("wait budget is enforced: a long cooldown returns retry_after instead of hanging", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    // 30-minute quota cooldown, 5-minute wait budget.
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW, client);
+    await reportAccountFailure(base, "b", { signal: "quota_exceeded" }, FIXED_NOW, client);
+
+    const clock = fakeClock(FIXED_NOW);
+    const policy: Partial<RotationPolicy> = { pollIntervalMs: 60_000, pollMaxIntervalMs: 900_000, waitMaxMs: 300_000 };
+    const result = await waitForQuotaOrFail(base, { client, now: clock.now, sleep: clock.sleep, policy });
+
+    expect(result.ok).toBe(false);
+    expect(result.waitedMs).toBeGreaterThan(240_000);
+    expect(result.waitedMs).toBeLessThanOrEqual(300_000);
+    expect(result.retryAfterMs).toBeGreaterThan(1_000_000);
+    expect(result.retryAfter).toBe(new Date(FIXED_NOW + COOLDOWN_POLICY.quota_exceeded.baseMs).toISOString());
+  });
+
+  test("poll interval backs off from the configured interval up to the cap", async () => {
+    const base = makeBase(["a"], { active: "a", order: ["a"] });
+    const client = coreClient();
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW, client);
+
+    const clock = fakeClock(FIXED_NOW);
+    await waitForQuotaOrFail(base, {
+      client,
+      now: clock.now,
+      sleep: clock.sleep,
+      probe: () => false,
+      policy: { pollIntervalMs: 1_000, pollMaxIntervalMs: 8_000, waitMaxMs: 40_000 },
+    });
+
+    // Sleeps are bounded by the interval and by the cooldown boundary, and the interval grows.
+    expect(clock.sleeps[0]).toBeLessThanOrEqual(1_000);
+    expect(Math.max(...clock.sleeps)).toBeLessThanOrEqual(COOLDOWN_POLICY.quota_exceeded.baseMs);
+    const grew = clock.sleeps.some((ms, index) => index > 0 && ms > clock.sleeps[0]!);
+    expect(grew).toBe(true);
+  });
+
+  test("a base with no profiles still serves the implicit default account", async () => {
+    const base = makeTempDir("gemination-rot-empty-");
+    const client = coreClient();
+    const snapshot = await buildAccountsSnapshot(base, readAccountsFile(base), getRotationRoster(base), FIXED_NOW, client);
+    expect(snapshot.state).toBe("ready");
+    expect(snapshot.selected).toBe("default");
+    const result = await waitForAccountRecovery(base, { client, policy: { waitMaxMs: 1_000 } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.account).toBe("default");
+  });
+
+  test("resolveActiveAccountName follows the sticky pointer then rotation", async () => {
+    const base = makeBase(["a", "b"], { active: "b", order: ["a", "b"] });
+    const client = coreClient();
+    await recordAccountSuccess(base, "b", FIXED_NOW, client);
+    expect(await resolveActiveAccountName(base, FIXED_NOW + 1)).toBe("b");
+    await reportAccountFailure(base, "b", { signal: "quota_exceeded" }, FIXED_NOW + 2, client);
+    expect(await resolveActiveAccountName(base, FIXED_NOW + 3)).toBe("a");
+  });
+});
+
+describe("work-scoped context across account switches", () => {
+  test("context is stored per work key and survives a handoff to another account", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    await recordWorkContext(
+      base,
+      "proj-gemination",
+      { lastProgressSummary: "rotation core wired", openFiles: ["src/accounts.ts"], threadId: "thread-7" },
+      { account: "a", now: FIXED_NOW, client },
+    );
+    // Account a hits quota; work moves to b with the same context.
+    await reportAccountFailure(base, "a", { signal: "quota_exceeded" }, FIXED_NOW + 1_000, client);
+    await recordWorkContext(
+      base,
+      "proj-gemination",
+      {
+        openFiles: ["src/tools.ts"],
+        lastSuccessAt: FIXED_NOW + 2_000,
+        handoff: { from: "a", to: "b", at: FIXED_NOW + 2_000 },
+      },
+      { account: "b", now: FIXED_NOW + 2_000, client },
+    );
+
+    const context = await getWorkContext(base, "proj-gemination", { client });
+    expect(context).not.toBeNull();
+    expect(context!.lastProgressSummary).toBe("rotation core wired");
+    expect(context!.openFiles).toEqual(["src/accounts.ts", "src/tools.ts"]);
+    expect(context!.threadId).toBe("thread-7");
+    expect(context!.lastAccount).toBe("b");
+    expect(context!.lastSuccessAt).toBe(FIXED_NOW + 2_000);
+    expect(context!.handoffs).toHaveLength(1);
+    expect(context!.handoffs[0]).toMatchObject({ from: "a", to: "b" });
+  });
+
+  test("a handoff carries the same context to the next account", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    await recordWorkContext(
+      base,
+      "proj-1",
+      { lastProgressSummary: "tests written", openFiles: ["tests/accounts.test.ts"], threadId: "t-1" },
+      { account: "a", now: FIXED_NOW, client },
+    );
+    const handed = await buildHandoffContext(base, "proj-1", "a", "b", { now: FIXED_NOW + 5_000, client });
+    expect(handed.lastProgressSummary).toBe("tests written");
+    expect(handed.openFiles).toEqual(["tests/accounts.test.ts"]);
+    expect(handed.threadId).toBe("t-1");
+    expect(handed.lastAccount).toBe("b");
+    expect(handed.handoffs.at(-1)).toMatchObject({ from: "a", to: "b", at: FIXED_NOW + 5_000 });
+  });
+
+  test("a handoff with no recorded summary says so instead of implying context was captured", async () => {
+    const base = makeBase(["a", "b"], { active: "a", order: ["a", "b"] });
+    const client = coreClient();
+    const handed = await buildHandoffContext(base, "fresh-work", "a", "b", { now: FIXED_NOW, client });
+    expect(handed.lastProgressSummary).toBe("");
+    expect(handed.handoffs[0]?.note).toContain("기록된 진행 요약 없음");
+  });
+
+  test("context is persisted to disk so a restart keeps it", async () => {
+    const base = makeBase(["a"]);
+    const client = coreClient();
+    await recordWorkContext(base, "work-1", { lastProgressSummary: "half done" }, { account: "a", client });
+    // A fresh client simulates a restart: the sidecar has no memory of it.
+    const fresh = coreClient();
+    const context = await getWorkContext(base, "work-1", { client: fresh });
+    expect(context?.lastProgressSummary).toBe("half done");
+    const listed = await listWorkContexts(base, { client: fresh });
+    expect(listed.map((item) => item.workKey)).toEqual(["work-1"]);
+  });
+
+  test("missing work key returns null and list is empty", async () => {
+    const base = makeBase([]);
+    const client = coreClient();
+    expect(await getWorkContext(base, "nope", { client })).toBeNull();
+    expect(await listWorkContexts(base, { client })).toEqual([]);
+  });
+});

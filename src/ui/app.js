@@ -28,6 +28,7 @@
   let lastFullAuditKey = "";
   let lastAuditFilterKey = "";
   let lastLocalClientsKey = "";
+  let lastAccountsKey = "";
   let lastSnippetJson = "";
 
   const shellEl = document.getElementById("appShell");
@@ -249,6 +250,86 @@
     pillEl.textContent = "오프라인 (연결 끊김)";
     document.getElementById("readyTunnelText").textContent = "연결 끊김";
     document.getElementById("readyTunnelSub").textContent = "터미널에서 서버 상태를 확인하세요.";
+  }
+
+  function renderAccounts(accounts) {
+    if (!accounts) return;
+    const rotationToggle = document.getElementById("chkAccountsRotation");
+    if (rotationToggle && document.activeElement !== rotationToggle) {
+      rotationToggle.checked = Boolean(accounts.rotationEnabled);
+    }
+    const key = JSON.stringify(accounts);
+    if (key === lastAccountsKey) return;
+    lastAccountsKey = key;
+
+    const list = document.getElementById("accountsList");
+    list.replaceChildren();
+    for (const account of accounts.accounts || []) {
+      const li = document.createElement("li");
+      const row = document.createElement("div");
+      row.className = "account-row";
+
+      const name = document.createElement("span");
+      name.className = "account-name";
+      name.textContent = account.name;
+      row.append(name);
+
+      if (account.active) {
+        const tag = document.createElement("span");
+        tag.className = "tag tag-accent";
+        tag.textContent = "활성";
+        row.append(tag);
+      }
+      if (!account.available) {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        const until = account.cooldownUntil ? new Date(account.cooldownUntil).toLocaleTimeString() : "-";
+        tag.textContent = `쿨다운 ~${until}${account.cooldownSource === "retry-after" ? " (Retry-After)" : ""}`;
+        row.append(tag);
+      }
+      if (account.requiresReauth) {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = "재로그인 필요";
+        row.append(tag);
+      }
+      const detail = document.createElement("span");
+      detail.className = "muted-meta";
+      detail.textContent = account.profileRef
+        ? `${account.browser || "chromium"} · ${account.profileLabel || account.profileRef}`
+        : account.browserProfileInitialized
+          ? "전용 브라우저 프로필"
+          : "브라우저 프로필 미설정";
+      row.append(detail);
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn btn-compact";
+      openBtn.textContent = "열기";
+      openBtn.addEventListener("click", async () => {
+        setBusy(openBtn, true, "여는 중...");
+        try {
+          const res = await apiPost("/_local/accounts/open", { name: account.name });
+          showToast(res.opened ? `${account.name} 계정으로 Gemini Web을 열었습니다.` : (res.note || "브라우저를 열지 못했습니다."));
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          setBusy(openBtn, false);
+        }
+      });
+      row.append(openBtn);
+
+      li.append(row);
+      list.append(li);
+    }
+
+    const stateEl = document.getElementById("accountsStateText");
+    const stateLabels = {
+      ready: `사용 가능: ${accounts.selected || "-"}`,
+      waiting_for_quota: `전 계정 쿨다운 — 다음 재시도 ${accounts.nextRetryAt || "알 수 없음"}`,
+      "no-accounts": "등록된 계정 없음",
+    };
+    stateEl.textContent = stateLabels[accounts.state] || accounts.state || "";
   }
 
   function renderStatus(data) {
@@ -474,6 +555,8 @@
     bpBadge.className = bp.initialized ? "status-pill is-ok" : "status-pill";
     bpBadge.textContent = bp.initialized ? "전용 프로필 초기화됨" : "첫 로그인 대기";
     document.getElementById("browserProfilePath").textContent = bp.profileDir || "-";
+
+    renderAccounts(data.accounts);
 
     const clients = data.oauthClients || [];
     const clientsKey = JSON.stringify(clients);
@@ -1060,6 +1143,18 @@
       showToast("stdio MCP JSON 설정을 복사했습니다.");
     } catch {
       showToast("JSON 복사 실패 — 위 박스 내용을 직접 복사하세요.");
+    }
+  });
+
+  document.getElementById("chkAccountsRotation").addEventListener("change", async (e) => {
+    const enabled = e.currentTarget.checked;
+    try {
+      await apiPost("/_local/accounts/rotation", { enabled });
+      showToast(`계정 로테이션 ${enabled ? "켜짐" : "꺼짐"}`);
+      await refresh();
+    } catch (err) {
+      e.currentTarget.checked = !enabled;
+      showToast(err.message);
     }
   });
 

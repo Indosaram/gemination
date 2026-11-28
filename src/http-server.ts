@@ -11,6 +11,13 @@ import {
   openTailscaleApp,
   resetDedicatedBrowserProfile,
 } from "./browser-launcher.ts";
+import {
+  getAccountsBaseDir,
+  getAccountsSnapshot,
+  openAccountBrowser,
+  setRotationEnabled,
+} from "./accounts.ts";
+import { discoverBrowserProfiles } from "./browser-driver.ts";
 import { expandTilde, normalizeRoots, saveConfig } from "./config.ts";
 import {
   getDashboardCss,
@@ -510,6 +517,8 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           tailscaleStatus,
           cloudflaredInstalled,
           browserProfile,
+          accounts: await getAccountsSnapshot(options.configDir),
+          browserProfiles: discoverBrowserProfiles(),
           serviceStatus,
           config: {
             port: mcpBoundPort,
@@ -786,8 +795,18 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
               urlParam = GEMINI_WEB_URL;
             }
           }
+          // Open the account the rotation policy would use, so the browser window and the
+          // account registry cannot disagree about which Google account is active.
+          const snapshot = await getAccountsSnapshot(options.configDir);
+          const account = snapshot.selected ?? snapshot.active;
+          if (account) {
+            const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);
+            if (opened.opened) {
+              return localJson({ ok: true, ...opened, account });
+            }
+          }
           const launched = openGeminiLoginWindow(options.configDir, { mode, url: urlParam });
-          return localJson({ ok: true, ...launched });
+          return localJson({ ok: true, ...launched, account });
         }
 
         if (pathname === "/_local/clients/register") {
@@ -921,6 +940,39 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             masked: Boolean(options.config.shieldSecrets),
             composedPrompt,
           });
+        }
+
+        if (pathname === "/_local/accounts/rotation") {
+          let body: Record<string, unknown>;
+          try {
+            body = (await req.json()) as Record<string, unknown>;
+          } catch {
+            return localJson({ error: "JSON 본문 형식이 올바르지 않습니다." }, 400);
+          }
+          if (typeof body.enabled !== "boolean") {
+            return localJson({ error: "enabled(boolean)가 필요합니다." }, 400);
+          }
+          setRotationEnabled(getAccountsBaseDir(options.configDir), body.enabled);
+          return localJson({ ok: true, accounts: await getAccountsSnapshot(options.configDir) });
+        }
+
+        if (pathname === "/_local/accounts/open") {
+          let body: Record<string, unknown>;
+          try {
+            body = (await req.json()) as Record<string, unknown>;
+          } catch {
+            return localJson({ error: "JSON 본문 형식이 올바르지 않습니다." }, 400);
+          }
+          const name = typeof body.name === "string" ? body.name.trim() : "";
+          if (!name) {
+            return localJson({ error: "계정 이름이 필요합니다." }, 400);
+          }
+          const snapshot = await getAccountsSnapshot(options.configDir);
+          if (!snapshot.accounts.some((account) => account.name === name)) {
+            return localJson({ error: `알 수 없는 계정입니다: ${name}` }, 404);
+          }
+          const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), name, GEMINI_WEB_URL);
+          return localJson({ ok: true, ...opened, account: name });
         }
 
         if (pathname === "/_local/browser/reset-profile") {
