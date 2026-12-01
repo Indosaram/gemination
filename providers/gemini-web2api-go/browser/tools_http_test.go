@@ -15,7 +15,10 @@ const lookupDefinition = `{"type":"function","function":{"name":"lookup","descri
 // fileToolDefinitions mirror the shape of OMP's read and write tools.
 const fileToolDefinitions = `{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}},` +
 	`{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},` +
-	`{"type":"function","function":{"name":"seek","parameters":{"type":"object","properties":{"offset":{"type":"integer"},"whence":{"enum":[9007199254740992]}},"required":["offset"]}}}`
+	`{"type":"function","function":{"name":"seek","parameters":{"type":"object","properties":{"offset":{"type":"integer"},"whence":{"enum":[9007199254740992]}},"required":["offset"]}}},` +
+	`{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{"depth":{"type":"integer","minimum":1,"maximum":5},` +
+	`"after":{"type":"number","exclusiveMinimum":0.5},"ratio":{"type":"number","maximum":1,"exclusiveMaximum":true},` +
+	`"name":{"type":"string","minLength":1,"maxLength":3},"tags":{"type":"array","maxItems":1}}}}}`
 
 func fencedCall(payload string) string {
 	return "```tool_call\n" + payload + "\n```"
@@ -164,6 +167,23 @@ func TestChatChecksCallsAgainstTheToolSchema(t *testing.T) {
 			`[Gemination did not run tool call "seek": arguments.whence is not one of the allowed values]`},
 		{"exponent beyond int64", boundCall("seek", `{"offset":1e99999999999999999999}`), "",
 			`[Gemination did not run tool call "seek": arguments.offset must be integer]`},
+		{"above maximum", boundCall("list", `{"depth":6}`), "",
+			`[Gemination did not run tool call "list": arguments.depth must be at most 5]`},
+		{"below minimum", boundCall("list", `{"depth":0}`), "",
+			`[Gemination did not run tool call "list": arguments.depth must be at least 1]`},
+		{"equal maximum", boundCall("list", `{"depth":5.0}`), `{"depth":5.0}`, ""},
+		{"exclusive bound", boundCall("list", `{"after":0.5}`), "",
+			`[Gemination did not run tool call "list": arguments.after must be greater than 0.5]`},
+		{"just past exclusive bound", boundCall("list", `{"after":0.50000000000000000001}`), `{"after":0.50000000000000000001}`, ""},
+		{"draft 4 exclusive maximum", boundCall("list", `{"ratio":1}`), "",
+			`[Gemination did not run tool call "list": arguments.ratio must be less than 1]`},
+		{"too short", boundCall("list", `{"name":""}`), "",
+			`[Gemination did not run tool call "list": arguments.name must be at least 1 characters long]`},
+		{"too long", boundCall("list", `{"name":"한글한글"}`), "",
+			`[Gemination did not run tool call "list": arguments.name must be at most 3 characters long]`},
+		{"length counts characters", boundCall("list", `{"name":"한글한"}`), `{"name":"한글한"}`, ""},
+		{"too many items", boundCall("list", `{"tags":["a","b"]}`), "",
+			`[Gemination did not run tool call "list": arguments.tags must have at most 1 items]`},
 		{"prompt example", "```tool_call\n{\"nonce\": \"{{NONCE}}\", \"name\": \"example.run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```", "",
 			"[Gemination did not run a tool call: it is not an allowed tool]"},
 	}

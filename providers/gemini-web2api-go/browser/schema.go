@@ -2,19 +2,24 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // checkArguments reports why arguments break a tool's parameters schema, or
 // "" when they fit. It applies the keywords tool schemas rely on: type, enum,
-// properties, required, additionalProperties, and items. Other keywords are
-// not checked. Numbers are compared without rounding them first.
+// const, properties, required, additionalProperties, items, minimum, maximum,
+// exclusiveMinimum, exclusiveMaximum, minLength, maxLength, minItems, and
+// maxItems. Other keywords are left to the client that receives the call.
+// Numbers are compared without rounding them first.
 func checkArguments(schema json.RawMessage, arguments string) string {
 	if !present(schema) {
 		return ""
@@ -48,14 +53,74 @@ func checkValue(rules, value any, path string) string {
 		!slices.ContainsFunc(options, func(option any) bool { return sameJSON(option, value) }) {
 		return path + " is not one of the allowed values"
 	}
+	if expected, ok := schema["const"]; ok && !sameJSON(expected, value) {
+		return path + " is not the allowed value"
+	}
 	switch value := value.(type) {
 	case map[string]any:
 		return checkObject(schema, value, path)
 	case []any:
+		if problem := checkCount(schema, "Items", len(value), path, "have %s %s items"); problem != "" {
+			return problem
+		}
 		for index, item := range value {
 			if problem := checkValue(schema["items"], item, fmt.Sprintf("%s[%d]", path, index)); problem != "" {
 				return problem
 			}
+		}
+	case string:
+		// JSON Schema counts a string's length in characters, not bytes.
+		return checkCount(schema, "Length", utf8.RuneCountInString(value), path, "be %s %s characters long")
+	case json.Number:
+		return checkBounds(schema, value, path)
+	}
+	return ""
+}
+
+// checkBounds applies minimum and maximum, and exclusiveMinimum and
+// exclusiveMaximum in both their draft 4 boolean and later number forms. A
+// bound that cannot be compared exactly rejects the value.
+func checkBounds(schema map[string]any, value json.Number, path string) string {
+	limits := []struct {
+		keyword, exclusive  string
+		outside             int
+		inclusive, strictly string
+	}{
+		{"minimum", "exclusiveMinimum", -1, "at least", "greater than"},
+		{"maximum", "exclusiveMaximum", 1, "at most", "less than"},
+	}
+	for _, limit := range limits {
+		if bound, ok := schema[limit.keyword].(json.Number); ok {
+			strict := schema[limit.exclusive] == true
+			if order, ok := compareNumbers(value, bound); !ok || order == limit.outside || strict && order == 0 {
+				relation := limit.inclusive
+				if strict {
+					relation = limit.strictly
+				}
+				return fmt.Sprintf("%s must be %s %s", path, relation, bound)
+			}
+		}
+		if bound, ok := schema[limit.exclusive].(json.Number); ok {
+			if order, ok := compareNumbers(value, bound); !ok || order != -limit.outside {
+				return fmt.Sprintf("%s must be %s %s", path, limit.strictly, bound)
+			}
+		}
+	}
+	return ""
+}
+
+// checkCount applies the min and max forms of keyword, such as minLength and
+// maxLength, to count. phrase completes "<path> must ".
+func checkCount(schema map[string]any, keyword string, count int, path, phrase string) string {
+	size := json.Number(strconv.Itoa(count))
+	if bound, ok := schema["min"+keyword].(json.Number); ok {
+		if order, ok := compareNumbers(size, bound); !ok || order < 0 {
+			return fmt.Sprintf("%s must "+phrase, path, "at least", bound)
+		}
+	}
+	if bound, ok := schema["max"+keyword].(json.Number); ok {
+		if order, ok := compareNumbers(size, bound); !ok || order > 0 {
+			return fmt.Sprintf("%s must "+phrase, path, "at most", bound)
 		}
 	}
 	return ""
@@ -165,6 +230,39 @@ func decimalParts(number json.Number) (negative bool, digits string, exponent in
 		return false, "", 0, false
 	}
 	return negative, significant, exponent + shift, true
+}
+
+// compareNumbers orders two JSON numbers exactly. ok is false when either
+// has a power of ten that decimalParts cannot represent.
+func compareNumbers(left, right json.Number) (order int, ok bool) {
+	leftNegative, leftDigits, leftExponent, leftOK := decimalParts(left)
+	rightNegative, rightDigits, rightExponent, rightOK := decimalParts(right)
+	if !leftOK || !rightOK {
+		return 0, false
+	}
+	sign := func(negative bool, digits string) int {
+		switch {
+		case digits == "":
+			return 0
+		case negative:
+			return -1
+		}
+		return 1
+	}
+	leftSign, rightSign := sign(leftNegative, leftDigits), sign(rightNegative, rightDigits)
+	if leftSign != rightSign || leftSign == 0 {
+		return cmp.Compare(leftSign, rightSign), true
+	}
+	// The leading digit's power of ten orders the magnitudes. When it is the
+	// same, the digit strings order them: neither has trailing zeros, so a
+	// shorter prefix is the smaller number.
+	leftLead := new(big.Int).Add(big.NewInt(leftExponent), big.NewInt(int64(len(leftDigits))))
+	rightLead := new(big.Int).Add(big.NewInt(rightExponent), big.NewInt(int64(len(rightDigits))))
+	order = leftLead.Cmp(rightLead)
+	if order == 0 {
+		order = strings.Compare(leftDigits, rightDigits)
+	}
+	return order * leftSign, true
 }
 
 func sameJSON(left, right any) bool {
