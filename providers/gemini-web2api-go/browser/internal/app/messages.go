@@ -263,8 +263,10 @@ func unwrapCodexResult(text string) (code, output string, ok bool) {
 // Gemini Web renders fences as HTML and drops their language label, so the
 // label cannot identify a call. A call is a top-level fence, with opening and
 // closing lines at column 0, whose whole body is exactly one JSON object with
-// this request's nonce. Every other block, including quoted, indented, nested,
-// unclosed, and malformed ones, stays in the text unchanged.
+// this request's nonce. A fence indented by one to three spaces is still a
+// fence, so it and everything inside it stay text. Every other block,
+// including quoted, indented, nested, unclosed, and malformed ones, stays in
+// the text unchanged.
 func parseToolCalls(text, nonce string) (string, []ToolCall) {
 	if nonce == "" {
 		return strings.TrimSpace(text), nil
@@ -273,21 +275,28 @@ func parseToolCalls(text, nonce string) (string, []ToolCall) {
 	kept := make([]string, 0, len(lines))
 	var calls []ToolCall
 	for i := 0; i < len(lines); i++ {
-		marker, size, ok := openingFence(lines[i])
+		marker, size, indent, ok := openingFence(lines[i])
 		if !ok {
 			kept = append(kept, lines[i])
 			continue
 		}
-		end := i + 1
-		for end < len(lines) && !closingFence(lines[end], marker, size) {
-			end++
+		end, topLevel := i+1, false
+		for ; end < len(lines); end++ {
+			var closes bool
+			if closes, topLevel = closingFence(lines[end], marker, size); closes {
+				break
+			}
 		}
 		if end == len(lines) {
 			// An unclosed fence runs to the end of the document.
 			kept = append(kept, lines[i:]...)
 			break
 		}
-		if call := nonceCall(strings.Join(lines[i+1:end], "\n"), nonce); call != nil {
+		var call *ToolCall
+		if indent == 0 && topLevel {
+			call = nonceCall(strings.Join(lines[i+1:end], "\n"), nonce)
+		}
+		if call != nil {
 			calls = append(calls, *call)
 		} else {
 			kept = append(kept, lines[i:end+1]...)
@@ -297,24 +306,30 @@ func parseToolCalls(text, nonce string) (string, []ToolCall) {
 	return strings.TrimSpace(strings.Join(kept, "\n")), calls
 }
 
-// openingFence reports a CommonMark fence opening at column 0: three or more
-// backticks or tildes, and no backtick in a backtick fence's info string.
-func openingFence(line string) (byte, int, bool) {
+// openingFence reports a CommonMark fence opening indented by at most three
+// spaces: three or more backticks or tildes, and no backtick in a backtick
+// fence's info string. indent counts the leading spaces.
+func openingFence(line string) (marker byte, size, indent int, ok bool) {
 	line = strings.TrimSuffix(line, "\r")
-	if line == "" || line[0] != '`' && line[0] != '~' {
-		return 0, 0, false
+	trimmed := strings.TrimLeft(line, " ")
+	indent = len(line) - len(trimmed)
+	if indent > 3 || trimmed == "" || trimmed[0] != '`' && trimmed[0] != '~' {
+		return 0, 0, 0, false
 	}
-	size := len(line) - len(strings.TrimLeft(line, line[:1]))
-	if size < 3 || line[0] == '`' && strings.Contains(line[size:], "`") {
-		return 0, 0, false
+	size = len(trimmed) - len(strings.TrimLeft(trimmed, trimmed[:1]))
+	if size < 3 || trimmed[0] == '`' && strings.Contains(trimmed[size:], "`") {
+		return 0, 0, 0, false
 	}
-	return line[0], size, true
+	return trimmed[0], size, indent, true
 }
 
-// closingFence reports a column-0 run of at least size marker characters.
-func closingFence(line string, marker byte, size int) bool {
+// closingFence reports a run of at least size marker characters indented by
+// at most three spaces, and whether that run starts at column 0.
+func closingFence(line string, marker byte, size int) (closes, topLevel bool) {
 	line = strings.TrimRight(line, " \t\r")
-	return len(line) >= size && strings.Trim(line, string(marker)) == ""
+	trimmed := strings.TrimLeft(line, " ")
+	indent := len(line) - len(trimmed)
+	return indent <= 3 && len(trimmed) >= size && strings.Trim(trimmed, string(marker)) == "", indent == 0
 }
 
 // nonceCall decodes a block body that is exactly {"nonce", "name",
