@@ -333,8 +333,8 @@ func closingFence(line string, marker byte, size int) (closes, topLevel bool) {
 }
 
 // nonceCall decodes a block body that is exactly {"nonce", "name",
-// "arguments"} with the expected nonce. Any other body is not a call.
-// Arguments keep their original number literals.
+// "arguments"} with the expected nonce. Any other body, including one without
+// arguments, is not a call. Arguments keep their original number literals.
 func nonceCall(body, nonce string) *ToolCall {
 	var envelope map[string]json.RawMessage
 	if !singleObject([]byte(body), &envelope) {
@@ -350,11 +350,7 @@ func nonceCall(body, nonce string) *ToolCall {
 			return nil
 		}
 	}
-	arguments, present := envelope["arguments"]
-	if !present {
-		arguments = json.RawMessage(`{}`)
-	}
-	args, ok := objectArguments(arguments)
+	args, ok := objectArguments(envelope["arguments"])
 	if !ok {
 		return nil
 	}

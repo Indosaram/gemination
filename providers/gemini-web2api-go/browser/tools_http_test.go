@@ -93,6 +93,7 @@ func TestChatRunsOnlyTopLevelCallsWithTheRequestNonce(t *testing.T) {
 		"  ````markdown\n" + boundCall("lookup", `{"query":"indented"}`) + "\n  ````",
 		"- item\n  ```\n  {\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"listed\"}}\n  ```",
 		`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"plain"}}`,
+		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\"}\n```",
 		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"extra\"},\"run\":true}\n```",
 		"```\n" + `{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"first"}}` + "\n" +
 			`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"second"}}` + "\n```",
