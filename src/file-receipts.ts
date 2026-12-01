@@ -219,14 +219,19 @@ function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boole
 // The latest change to the path decides: a retry repeats a request only when
 // that change, or a later no-op of the same request, left the current bytes.
 // A pending record counts as a change only when the file holds its result;
-// otherwise the request that wrote it failed before changing the file.
+// otherwise the request that wrote it failed before changing the file. A
+// pending record without a final record stopped before completing its
+// receipt, so a retry it explains is a duplicate however late it comes.
 export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceipt | undefined {
   const now = Date.now();
+  const finished = new Set<string>();
   for (const { request, pending, ...receipt } of readRecords(configDir)) {
     if (receipt.path !== lookup.path || receipt.duplicateOf) continue;
+    const unfinished = pending && !finished.has(receipt.operationId);
+    if (!pending) finished.add(receipt.operationId);
     const age = now - Date.parse(receipt.at);
     if (receipt.afterSha256 === lookup.afterSha256 && request && sameRequest(request, lookup.request)
-        && (request.kind !== "append" || (age >= 0 && age <= APPEND_RETRY_MS))) {
+        && (request.kind !== "append" || unfinished || (age >= 0 && age <= APPEND_RETRY_MS))) {
       return receipt;
     }
     if (receipt.changed && (!pending || receipt.afterSha256 === lookup.afterSha256)) return undefined;
