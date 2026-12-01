@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { defaultConfig } from "../src/config.ts";
-import { readRecentFileReceipts } from "../src/file-receipts.ts";
+import { readRecentFileReceipts, withFileReceiptWriter } from "../src/file-receipts.ts";
 import { ProcessManager } from "../src/process-manager.ts";
 import { AuditLogger } from "../src/security.ts";
 import { createGeminationMcpServer } from "../src/tools.ts";
@@ -269,6 +269,24 @@ describe("Gemination MCP tools", () => {
     } finally {
       await close();
     }
+  });
+
+  test("file receipt records the pending operation before the file changes", () => {
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    let ledgerAtMutation = "";
+    const receipt = withFileReceiptWriter(configDir, (record) => record({
+      tool: "write_file",
+      path: join(workspaceDir, "log.txt"),
+      beforeSha256: null,
+      afterSha256: "0".repeat(64),
+      bytes: 1,
+      changed: true,
+    }, { kind: "append", contentSha256: "0".repeat(64) }, () => {
+      ledgerAtMutation = readFileSync(ledgerPath, "utf8");
+    }));
+
+    const lines = ledgerAtMutation.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
+    expect(lines).toEqual([expect.objectContaining({ operationId: receipt.operationId, pending: true })]);
   });
 
   test("file receipt does not repeat an append whose final receipt was lost after ten minutes", async () => {
