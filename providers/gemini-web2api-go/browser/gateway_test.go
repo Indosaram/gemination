@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -66,6 +67,80 @@ func TestChatRequiresBearerAndReturnsText(t *testing.T) {
 	}
 	if actual := g.prompt(t); actual != "A fixture question" {
 		t.Fatalf("driver prompt = %q", actual)
+	}
+}
+
+// Gemini Web shows these sentences in place of an answer when it fails a turn.
+var geminiErrorSentences = []string{
+	"I encountered an error doing what you asked. Could you try again?",
+	"Sorry, something went wrong. Please try your request again.",
+}
+
+func TestGeminiErrorSentenceIsARetryableUpstreamError(t *testing.T) {
+	for _, sentence := range geminiErrorSentences {
+		for _, input := range []string{validChat, strings.TrimSuffix(validChat, "}") + `,"stream":true}`} {
+			g := startTestGateway(t, driverPlan{Reply: sentence + "\n"})
+			response, body := g.chat(t, input)
+			assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+			if response.Header.Get("Content-Type") != "application/json" || !strings.Contains(string(body), `"type":"upstream_error"`) {
+				t.Fatalf("error reply response = %q", body)
+			}
+		}
+	}
+
+	tests := []struct {
+		name, reply, tools string
+		calls              int
+	}{
+		{"longer reply", geminiErrorSentences[1] + " Here is the answer anyway.", "", 0},
+		{"quoted sentence", "Gemini sometimes says \"" + geminiErrorSentences[0] + "\"", "", 0},
+		{"sentence with a tool call", geminiErrorSentences[0] + "\n\n" + boundCall("lookup", `{"query":"rain"}`), lookupDefinition, 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := startTestGateway(t, driverPlan{Reply: test.reply})
+			input := validChat
+			if test.tools != "" {
+				input = toolChat(test.tools, "Use the lookup tool.")
+			}
+			response, body := g.chat(t, input)
+			choice := readCompletion(t, response, body)
+			if len(choice.Message.ToolCalls) != test.calls || choice.Message.Content == nil {
+				t.Fatalf("completion = %+v", choice)
+			}
+			if test.calls == 0 && *choice.Message.Content != test.reply ||
+				test.calls == 1 && *choice.Message.Content != geminiErrorSentences[0] {
+				t.Fatalf("content = %q", *choice.Message.Content)
+			}
+		})
+	}
+}
+
+func TestChatSendsTheSamePromptAgainAfterAGeminiErrorSentence(t *testing.T) {
+	g := startTestGateway(t, driverPlan{Reply: geminiErrorSentences[1]})
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+
+	plan, err := json.Marshal(driverPlan{Reply: "Recovered answer."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(g.scriptPath, plan, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(g.scriptPath + ".started"); err != nil {
+		t.Fatal(err)
+	}
+	response, body = g.chat(t, validChat)
+	choice := readCompletion(t, response, body)
+	if choice.Message.Content == nil || *choice.Message.Content != "Recovered answer." || choice.FinishReason != "stop" {
+		t.Fatalf("retry completion = %+v", choice)
+	}
+	if _, err := os.Stat(g.scriptPath + ".started"); err != nil {
+		t.Fatalf("retry did not reach the driver: %v", err)
+	}
+	if prompt := g.prompt(t); prompt != "What is next?" {
+		t.Fatalf("retry prompt = %q", prompt)
 	}
 }
 

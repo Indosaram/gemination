@@ -16,6 +16,14 @@ import (
 
 const modelID = "gemini-web"
 
+// geminiErrorReplies are the sentences Gemini Web shows in place of an answer
+// when it fails a turn. A reply that is exactly one of them carries no tool
+// call, so the client can send the same request again.
+var geminiErrorReplies = map[string]bool{
+	"I encountered an error doing what you asked. Could you try again?": true,
+	"Sorry, something went wrong. Please try your request again.":       true,
+}
+
 type gateway struct {
 	keyDigest [sha256.Size]byte
 	driver    browserDriver
@@ -95,6 +103,10 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	text, calls, valid := request.tools.parseReply(text)
 	if !valid {
 		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
+		return
+	}
+	if len(calls) == 0 && geminiErrorReplies[strings.TrimSpace(text)] {
+		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
 		return
 	}
 	writeCompletion(w, request.stream, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})
