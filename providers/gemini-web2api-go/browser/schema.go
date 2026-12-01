@@ -133,13 +133,38 @@ func hasType(value any, name string) bool {
 
 // isInteger accepts 3, 3.0 and 3e2 without rounding long digit strings.
 func isInteger(number json.Number) bool {
-	text := string(number)
-	if strings.ContainsAny(text, "eE") {
-		value, err := strconv.ParseFloat(text, 64)
-		return err == nil && value == math.Trunc(value)
+	_, digits, exponent, ok := decimalParts(number)
+	return ok && (digits == "" || exponent >= 0)
+}
+
+// decimalParts splits a JSON number into its sign, its significant digits
+// without leading or trailing zeros, and a power of ten, so 300, 300.0 and 3e2
+// give the same parts. Zero has no digits and no sign. ok is false when the
+// power of ten does not fit in an int64; such a number matches nothing.
+func decimalParts(number json.Number) (negative bool, digits string, exponent int64, ok bool) {
+	text, negative := strings.CutPrefix(string(number), "-")
+	if at := strings.IndexAny(text, "eE"); at >= 0 {
+		var err error
+		if exponent, err = strconv.ParseInt(text[at+1:], 10, 64); err != nil {
+			return false, "", 0, false
+		}
+		text = text[:at]
 	}
-	_, fraction, _ := strings.Cut(text, ".")
-	return strings.Trim(fraction, "0") == ""
+	whole, fraction, _ := strings.Cut(text, ".")
+	if exponent < math.MinInt64+int64(len(fraction)) {
+		return false, "", 0, false
+	}
+	exponent -= int64(len(fraction))
+	digits = strings.TrimLeft(whole+fraction, "0")
+	significant := strings.TrimRight(digits, "0")
+	if significant == "" {
+		return false, "", 0, true
+	}
+	zeros := int64(len(digits) - len(significant))
+	if exponent > math.MaxInt64-zeros {
+		return false, "", 0, false
+	}
+	return negative, significant, exponent + zeros, true
 }
 
 func sameJSON(left, right any) bool {
@@ -149,12 +174,10 @@ func sameJSON(left, right any) bool {
 		if !ok {
 			return false
 		}
-		if left == right {
-			return true
-		}
-		a, errA := strconv.ParseFloat(string(left), 64)
-		b, errB := strconv.ParseFloat(string(right), 64)
-		return errA == nil && errB == nil && a == b
+		leftNegative, leftDigits, leftExponent, leftOK := decimalParts(left)
+		rightNegative, rightDigits, rightExponent, rightOK := decimalParts(right)
+		return leftOK && rightOK && leftNegative == rightNegative &&
+			leftDigits == rightDigits && leftExponent == rightExponent
 	case map[string]any:
 		right, ok := right.(map[string]any)
 		if !ok || len(left) != len(right) {

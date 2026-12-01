@@ -15,7 +15,7 @@ const lookupDefinition = `{"type":"function","function":{"name":"lookup","descri
 // fileToolDefinitions mirror the shape of OMP's read and write tools.
 const fileToolDefinitions = `{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}},` +
 	`{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},` +
-	`{"type":"function","function":{"name":"seek","parameters":{"type":"object","properties":{"offset":{"type":"integer"}},"required":["offset"]}}}`
+	`{"type":"function","function":{"name":"seek","parameters":{"type":"object","properties":{"offset":{"type":"integer"},"whence":{"enum":[9007199254740992]}},"required":["offset"]}}}`
 
 func fencedCall(payload string) string {
 	return "```tool_call\n" + payload + "\n```"
@@ -147,6 +147,14 @@ func TestChatChecksCallsAgainstTheToolSchema(t *testing.T) {
 		{"wrong type", boundCall("read", `{"path":3}`), "",
 			`[Gemination did not run tool call "read": arguments.path must be string]`},
 		{"fractional integer", boundCall("seek", `{"offset":1.5}`), "",
+			`[Gemination did not run tool call "seek": arguments.offset must be integer]`},
+		{"exponent integer", boundCall("seek", `{"offset":3e2}`), `{"offset":3e2}`, ""},
+		{"fraction below float precision", boundCall("seek", `{"offset":1.0000000000000001e0}`), "",
+			`[Gemination did not run tool call "seek": arguments.offset must be integer]`},
+		{"equal enum number", boundCall("seek", `{"offset":0,"whence":9007199254740992.0}`), `{"offset":0,"whence":9007199254740992.0}`, ""},
+		{"enum number past float precision", boundCall("seek", `{"offset":0,"whence":9007199254740993}`), "",
+			`[Gemination did not run tool call "seek": arguments.whence is not one of the allowed values]`},
+		{"exponent beyond int64", boundCall("seek", `{"offset":1e99999999999999999999}`), "",
 			`[Gemination did not run tool call "seek": arguments.offset must be integer]`},
 		{"prompt example", "```tool_call\n{\"nonce\": \"{{NONCE}}\", \"name\": \"example.run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```", "",
 			"[Gemination did not run a tool call: it is not an allowed tool]"},
