@@ -413,6 +413,22 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test.skipIf(process.platform === "win32")("file receipt ledger read refuses a FIFO without waiting for a writer", () => {
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    expect(Bun.spawnSync(["mkfifo", ledgerPath]).exitCode).toBe(0);
+    // A blocking open would hang this process, so read in a child with a deadline.
+    const script = `import { readRecentFileReceipts } from ${JSON.stringify(join(import.meta.dir, "../src/file-receipts.ts"))};
+try { readRecentFileReceipts(process.env.TEST_CONFIG_DIR, 20); console.log("read"); } catch (error) { console.log(error.message); }`;
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+      env: { ...process.env, TEST_CONFIG_DIR: configDir },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 4_000,
+    });
+
+    expect(result.stdout.toString().trim()).toBe("The file receipt ledger is not a regular file");
+  });
+
   test("run_command, background process lifecycle, and git_inspect", async () => {
     const { client, close } = await connectTestClient();
     try {

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import * as z from "zod/v4";
 import { ensureDirSecure } from "./config.ts";
@@ -157,13 +157,16 @@ function joinLine(prefix: Buffer, suffix: Buffer | null): Buffer | null {
 function* readRecords(configDir: string, maxBytes = Number.POSITIVE_INFINITY): Generator<FileReceiptRecord> {
   let fd: number;
   try {
-    fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), "r");
+    // A FIFO blocks a plain open until a writer appears, so open without waiting and check the type.
+    fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
     throw error;
   }
   try {
-    let offset = fstatSync(fd).size;
+    const ledger = fstatSync(fd);
+    if (!ledger.isFile()) throw new Error("The file receipt ledger is not a regular file");
+    let offset = ledger.size;
     const start = Math.max(0, offset - maxBytes);
     let suffix: Buffer | null = EMPTY_LINE;
     while (offset > start) {
