@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Script } from "node:vm";
@@ -178,10 +178,13 @@ test("stops resending after the third attempt and reports browser_timeout", asyn
 });
 
 // A stand-in for `aside mcp`: an MCP stdio server whose repl tool answers each
-// call with the result that handleRepl(code, profile, call) returns.
-function makeMockAside(dir: string, handleRepl: string): string {
-  const sdk = (path: string) => JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/" + path));
-  return makeMockCli(dir, "aside", `
+// call with the result that handleRepl(code, profile, call) returns. The mock is
+// bundled with the MCP SDK because the Windows mock CLI dispatcher, a compiled
+// executable, cannot load the SDK from node_modules at run time.
+async function makeMockAside(dir: string, handleRepl: string): Promise<string> {
+  const sdk = (path: string) => JSON.stringify(Bun.resolveSync("@modelcontextprotocol/sdk/" + path, import.meta.dir));
+  const entry = join(dir, "aside-entry.mjs");
+  writeFileSync(entry, `
     import { Server } from ${sdk("server/index.js")};
     import { StdioServerTransport } from ${sdk("server/stdio.js")};
     import { CallToolRequestSchema } from ${sdk("types.js")};
@@ -195,6 +198,8 @@ function makeMockAside(dir: string, handleRepl: string): string {
     process.stdin.on("end", () => process.exit(0));
     await server.connect(new StdioServerTransport());
   `);
+  const [output] = (await Bun.build({ entrypoints: [entry], target: "bun" })).outputs;
+  return makeMockCli(dir, "aside", await output!.text());
 }
 
 async function runDriver(aside: string, prompt: string) {
@@ -211,7 +216,7 @@ test("writes only the verified return frame and sends quoted prompt data over st
   const prompt = 'Here are quotes, Unicode and a newline: "안녕"\n$HOME';
   try {
     // The first call declares the request and submits it; the second waits and reads the reply.
-    const aside = makeMockAside(dir, `(() => {
+    const aside = await makeMockAside(dir, `(() => {
       let data;
       return (code, profile, call) => {
         const text = (value) => ({ content: [{ type: "text", text: value }] });
@@ -238,7 +243,7 @@ test("writes only the verified return frame and sends quoted prompt data over st
 test("submits again in a new chat when the page asks for a resend", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
-    const aside = makeMockAside(dir, `(code, profile, call) => {
+    const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
       const expected = [/\\nawait gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/, /^await gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
@@ -258,7 +263,7 @@ test("exits 124 when the browser reply times out", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     // Aside reports the page's error as the first text of an error result.
-    const aside = makeMockAside(dir, `(code, profile, call) => call === 0
+    const aside = await makeMockAside(dir, `(code, profile, call) => call === 0
       ? { content: [{ type: "text", text: "" }] }
       : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "browser_timeout", code: 124 });
