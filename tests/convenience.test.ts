@@ -1,16 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig, resolveConfigDir } from "../src/config.ts";
 import { startGeminationHttpServer } from "../src/http-server.ts";
+import type { FileReceipt } from "../src/file-receipts.ts";
 import {
   acquireInstanceLock,
   InstanceAlreadyRunningError,
   LOCK_FILENAME,
   readInstanceLock,
 } from "../src/lock.ts";
-import { OAuthServer } from "../src/oauth.ts";
+import { OAuthServer, type OAuthSummary } from "../src/oauth.ts";
 import { ProcessManager } from "../src/process-manager.ts";
 import { AuditLogger } from "../src/security.ts";
 import { TunnelController } from "../src/tunnel-controller.ts";
@@ -25,6 +27,7 @@ import {
   uninstallBackgroundService,
   uninstallLaunchAgent,
 } from "../src/service.ts";
+import { readStudioState, updateStudioState, type StudioState } from "../src/studio-state.ts";
 import { probePublicEndpoint } from "../src/tunnel.ts";
 
 const tempDirs: string[] = [];
@@ -33,6 +36,16 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+async function getStudioStatus(baseUrl: string): Promise<{
+  studioState: StudioState | null;
+  oauthSummary: OAuthSummary;
+  fileReceipts: FileReceipt[] | null;
+}> {
+  const response = await fetch(`${baseUrl}/_local/status`);
+  expect(response.status).toBe(200);
+  return response.json();
 }
 
 afterEach(() => {
@@ -501,6 +514,190 @@ describe("Local-only management dashboard & control endpoints", () => {
       expect(revokeRes.status).toBe(200);
     } finally {
       pm.stopAll();
+      await server.stop();
+    }
+  });
+});
+
+describe("Studio setup and file receipts", () => {
+  test("remembers the chat and workspace only for the current profile and approved roots", async () => {
+    const ws1 = realpathSync(makeTempDir("gemination-studio-ws1-"));
+    const ws2 = realpathSync(makeTempDir("gemination-studio-ws2-"));
+    const configDir = makeTempDir("gemination-studio-prefs-");
+    const config = { ...defaultConfig(), port: 0, roots: [ws1, ws2] };
+    const otherProfile = updateStudioState(configDir, "other", {
+      lastRoot: ws2,
+      geminiChatUrl: "https://gemini.google.com/app/other-chat",
+    });
+    const server = startGeminationHttpServer({
+      config,
+      configDir,
+      oauth: new OAuthServer(configDir, config),
+      audit: new AuditLogger(configDir),
+      processManager: new ProcessManager(),
+    });
+    const previousNoOpen = process.env.GEMINATION_NO_OPEN;
+    process.env.GEMINATION_NO_OPEN = "1";
+    try {
+      const html = await (await fetch(server.studioBaseUrl)).text();
+      const token = html.match(/<meta name="gemination-csrf" content="([a-f0-9]+)">/)![1]!;
+      const post = (path: string, body: Record<string, unknown>) => fetch(`${server.studioBaseUrl}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemination-Local-Token": token },
+        body: JSON.stringify(body),
+      });
+      const status = () => getStudioStatus(server.studioBaseUrl);
+      expect((await status()).studioState).toMatchObject({ profile: "default", lastRoot: null, geminiChatUrl: null });
+
+      const savedUrl = "https://gemini.google.com/u/2/app/saved-chat";
+      for (const geminiChatUrl of [
+        "http://gemini.google.com/app/saved-chat",
+        "https://gemini.google.com.invalid/app/saved-chat",
+        "https://user:password@gemini.google.com/app/saved-chat",
+        "https://gemini.google.com/settings",
+        `${savedUrl}?token=fake-token`,
+        `${savedUrl}#fragment`,
+      ]) {
+        const rejected = await post("/_local/studio-state", { profile: "default", geminiChatUrl });
+        expect(rejected.status).toBe(400);
+      }
+      expect((await post("/_local/studio-state", { profile: "other", geminiChatUrl: savedUrl })).status).toBe(409);
+      expect((await post("/_local/studio-state", { profile: "default", lastRoot: ws2, geminiChatUrl: savedUrl })).status).toBe(200);
+      expect((await status()).studioState).toMatchObject({ profile: "default", lastRoot: ws2, geminiChatUrl: savedUrl });
+      expect(readStudioState(configDir, "other")).toEqual(otherProfile);
+      if (process.platform !== "win32") {
+        expect(statSync(join(configDir, "studio-state.json")).mode & 0o777).toBe(0o600);
+      }
+
+      const resumed = await post("/_local/browser/open-gemini", { profile: "default", lastRoot: ws2, newChat: false });
+      expect(resumed.status).toBe(200);
+      expect(await resumed.json()).toMatchObject({ opened: false, account: "default", url: savedUrl, resumedChat: true });
+      const fresh = await post("/_local/browser/open-gemini", { profile: "default", lastRoot: ws2, newChat: true });
+      expect(fresh.status).toBe(200);
+      expect(await fresh.json()).toMatchObject({ opened: false, account: "default", url: "https://gemini.google.com/u/2/app", resumedChat: false });
+      expect((await status()).studioState).toMatchObject({ geminiChatUrl: savedUrl });
+
+      expect((await post("/_local/roots", { action: "remove", path: ws2 })).status).toBe(200);
+      expect((await status()).studioState).toMatchObject({ lastRoot: null, geminiChatUrl: savedUrl });
+      expect((await post("/_local/browser/open-gemini", { profile: "default", lastRoot: ws2, newChat: false })).status).toBe(403);
+      expect((await post("/_local/studio-state", { profile: "default", geminiChatUrl: null })).status).toBe(200);
+      expect((await status()).studioState).toMatchObject({ geminiChatUrl: null });
+    } finally {
+      if (previousNoOpen === undefined) delete process.env.GEMINATION_NO_OPEN;
+      else process.env.GEMINATION_NO_OPEN = previousNoOpen;
+      await server.stop();
+    }
+  });
+
+  test("OAuth status observes successful tools and lists masked receipts only for approved folders", async () => {
+    const ws1 = realpathSync(makeTempDir("gemination-studio-file-ws1-"));
+    const ws2 = realpathSync(makeTempDir("gemination-studio-file-ws2-"));
+    const configDir = makeTempDir("gemination-studio-observation-");
+    const config = { ...defaultConfig(), port: 0, roots: [ws1, ws2], allowWrite: false, shieldSecrets: true };
+    const oauth = new OAuthServer(configDir, config);
+    const pin = oauth.resetPin("2345-6789-ABCD");
+    const server = startGeminationHttpServer({
+      config,
+      configDir,
+      oauth,
+      audit: new AuditLogger(configDir),
+      processManager: new ProcessManager(),
+    });
+    try {
+      const status = () => getStudioStatus(server.studioBaseUrl);
+      const base = server.localBaseUrl;
+      const clientName = "Studio test client";
+      const redirectUri = "https://oauth-redirect.googleusercontent.com/r/studio-observation";
+      const register = await fetch(`${base}/oauth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: clientName, redirect_uris: [redirectUri] }),
+      });
+      expect(register.status).toBe(201);
+      const { client_id: clientId } = (await register.json()) as { client_id: string };
+      const verifier = "studio_test_verifier_abcdefghijklmnopqrstuvwxyz";
+      const approve = await fetch(`${base}/oauth/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+          code_challenge_method: "S256",
+          decision: "approve",
+          pin,
+        }),
+      });
+      expect(approve.status).toBe(302);
+      const code = new URL(approve.headers.get("location")!).searchParams.get("code")!;
+      const exchange = await fetch(`${base}/oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code,
+          code_verifier: verifier,
+        }),
+      });
+      expect(exchange.status).toBe(200);
+      const { access_token: token } = (await exchange.json()) as { access_token: string };
+      expect((await status()).oauthSummary).toMatchObject({ connectionState: "token_issued", lastSuccessfulMcpRequest: null });
+
+      const mcp = async (method: string, params?: Record<string, unknown>) => {
+        const res = await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { result: { isError?: boolean; tools?: { name: string }[] } };
+      };
+      expect((await mcp("tools/list")).result.tools?.some(({ name }) => name === "write_file")).toBe(true);
+      const path = join(ws1, "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD.txt");
+      const write = { name: "write_file", arguments: { path, content: "hello\n", append: true } };
+      expect((await mcp("tools/call", write)).result.isError).toBe(true);
+      const unused = await status();
+      expect(unused.oauthSummary).toMatchObject({ connectionState: "token_issued", lastSuccessfulMcpRequest: null });
+      expect(unused.fileReceipts).toEqual([]);
+
+      const html = await (await fetch(server.studioBaseUrl)).text();
+      const csrf = html.match(/<meta name="gemination-csrf" content="([a-f0-9]+)">/)![1]!;
+      const post = (route: string, body: Record<string, unknown>) => fetch(`${server.studioBaseUrl}${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemination-Local-Token": csrf },
+        body: JSON.stringify(body),
+      });
+      expect((await post("/_local/settings", { allowWrite: true })).status).toBe(200);
+      expect((await mcp("tools/call", write)).result.isError).not.toBe(true);
+      const connected = await status();
+      expect(connected.oauthSummary).toMatchObject({
+        connectionState: "connected",
+        lastSuccessfulMcpRequest: { clientId, clientName },
+      });
+      expect(connected.fileReceipts).toHaveLength(1);
+      const first = connected.fileReceipts![0]!;
+      expect(first).toMatchObject({
+        tool: "write_file",
+        path: join(ws1, "[OpenAI key hidden].txt"),
+        beforeSha256: null,
+        afterSha256: createHash("sha256").update("hello\n").digest("hex"),
+        changed: true,
+      });
+      expect((await mcp("tools/call", write)).result.isError).not.toBe(true);
+      expect((await status()).fileReceipts?.[0]).toMatchObject({ changed: false, duplicateOf: first.operationId });
+      expect(readFileSync(path, "utf8")).toBe("hello\n");
+
+      expect((await post("/_local/roots", { action: "remove", path: ws1 })).status).toBe(200);
+      expect((await status()).fileReceipts).toEqual([]);
+      expect((await post("/_local/revoke-all", {})).status).toBe(200);
+      expect((await status()).oauthSummary.lastSuccessfulMcpRequest).toBeNull();
+    } finally {
       await server.stop();
     }
   });

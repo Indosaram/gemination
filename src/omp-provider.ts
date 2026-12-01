@@ -1,25 +1,21 @@
 import { JSONC, YAML } from "bun";
-import { Database, SQLiteError } from "bun:sqlite";
 import {
-  chmodSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { isDeepStrictEqual } from "node:util";
-import { Document, isAlias, isMap, parseDocument } from "yaml";
+import { parseDocument } from "yaml";
 import { z } from "zod";
 
 const MODELS_FILENAMES = ["models.yml", "models.yaml", "models.json"] as const;
+const EXTENSION_FILENAME = "gemination-provider.js";
 const PROVIDER = {
   api: "openai-completions",
   apiKey: "GEMINATION_PROVIDER_API_KEY",
@@ -54,16 +50,8 @@ const providerSchema = z.object({
   transport: z.never().optional(),
 });
 
-type ModelsFile = {
-  readonly filename: (typeof MODELS_FILENAMES)[number];
-  readonly path: string;
-  readonly targetPath: string;
-  readonly source: string;
-  readonly mode: number;
-};
-
-class OmpModelsConfigError extends Error {
-  readonly name = "OmpModelsConfigError";
+class OmpRegistrationError extends Error {
+  readonly name = "OmpRegistrationError";
 
   constructor(readonly path: string, message: string, options?: ErrorOptions) {
     super(`${message} (${path}).`, options);
@@ -86,7 +74,7 @@ function resolveOmpAgentDir(): string {
   const profile = (env.OMP_PROFILE ?? env.PI_PROFILE)?.trim();
   if (profile && profile !== "default") {
     if (!isNamedProfile(profile)) {
-      throw new OmpModelsConfigError(root, `Invalid OMP profile ${JSON.stringify(profile)}`);
+      throw new OmpRegistrationError(root, `Invalid OMP profile ${JSON.stringify(profile)}`);
     }
     return join(root, "profiles", profile, "agent");
   }
@@ -101,11 +89,11 @@ function resolveOmpAgentDir(): string {
 function validateRegisteredProvider(entry: unknown, baseUrl: string, path: string): void {
   const parsed = providerSchema.safeParse(entry);
   if (!parsed.success) {
-    throw new OmpModelsConfigError(path, "Incompatible providers.gemination entry");
+    throw new OmpRegistrationError(path, "Incompatible providers.gemination entry");
   }
   const provider = parsed.data;
   if (provider.baseUrl !== baseUrl) {
-    throw new OmpModelsConfigError(
+    throw new OmpRegistrationError(
       path,
       "Incompatible providers.gemination.baseUrl. Edit providers.gemination.baseUrl in this file if you intend to change the Gemination port or endpoint",
     );
@@ -114,151 +102,138 @@ function validateRegisteredProvider(entry: unknown, baseUrl: string, path: strin
   const overrides = new Map(provider.modelOverrides);
   for (const [id, route] of overrides) {
     if ((route.baseUrl ?? baseUrl) !== baseUrl || (route.api ?? provider.api) !== provider.api) {
-      throw new OmpModelsConfigError(path, `Incompatible route in providers.gemination.modelOverrides[${JSON.stringify(id)}]`);
+      throw new OmpRegistrationError(path, `Incompatible route in providers.gemination.modelOverrides[${JSON.stringify(id)}]`);
     }
   }
   for (const [index, model] of (provider.models ?? []).entries()) {
     // OMP applies a matching model override after the custom model definition.
     const effectiveApi = overrides.get(model.id)?.api ?? model.api ?? provider.api;
     if ((model.baseUrl ?? baseUrl) !== baseUrl || effectiveApi !== provider.api) {
-      throw new OmpModelsConfigError(path, `Incompatible route in providers.gemination.models[${index}]`);
+      throw new OmpRegistrationError(path, `Incompatible route in providers.gemination.models[${index}]`);
     }
   }
 }
 
-function readModelsFile(agentDir: string): ModelsFile | undefined {
+function existingModelsRegistration(agentDir: string, baseUrl: string): string | undefined {
   for (const filename of MODELS_FILENAMES) {
     const path = join(agentDir, filename);
     const entry = lstatSync(path, { throwIfNoEntry: false });
     if (!entry) continue;
 
-    const targetPath = entry.isSymbolicLink() ? realpathSync(path) : path;
-    const regularFile = targetPath === path ? entry : statSync(targetPath);
-    if (!regularFile.isFile()) {
-      throw new OmpModelsConfigError(path, "Expected a regular OMP models file");
+    const file = entry.isSymbolicLink() ? statSync(path) : entry;
+    if (!file.isFile()) {
+      throw new OmpRegistrationError(path, "Expected a regular OMP models file");
     }
 
-    const bytes = readFileSync(targetPath);
+    const bytes = readFileSync(path);
+    let config: z.infer<typeof modelsConfigSchema>;
     try {
       const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-      return { filename, path, targetPath, source, mode: regularFile.mode & 0o777 };
+      if (filename === "models.json") {
+        config = modelsConfigSchema.parse(JSONC.parse(source));
+      } else {
+        // Detect duplicate keys before reading values with OMP's YAML parser.
+        const document = parseDocument(source, { intAsBigInt: true, prettyErrors: false });
+        const [error] = document.errors;
+        if (error) throw error;
+        config = modelsConfigSchema.parse(document.contents === null ? {} : YAML.parse(source));
+      }
     } catch (cause) {
-      throw new OmpModelsConfigError(path, "Expected a UTF-8 OMP models file", { cause });
+      throw new OmpRegistrationError(path, "Cannot parse the OMP models file as a provider mapping", { cause });
     }
+
+    if (!config.providers || !Object.hasOwn(config.providers, "gemination")) return undefined;
+    validateRegisteredProvider(config.providers.gemination, baseUrl, path);
+    return path;
   }
   return undefined;
 }
 
-function parseModelsFile(file: ModelsFile | undefined): {
-  readonly document: Document;
-  readonly config: z.infer<typeof modelsConfigSchema>;
-} {
-  if (!file) return { document: new Document(), config: {} };
+function renderExtension(baseUrl: string): string {
+  return `// managed-by: gemination provider omp
+const baseUrl = ${JSON.stringify(baseUrl)};
+const keyEnv = ${JSON.stringify(PROVIDER.apiKey)};
 
-  try {
-    if (file.filename === "models.json") {
-      const config = modelsConfigSchema.parse(JSONC.parse(file.source));
-      return { document: new Document(config), config };
-    }
-
-    const document = parseDocument(file.source, { intAsBigInt: true, prettyErrors: false });
-    const [error] = document.errors;
-    if (error) throw error;
-    const config = modelsConfigSchema.parse(document.contents === null ? {} : YAML.parse(file.source));
-    return { document, config };
-  } catch (cause) {
-    throw new OmpModelsConfigError(file.path, "Cannot parse the OMP models file as a provider mapping", { cause });
-  }
+class DiscoveryError extends Error {
+  name = "GeminationDiscoveryError";
 }
 
-function writeModelsFile(
-  targetPath: string,
-  content: string,
-  options: { readonly agentDir: string; readonly previous: ModelsFile | undefined; readonly mode: number },
-): void {
-  const dir = dirname(targetPath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stage = mkdtempSync(join(dir, ".gemination-models-"));
-  try {
-    const stagedPath = join(stage, "models.yml");
-    writeFileSync(stagedPath, content, { encoding: "utf8", mode: 0o600 });
-    chmodSync(stagedPath, options.mode);
+export default function (pi) {
+  // OMP otherwise resolves an unset environment variable name as a literal key.
+  if (!process.env[keyEnv]?.trim()) return;
+  pi.registerProvider("gemination", {
+    baseUrl,
+    api: ${JSON.stringify(PROVIDER.api)},
+    apiKey: keyEnv,
+    async fetchDynamicModels(apiKey) {
+      const key = apiKey?.trim();
+      if (!key) throw new DiscoveryError("Gemination provider API key is unavailable");
+      const response = await fetch(baseUrl + "/models", {
+        headers: { Authorization: "Bearer " + key },
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new DiscoveryError("Gemination model discovery returned HTTP " + response.status);
+      const data = (await response.json())?.data;
+      if (!Array.isArray(data)) throw new DiscoveryError("Invalid Gemination model list");
+      return data.flatMap((model) => {
+        if (typeof model?.id !== "string" || !model.id.trim()) return [];
+        const contextWindow = [model.max_model_len, model.context_length].find(isTokenLimit) ?? 16384;
+        const outputLimit = [model.max_output_tokens, model.max_completion_tokens, model.max_tokens].find(isTokenLimit) ?? 4096;
+        const supportsImages = Array.isArray(model.input_modalities) && model.input_modalities.includes("image");
+        return [{
+          id: model.id,
+          name: model.id,
+          input: supportsImages ? ["text", "image"] : ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow,
+          maxTokens: Math.min(outputLimit, contextWindow),
+          reasoning: typeof model.reasoning === "boolean" ? model.reasoning : undefined,
+          compat: { supportsStore: false, supportsDeveloperRole: false },
+        }];
+      });
+    },
+  });
+}
 
-    // Keep the sidecar so all writers lock the same file. SQLite releases its lock when a process exits.
-    using lock = new Database(join(dir, ".gemination-models.lock"));
-    try {
-      lock.exec("BEGIN IMMEDIATE");
-    } catch (cause) {
-      if (cause instanceof SQLiteError && cause.code === "SQLITE_BUSY") {
-        throw new OmpModelsConfigError(
-          targetPath,
-          "Another Gemination registration is in progress. Retry after it completes",
-          { cause },
-        );
-      }
-      throw cause;
-    }
+function isTokenLimit(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+`;
+}
 
-    // Recheck for changes by editors that do not participate in this lock.
-    if (!isDeepStrictEqual(readModelsFile(options.agentDir), options.previous)) {
-      throw new OmpModelsConfigError(targetPath, "The OMP models file changed during registration");
-    }
-    if (!options.previous || options.previous.filename === "models.json") {
-      try {
-        linkSync(stagedPath, targetPath);
-      } catch (cause) {
-        if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") {
-          throw new OmpModelsConfigError(targetPath, "The OMP models file appeared during registration", { cause });
-        }
-        throw cause;
-      }
-    } else {
-      renameSync(stagedPath, targetPath);
-    }
-  } finally {
-    rmSync(stage, { force: true, recursive: true });
-  }
+function extensionMatches(path: string, content: string): boolean {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (!entry) return false;
+  if (entry.isFile() && readFileSync(path, "utf8") === content) return true;
+  throw new OmpRegistrationError(path, "An OMP extension already exists here. Move it before registering this endpoint");
 }
 
 export function registerOmpProvider(baseUrl: string): string {
   const agentDir = resolveOmpAgentDir();
-  const previous = readModelsFile(agentDir);
-  const canonicalPath = join(agentDir, MODELS_FILENAMES[0]);
-  const existingYaml = previous?.filename === "models.json" ? undefined : previous;
-  const activePath = existingYaml?.path ?? canonicalPath;
-  const { document, config } = parseModelsFile(previous);
-  const provider = { baseUrl, ...PROVIDER };
-  const providers = config.providers ?? {};
-  const registered = Object.hasOwn(providers, "gemination");
+  const modelsPath = existingModelsRegistration(agentDir, baseUrl);
 
-  if (registered) {
-    validateRegisteredProvider(providers.gemination, baseUrl, previous?.path ?? activePath);
-    if (existingYaml) return activePath;
-  } else {
-    const providerMap = document.get("providers", true);
-    if (isMap(providerMap)) {
-      providerMap.set("gemination", document.createNode(provider));
-    } else if (isAlias(providerMap)) {
-      document.set("providers", document.createNode({ "<<": providerMap, gemination: provider }));
-    } else if (providerMap === undefined) {
-      document.set("providers", document.createNode({ ...providers, gemination: provider }));
-    } else {
-      throw new OmpModelsConfigError(activePath, "Cannot safely add to the OMP providers mapping");
+  const path = join(agentDir, "extensions", EXTENSION_FILENAME);
+  const content = renderExtension(baseUrl);
+  if (extensionMatches(path, content)) return modelsPath ?? path;
+  if (modelsPath) return modelsPath;
+
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stage = mkdtempSync(join(dir, ".gemination-provider-"));
+  try {
+    const stagedPath = join(stage, "provider");
+    writeFileSync(stagedPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    try {
+      // Publish an entire extension only if its destination is still free.
+      linkSync(stagedPath, path);
+    } catch (cause) {
+      if (!(cause instanceof Error) || !("code" in cause) || cause.code !== "EEXIST" || !extensionMatches(path, content)) {
+        throw cause;
+      }
     }
+    return path;
+  } finally {
+    rmSync(stage, { force: true, recursive: true });
   }
-
-  // OMP parses YAML with Bun. Check that reserializing the document also preserves alias-derived settings.
-  const content = document.toString({ lineWidth: 0 });
-  const expected = registered ? config : { ...config, providers: { ...providers, gemination: provider } };
-  if (!isDeepStrictEqual(YAML.parse(content), expected)) {
-    throw new OmpModelsConfigError(activePath, "Cannot save the OMP models file without changing existing settings");
-  }
-
-  // OMP migrates legacy JSONC to models.yml and keeps models.json as the original source.
-  writeModelsFile(existingYaml?.targetPath ?? activePath, content, {
-    agentDir,
-    previous,
-    mode: existingYaml?.mode ?? 0o600,
-  });
-  return activePath;
 }

@@ -1,29 +1,30 @@
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
+import { version } from "../package.json";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 
 const requestSchema = z.object({ prompt: z.string().min(1) });
 const replySchema = z.object({ text: z.string().min(1) });
-const asideResult = z.object({ run: z.object({
+const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
-  error: z.string().nullable(),
-}) });
+  isError: z.boolean().optional(),
+});
 const replyPrefix = "GEMINATION_REPLY/1 ";
-const maxOutputBytes = 2 * 1024 * 1024;
+const resendFrame = "GEMINATION_RESEND/1";
+// Aside reports an error thrown by the page program as "Error: <error>" followed by its stack.
+const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout)(?:\n|$)/;
 
-class BrowserDriverError extends Error {}
+// The whole browser session must finish within this time. Aside stops each REPL call at 120 s.
+const driverTimeout = 115_000;
+// Exit status for a reply that did not finish in time; the gateway answers 504.
+const timeoutExit = 124;
 
-async function readResult(stream: ReadableStream<Uint8Array>): Promise<string> {
-  let bytes = 0;
-  const chunks: string[] = [];
-  const decoder = new TextDecoder();
-  for await (const chunk of stream) {
-    bytes += chunk.byteLength;
-    if (bytes > maxOutputBytes) throw new BrowserDriverError("browser_result_too_large");
-    chunks.push(decoder.decode(chunk, { stream: true }));
+class BrowserDriverError extends Error {
+  constructor(message: string, readonly exitCode = 1) {
+    super(message);
   }
-  chunks.push(decoder.decode());
-  return chunks.join("");
 }
 
 async function runDriver(): Promise<void> {
@@ -31,42 +32,62 @@ async function runDriver(): Promise<void> {
   const { prompt } = requestSchema.parse(await Bun.stdin.json());
   const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt });
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
-  // The command arguments never contain the model prompt. Only data serialized
-  // by JSON.stringify is inserted in the REPL program's input declaration.
-  const source = "const request = " + input + ";\n" + pageProgram;
-  const child = Bun.spawn([target.GEMINATION_ASIDE_BIN, "repl", "--host", "local", "--profile", target.GEMINATION_ASIDE_PROFILE, "--json", "--file", "-"], {
-    env: browserEnvironment(), stdin: new Blob([source]), stdout: "pipe", stderr: "ignore",
+
+  const stop = new AbortController();
+  let timedOut = false;
+  const deadline = setTimeout(() => {
+    timedOut = true;
+    stop.abort();
+  }, driverTimeout);
+  const cancel = () => stop.abort();
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
+  // The command arguments never contain the model prompt. It reaches Aside in
+  // the JSON-RPC request on its stdin.
+  const transport = new StdioClientTransport({
+    command: target.GEMINATION_ASIDE_BIN,
+    args: ["mcp", "--host", "local", "--profile", target.GEMINATION_ASIDE_PROFILE],
+    env: browserEnvironment(),
+    stderr: "ignore",
   });
-  let forceStop: NodeJS.Timeout | undefined;
-  function stopChild(): void {
-    if (child.exitCode !== null || child.signalCode !== null || forceStop) return;
-    child.kill("SIGTERM");
-    forceStop = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    }, 1300);
-  }
-  const deadline = setTimeout(stopChild, 115_000);
-  process.on("SIGINT", stopChild);
-  process.on("SIGTERM", stopChild);
-  try {
-    const [output, code] = await Promise.all([readResult(child.stdout), child.exited]);
-    const result = asideResult.parse(JSON.parse(output));
-    if (code !== 0 || result.run.error !== null) {
-      const reason = result.run.error?.match(/^Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response)(?:\n|$)/)?.[1];
-      throw new BrowserDriverError(reason ?? "browser_session_failed");
+  const client = new Client({ name: "gemination", version });
+  const options = { signal: stop.signal, timeout: driverTimeout };
+
+  async function repl(code: string): Promise<string[]> {
+    const result = replResult.parse(await client.callTool({
+      name: "repl",
+      arguments: { title: "Gemination", code, profile_id: target.GEMINATION_ASIDE_PROFILE },
+    }, undefined, options));
+    if (result.isError) {
+      const reason = result.content[0]?.text?.match(pageError)?.[1];
+      throw new BrowserDriverError(reason ?? "browser_session_failed", reason === "browser_timeout" ? timeoutExit : 1);
     }
-    const replies = result.run.content.filter(item => item.type === "text")
-      .flatMap(item => item.text?.split("\n") ?? []).filter(line => line.startsWith(replyPrefix));
+    return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
+  }
+
+  try {
+    await client.connect(transport, options);
+    // Only data serialized by JSON.stringify is inserted in the program's input declaration.
+    await repl("const request = " + input + ";\n" + pageProgram + "\nawait gemination.submit();");
+    let lines = await repl("await gemination.finish();");
+    // The page asks for a resend in a new chat when Gemini never started replying, and bounds the attempts.
+    while (lines.includes(resendFrame)) {
+      await repl("await gemination.submit();");
+      lines = await repl("await gemination.finish();");
+    }
+    const replies = lines.filter(line => line.startsWith(replyPrefix));
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
     process.stdout.write(JSON.stringify(reply));
+  } catch (error) {
+    if (timedOut) throw new BrowserDriverError("browser_timeout", timeoutExit);
+    throw error;
   } finally {
     clearTimeout(deadline);
-    stopChild();
-    await child.exited;
-    clearTimeout(forceStop);
-    process.off("SIGINT", stopChild);
-    process.off("SIGTERM", stopChild);
+    // Ending aside mcp closes the tabs its session opened.
+    await client.close();
+    process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel);
   }
 }
 
@@ -75,6 +96,6 @@ if (import.meta.main) {
     await runDriver();
   } catch (error) {
     console.error(error instanceof BrowserDriverError ? error.message : "browser_driver_failed");
-    process.exitCode = 1;
+    process.exitCode = error instanceof BrowserDriverError ? error.exitCode : 1;
   }
 }

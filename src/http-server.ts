@@ -3,6 +3,8 @@ import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { isJSONRPCRequest, isJSONRPCResultResponse, type RequestId } from "@modelcontextprotocol/sdk/types.js";
+import * as z from "zod/v4";
 import { version as PKG_VERSION } from "../package.json";
 import {
   GEMINI_WEB_URL,
@@ -12,10 +14,12 @@ import {
   resetDedicatedBrowserProfile,
 } from "./browser-launcher.ts";
 import {
+  DEFAULT_ACCOUNT,
   getAccountsBaseDir,
   getAccountsSnapshot,
   openAccountBrowser,
   setRotationEnabled,
+  type AccountsSnapshot,
 } from "./accounts.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
 import { expandTilde, normalizeRoots, saveConfig } from "./config.ts";
@@ -27,6 +31,7 @@ import {
   isValidLocalCsrf,
   renderDashboardHtml,
 } from "./dashboard.ts";
+import { readRecentFileReceipts } from "./file-receipts.ts";
 import {
   detectLocalClients,
   isLocalMcpClientId,
@@ -49,6 +54,13 @@ import {
 } from "./security.ts";
 import { getBackgroundServiceStatus } from "./service.ts";
 import { isNativeFolderPickerAvailable, pickFolderDialogAsync } from "./setup-wizard.ts";
+import {
+  geminiChatUrlSchema,
+  readStudioState,
+  studioProfileNameSchema,
+  studioRootSchema,
+  updateStudioState,
+} from "./studio-state.ts";
 import { createGeminationMcpServer, SAFE_GIT_ARGS } from "./tools.ts";
 import type { TunnelController } from "./tunnel-controller.ts";
 import {
@@ -62,6 +74,31 @@ import type { GeminationConfig, TailscaleFunnelPort, TunnelMode } from "./types.
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LOCAL_PREVIEW_READ_BYTES = 131_072;
 const TAILSCALE_CACHE_TTL_MS = 10_000;
+const GEMINI_DEVMODE_URL = "https://gemini.google.com/devmode";
+const studioStatePatchSchema = z.strictObject({
+  profile: studioProfileNameSchema,
+  lastRoot: studioRootSchema.optional(),
+  geminiChatUrl: geminiChatUrlSchema.nullable().optional(),
+});
+const openGeminiSchema = z.union([
+  z.strictObject({ profile: studioProfileNameSchema, lastRoot: studioRootSchema, newChat: z.boolean() }),
+  z.strictObject({
+    mode: z.enum(["dedicated", "default"]).optional(),
+    url: z.union([z.literal(GEMINI_DEVMODE_URL), geminiChatUrlSchema]).optional(),
+  }),
+]);
+
+function isAvailableStudioRoot(root: string, config: GeminationConfig, configDir: string): boolean {
+  if (!config.roots.includes(root)) return false;
+  try {
+    const safeRoot = resolveSafePath(root, config.roots, root, { configDir });
+    return safeRoot === root && Boolean(statSync(safeRoot, { throwIfNoEntry: false })?.isDirectory());
+  } catch (err) {
+    if (err instanceof SecurityError) return false;
+    throw err;
+  }
+}
+
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -233,6 +270,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
   let latestSessionPin: string | undefined = options.runtimeMeta?.initialPin;
   let tunnelController: TunnelController | undefined = options.tunnelController;
   let tailscaleCache: { expiresAt: number; port: TailscaleFunnelPort; info: TailscaleStatusInfo } | null = null;
+  const studioProfile = (accounts: AccountsSnapshot) => runtimeMeta.profile ?? accounts.selected ?? accounts.active ?? DEFAULT_ACCOUNT;
 
   options.oauth.setOnPinConsumed(() => {
     latestSessionPin = undefined;
@@ -386,10 +424,28 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
         });
+        // Inspect the SDK's messages so authentication, discovery, and tool errors never count as use.
+        const methods = new Map<RequestId, string | null>();
+        transport.onmessage = (message) => {
+          if (isJSONRPCRequest(message)) {
+            methods.set(message.id, methods.has(message.id) ? null : message.method);
+          }
+        };
+        let successfulToolCall = false;
+        const send = transport.send.bind(transport);
+        transport.send = (message, sendOptions) => {
+          if (isJSONRPCResultResponse(message) && methods.get(message.id) === "tools/call" && message.result.isError !== true) {
+            successfulToolCall = true;
+          }
+          return send(message, sendOptions);
+        };
 
         try {
           await mcpServer.connect(transport);
           const response = await transport.handleRequest(req, { authInfo: authResult.authInfo });
+          if (response.ok && successfulToolCall) {
+            options.oauth.recordSuccessfulMcpToolCall(authResult.authInfo);
+          }
           return maybeCors(req, boundPort, response);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -497,6 +553,27 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         const platformMeta = getPlatformUiMeta();
         const folderPickerSupported = isNativeFolderPickerAvailable();
         const localClients = detectLocalClients(projectRoot, options.configDir);
+        const accounts = await getAccountsSnapshot(options.configDir);
+        const studioRoots = options.config.roots.filter((root) => isAvailableStudioRoot(root, options.config, options.configDir));
+        let studioState = null;
+        try {
+          const saved = readStudioState(options.configDir, studioProfile(accounts));
+          const lastRoot = saved.lastRoot && studioRoots.includes(saved.lastRoot) ? saved.lastRoot : null;
+          studioState = { ...saved, lastRoot };
+        } catch {
+          // A failed preference read is distinct from a profile with no saved choices.
+        }
+        let fileReceipts = null;
+        try {
+          const deniedPaths = getSensitiveDeniedPaths(options.configDir);
+          const caseInsensitiveDenied = process.platform === "win32" || process.platform === "darwin";
+          fileReceipts = readRecentFileReceipts(options.configDir, 20)
+            .filter(({ path }) => studioRoots.some((root) => isPathInside(path, root))
+              && !deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitiveDenied)))
+            .map((receipt) => options.config.shieldSecrets ? { ...receipt, path: maskSecrets(receipt.path).text } : receipt);
+        } catch {
+          // Let the dashboard display a receipt read error without losing other status.
+        }
 
         return localJson({
           ok: true,
@@ -517,7 +594,10 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           tailscaleStatus,
           cloudflaredInstalled,
           browserProfile,
-          accounts: await getAccountsSnapshot(options.configDir),
+          accounts,
+          studioState,
+          studioRoots,
+          fileReceipts,
           browserProfiles: discoverBrowserProfiles(),
           serviceStatus,
           config: {
@@ -528,7 +608,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             shieldSecrets: options.config.shieldSecrets,
             keepAwake: options.config.keepAwake,
           },
-          oauthSummary: options.oauth.getSummary(),
+          oauthSummary: options.oauth.getSummary({ publicBaseUrl, pinIssued: Boolean(latestSessionPin) }),
           oauthClients: options.oauth.listClients(),
           oauthEvents: options.oauth.getRecentEvents(),
           processes,
@@ -757,6 +837,26 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           return localJson({ error: "action은 'add' 또는 'remove'여야 합니다." }, 400);
         }
 
+        if (pathname === "/_local/studio-state") {
+          const parsed = studioStatePatchSchema.safeParse(await req.json().catch(() => null));
+          if (!parsed.success) {
+            return localJson({ error: parsed.error.issues[0]?.message || "저장할 내용을 확인하세요." }, 400);
+          }
+          const { profile, lastRoot, geminiChatUrl } = parsed.data;
+          if (profile !== studioProfile(await getAccountsSnapshot(options.configDir))) {
+            return localJson({ error: "사용할 Gemini 프로필이 바뀌었습니다. 새 프로필을 확인하세요." }, 409);
+          }
+          if (lastRoot !== undefined && !isAvailableStudioRoot(lastRoot, options.config, options.configDir)) {
+            return localJson({ error: "현재 허용된 작업 폴더를 선택하세요." }, 403);
+          }
+          try {
+            const studioState = updateStudioState(options.configDir, profile, { lastRoot, geminiChatUrl });
+            return localJson({ ok: true, studioState });
+          } catch {
+            return localJson({ error: "Studio 설정을 저장하지 못했습니다." }, 500);
+          }
+        }
+
         if (pathname === "/_local/roots/pick") {
           if (!isNativeFolderPickerAvailable()) {
             return localJson({
@@ -777,27 +877,39 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         }
 
         if (pathname === "/_local/browser/open-gemini") {
-          let body: Record<string, unknown> = {};
-          try {
-            body = (await req.json()) as Record<string, unknown>;
-          } catch {
-            body = {};
+          const parsed = openGeminiSchema.safeParse(req.body ? await req.json().catch(() => null) : {});
+          if (!parsed.success) {
+            return localJson({ error: "Gemini 채팅 주소를 확인하세요." }, 400);
           }
-          const mode = body.mode === "default" ? "default" : "dedicated";
-          let urlParam = GEMINI_WEB_URL;
-          if (typeof body.url === "string" && !/[\s\r\n\0"']/.test(body.url)) {
+          const body = parsed.data;
+          const snapshot = await getAccountsSnapshot(options.configDir);
+          if ("profile" in body) {
+            const { profile, lastRoot, newChat } = body;
+            if (profile !== studioProfile(snapshot)) {
+              return localJson({ error: "사용할 Gemini 프로필이 바뀌었습니다. 새 프로필을 확인하세요." }, 409);
+            }
+            if (!isAvailableStudioRoot(lastRoot, options.config, options.configDir)) {
+              return localJson({ error: "현재 허용된 작업 폴더를 선택하세요." }, 403);
+            }
+            const selected = snapshot.accounts.find(({ name }) => name === profile);
+            if (!selected || selected.browser === "safari") {
+              return localJson({ error: "이 프로필을 자동으로 열 수 없습니다. 해당 브라우저에서 Gemini를 여세요." }, 409);
+            }
             try {
-              const parsedUrl = new URL(body.url);
-              if (parsedUrl.origin === "https://gemini.google.com") {
-                urlParam = parsedUrl.toString();
-              }
+              const saved = updateStudioState(options.configDir, profile, { lastRoot });
+              const savedChat = newChat ? null : saved.geminiChatUrl;
+              const accountPath = saved.geminiChatUrl && new URL(saved.geminiChatUrl).pathname.match(/^\/u\/\d+\/app(?=\/|$)/)?.[0];
+              const url = savedChat || new URL(accountPath || "/app", GEMINI_WEB_URL).href;
+              const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), profile, url);
+              return localJson({ ok: true, ...opened, account: profile, url, resumedChat: Boolean(savedChat) });
             } catch {
-              urlParam = GEMINI_WEB_URL;
+              return localJson({ error: "Gemini 채팅을 열지 못했습니다. 작업 폴더와 프로필 설정을 확인하세요." }, 500);
             }
           }
+          const mode = body.mode ?? "dedicated";
+          const urlParam = body.url ?? GEMINI_WEB_URL;
           // Open the account the rotation policy would use, so the browser window and the
           // account registry cannot disagree about which Google account is active.
-          const snapshot = await getAccountsSnapshot(options.configDir);
           const account = snapshot.selected ?? snapshot.active;
           if (account) {
             const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);

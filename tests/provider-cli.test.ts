@@ -56,6 +56,7 @@ test.each([
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).not.toContain("private-value");
   expect(existsSync(join(root, "models.yml"))).toBe(false);
+  expect(existsSync(join(root, "extensions"))).toBe(false);
 });
 
 test("requires the provider's own key before installing or starting the gateway", () => {

@@ -171,6 +171,54 @@
           </div>
         </div>
 
+        <section class="panel" aria-labelledby="h-checklist">
+          <div class="panel-head">
+            <h2 id="h-checklist">남은 행동</h2>
+          </div>
+          <ul class="workspace-checklist">
+            <li>
+              <div>
+                <strong>작업 폴더 허용</strong>
+                <p class="muted-meta" id="checklistRootDetail"></p>
+              </div>
+              <div class="row-actions">
+                <span class="status-pill" id="checklistRootStatus">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistRoot" type="button">폴더 관리</button>
+              </div>
+            </li>
+            <li>
+              <div>
+                <strong>파일 쓰기 및 수정 권한</strong>
+                <p class="muted-meta" id="checklistWriteDetail"></p>
+              </div>
+              <div class="row-actions">
+                <span class="status-pill" id="checklistWriteStatus">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistWrite" type="button">권한 설정</button>
+              </div>
+            </li>
+            <li>
+              <div>
+                <strong>Gemini Web 커넥터</strong>
+                <p class="muted-meta" id="checklistConnectorDetail"></p>
+              </div>
+              <div class="row-actions">
+                <span class="status-pill" id="checklistConnectorStatus">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistConnector" type="button">연결 안내</button>
+              </div>
+            </li>
+            <li>
+              <div>
+                <strong>다시 열 Gemini 채팅</strong>
+                <p class="muted-meta" id="checklistChatDetail"></p>
+              </div>
+              <div class="row-actions">
+                <span class="status-pill" id="checklistChatStatus">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistChat" type="button" disabled>채팅 주소 관리</button>
+              </div>
+            </li>
+          </ul>
+        </section>
+
         <div class="readiness-grid">
           <button type="button" class="status-step status-step-btn" id="stepCardTunnel">
             <div class="step-meta">1단계 · 외부 터널</div>
@@ -184,8 +232,8 @@
           </button>
           <button type="button" class="status-step status-step-btn" id="stepCardOAuth">
             <div class="step-meta">3단계 · OAuth 커넥터</div>
-            <div class="step-value" id="readyOAuthText">0개 활성</div>
-            <div class="step-detail" id="readyOAuthSub">승인 PIN 대기 중</div>
+            <div class="step-value" id="readyOAuthText">확인 중...</div>
+            <div class="step-detail" id="readyOAuthSub"></div>
           </button>
         </div>
 
@@ -224,16 +272,16 @@
         <div class="panel">
           <div class="panel-head">
             <h2>작업 프롬프트 런처</h2>
-            <span class="muted-meta" id="composerContextBadge">허용 루트 1개</span>
+            <span class="muted-meta" id="composerContextBadge">확인 중...</span>
           </div>
           <div class="composer-controls">
             <label class="inline-field" for="composerRootSelect">
               <span>대상 폴더</span>
-              <select id="composerRootSelect"></select>
+              <select id="composerRootSelect" disabled></select>
             </label>
             <label class="inline-check" for="chkAttachContext">
               <input id="chkAttachContext" type="checkbox" checked>
-              <span>파일 트리 + Git diff 자동 첨부 (맞춤 앱 없는 한국 Gemini Web용)</span>
+              <span>파일 트리와 Git diff 첨부</span>
             </label>
           </div>
           <label class="sr-only" for="composerInput">Gemini에게 지시할 작업 내용</label>
@@ -243,13 +291,38 @@
             placeholder="예: 현재 프로젝트의 README와 테스트 구조를 분석하고, 실패하는 테스트가 있으면 원인을 찾아 수정한 뒤 재검증해줘."
           ></textarea>
           <div class="composer-foot">
-            <span class="muted-meta">지시문에 대상 경로가 자동 포함되어 클립보드에 복사됩니다.</span>
-            <button class="btn btn-primary" id="btnLaunchTask" type="button">
-              <svg class="ico" viewBox="0 0 24 24"><use href="#i-out" /></svg>
-              <span>프롬프트 복사 후 Gemini 열기</span>
-            </button>
+            <span class="muted-meta">열린 Gemini 채팅에 복사된 프롬프트를 붙여넣으세요.</span>
+            <div class="row-actions">
+              <button class="btn" id="btnLaunchNewChat" type="button" hidden disabled>복사하고 새 채팅 열기</button>
+              <button class="btn btn-primary" id="btnLaunchTask" type="button" disabled>
+                <svg class="ico" viewBox="0 0 24 24"><use href="#i-out" /></svg>
+                <span>복사하고 Gemini 열기</span>
+              </button>
+            </div>
           </div>
+          <p class="panel-desc" id="composerLaunchStatus" role="status" hidden></p>
+          <div class="sub-divider" id="composerClipboardFallback" hidden>
+            <label class="field-label" for="composerCopiedPrompt">직접 복사할 프롬프트</label>
+            <textarea id="composerCopiedPrompt" rows="5" readonly></textarea>
+          </div>
+          <form class="sub-divider studio-chat-form" id="studioChatForm">
+            <label class="field-label" for="studioChatUrl">저장할 Gemini 채팅 주소</label>
+            <div class="row-actions">
+              <input id="studioChatUrl" type="text" inputmode="url" maxlength="2048" autocomplete="off" spellcheck="false" placeholder="https://gemini.google.com/app/…" aria-describedby="studioChatHint" required disabled>
+              <button class="btn" id="btnSaveChat" type="submit" disabled>주소 저장</button>
+              <button class="btn" id="btnForgetChat" type="button" hidden disabled>저장 해제</button>
+            </div>
+            <p class="muted-meta" id="studioChatHint">이어갈 채팅을 연 뒤 브라우저 주소창의 주소를 복사해 붙여넣으세요.</p>
+          </form>
         </div>
+
+        <section class="panel" aria-labelledby="h-file-receipts">
+          <div class="panel-head">
+            <h2 id="h-file-receipts">최근 파일 작업 영수증</h2>
+          </div>
+          <p class="muted-meta receipt-status" id="fileReceiptsStatus" role="status">영수증 확인 중...</p>
+          <ul class="file-receipts" id="fileReceiptsList" hidden></ul>
+        </section>
 
         <div class="panel">
           <div class="panel-head">
@@ -342,7 +415,7 @@
 
           <div class="sub-divider">
             <div class="sub-head">
-              <strong>연결된 OAuth 클라이언트 및 최근 인증 흐름</strong>
+              <strong>OAuth 클라이언트 및 최근 인증 흐름</strong>
               <button class="btn btn-danger btn-compact" id="btnConnRevokeAll" type="button">모든 토큰 폐기</button>
             </div>
             <div class="two-col">
@@ -425,12 +498,15 @@
 
         <div class="panel" id="connectGuidePanel">
           <div class="panel-head">
-            <h2>4. Gemini Web 커넥터 등록 안내 (미국/영어 계정 또는 Developer Mode)</h2>
+            <h2 tabindex="-1">4. Gemini Web 커넥터 등록 안내 (미국/영어 계정 또는 Developer Mode)</h2>
+            <span class="status-pill" id="connOAuthState">확인 중...</span>
           </div>
+          <p class="panel-desc" id="connOAuthDetail"></p>
           <ol class="steps-list">
             <li>Gemini Web 왼쪽 메뉴에서 <strong>Customize (맞춤설정) → Connectors (커넥터) → + Custom</strong> 을 선택합니다.</li>
             <li>아래 <strong>MCP Server URL</strong> 을 붙여넣고 <strong>Client ID / Client Secret</strong> 은 비워둔 채 <strong>Next → Connect</strong> 를 누릅니다.</li>
             <li>승인 페이지가 열리면 아래 <strong>Local Owner Approval Code</strong> 를 입력해 연결을 승인합니다.</li>
+            <li>Gemini에서 허용한 폴더의 파일 목록을 보여 달라고 요청한 뒤, 여기에 마지막 도구 호출 시각이 표시되는지 확인합니다.</li>
           </ol>
           <div class="kv-grid">
             <div class="kv-block">
@@ -545,8 +621,8 @@
               <label class="sr-only" for="auditStatusFilter">결과 필터</label>
               <select id="auditStatusFilter">
                 <option value="all">전체 결과</option>
-                <option value="ok">성공 (OK)</option>
-                <option value="err">오류 (ERR)</option>
+                <option value="ok">정상 호출</option>
+                <option value="err">호출 오류</option>
               </select>
             </div>
           </div>
@@ -570,9 +646,9 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel" id="settingsPermissionsPanel">
           <div class="panel-head">
-            <h2>보안 권한 프리셋 및 세부 토글</h2>
+            <h2 tabindex="-1">보안 권한 프리셋 및 세부 토글</h2>
           </div>
           <div class="preset-bar">
             <button class="btn" id="presetDev" type="button">개발 모드 (읽기+쓰기+셸)</button>
@@ -611,9 +687,9 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel" id="settingsRootsPanel">
           <div class="panel-head">
-            <h2>허용된 작업 폴더 (Roots)</h2>
+            <h2 tabindex="-1">허용된 작업 폴더 (Roots)</h2>
             <button class="btn btn-primary" id="btnPickRootFinder" type="button">
               <svg class="ico" viewBox="0 0 24 24"><use href="#i-folder" /></svg>
               <span id="btnPickRootFinderLabel">폴더 선택</span>

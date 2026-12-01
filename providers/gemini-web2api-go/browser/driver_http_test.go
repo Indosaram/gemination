@@ -93,3 +93,19 @@ func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
 		})
 	}
 }
+
+func TestDriverTimeoutExitIsGatewayTimeout(t *testing.T) {
+	tests := []struct {
+		exit   int
+		status int
+		code   string
+	}{
+		{driverTimeoutExit, http.StatusGatewayTimeout, "browser_timeout"},
+		{1, http.StatusBadGateway, "browser_failed"},
+	}
+	for _, test := range tests {
+		g := startTestGateway(t, driverPlan{Reply: "unused", ExitCode: test.exit})
+		response, body := g.chat(t, validChat)
+		assertAPIError(t, response, body, test.status, test.code)
+	}
+}

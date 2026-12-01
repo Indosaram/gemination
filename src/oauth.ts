@@ -14,6 +14,8 @@ import type {
 
 const PIN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+const CONSENT_TTL_MS = 5 * 60 * 1000;
+const MAX_PENDING_CONSENTS = 64;
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_REDIRECT_URIS = 32;
@@ -146,6 +148,7 @@ export type OAuthLifecycleKind =
   | "registered"
   | "approved"
   | "denied"
+  | "cancelled"
   | "token_issued"
   | "token_refreshed"
   | "revoked"
@@ -164,6 +167,43 @@ export interface SanitizedOAuthClient {
   isStatic: boolean;
 }
 
+type ConsentRequest = {
+  readonly client: OAuthClientRecord;
+  readonly redirectUri: string;
+  readonly scopes: string[];
+  readonly state?: string;
+  readonly codeChallenge?: string;
+  readonly resource?: string;
+};
+
+type McpToolObservation = {
+  readonly at: string;
+  readonly clientId: string;
+  readonly clientName: string;
+};
+
+export type OAuthSummary = {
+  readonly clientCount: number;
+  readonly activeTokenCount: number;
+  readonly activeAccessTokenCount: number;
+  readonly staticClientId?: string;
+  readonly connectionState: "disconnected" | "approval_pending" | "token_issued" | "connected" | "denied" | "cancelled";
+  readonly pendingConsentCount: number;
+  readonly pendingTokenExchange: boolean;
+  readonly lastSuccessfulMcpRequest: McpToolObservation | null;
+};
+
+function consentKey(request: ConsentRequest): string {
+  return sha256Hex(JSON.stringify([
+    request.client.clientId,
+    request.redirectUri,
+    request.state,
+    request.codeChallenge,
+    request.scopes,
+    request.resource,
+  ]));
+}
+
 const MAX_OAUTH_EVENTS = 25;
 
 export class OAuthServer {
@@ -171,6 +211,8 @@ export class OAuthServer {
   private config: GeminationConfig;
   private state: PersistedOAuthState;
   private readonly authCodes = new Map<string, AuthorizationCodeRecord>();
+  private readonly pendingConsents = new Map<string, { readonly clientName: string; readonly expiresAt: number }>();
+  private readonly successfulMcpRequests = new Map<string, McpToolObservation>();
   private globalPinFailures: number[] = [];
   private dcrTimestamps: number[] = [];
   private readonly recentEvents: OAuthLifecycleEvent[] = [];
@@ -202,7 +244,17 @@ export class OAuthServer {
     }
   }
 
+  private pruneExpiredConsents(now: number): void {
+    for (const [key, consent] of this.pendingConsents) {
+      if (consent.expiresAt <= now) {
+        this.pendingConsents.delete(key);
+        this.recordEvent("cancelled", `${consent.clientName} 승인 요청 시간 만료`);
+      }
+    }
+  }
+
   getRecentEvents(): OAuthLifecycleEvent[] {
+    this.pruneExpiredConsents(Date.now());
     return [...this.recentEvents];
   }
 
@@ -255,6 +307,7 @@ export class OAuthServer {
     for (const [hash, record] of Object.entries(this.state.tokens)) {
       if (record.revoked || record.expiresAt <= now) {
         delete this.state.tokens[hash];
+        this.successfulMcpRequests.delete(hash);
       }
     }
     atomicWriteFile(this.statePath, `${JSON.stringify(this.state, null, 2)}\n`, 0o600);
@@ -321,21 +374,74 @@ export class OAuthServer {
     return found?.clientId;
   }
 
-  getSummary(): { clientCount: number; activeTokenCount: number; staticClientId?: string } {
+  recordSuccessfulMcpToolCall(authInfo: AuthInfo): void {
+    const hash = sha256Hex(authInfo.token);
+    const token = this.state.tokens[hash];
     const now = Date.now();
-    const activeTokenCount = Object.values(this.state.tokens).filter(
-      (t) => !t.revoked && t.expiresAt > now,
-    ).length;
+    if (!token || token.revoked || token.expiresAt <= now) return;
+    this.successfulMcpRequests.set(hash, {
+      at: new Date(now).toISOString(),
+      clientId: token.clientId,
+      clientName: this.state.clients[token.clientId]?.clientName ?? token.clientId,
+    });
+  }
+
+  getSummary(context: { readonly publicBaseUrl?: string; readonly pinIssued?: boolean } = {}): OAuthSummary {
+    const now = Date.now();
+    this.pruneExpiredConsents(now);
+    this.pruneExpiredAuthCodes(now);
+    const { publicBaseUrl, pinIssued } = context;
+    const matchesEndpoint = (resource?: string) => !publicBaseUrl || this.isResourceAcceptable(resource ?? null, publicBaseUrl);
+    let activeTokenCount = 0;
+    let activeAccessTokenCount = 0;
+    let lastSuccessfulMcpRequest: McpToolObservation | null = null;
+    for (const [hash, token] of Object.entries(this.state.tokens)) {
+      if (token.revoked || token.expiresAt <= now) {
+        this.successfulMcpRequests.delete(hash);
+        continue;
+      }
+      activeTokenCount += 1;
+      if (token.kind !== "access" || !matchesEndpoint(token.resource)) continue;
+      activeAccessTokenCount += 1;
+      const observed = this.successfulMcpRequests.get(hash);
+      if (observed && (!lastSuccessfulMcpRequest || observed.at >= lastSuccessfulMcpRequest.at)) {
+        lastSuccessfulMcpRequest = observed;
+      }
+    }
+
+    const pendingConsentCount = this.pendingConsents.size;
+    const pendingTokenExchange = Array.from(this.authCodes.values()).some((code) => matchesEndpoint(code.resource));
+    const lastConsentActivity = this.recentEvents.find(({ kind }) =>
+      kind === "denied" || kind === "cancelled" || kind === "approved" || kind === "pin_rotated"
+    )?.kind;
+    let connectionState: OAuthSummary["connectionState"] = "disconnected";
+    if (lastSuccessfulMcpRequest) {
+      connectionState = "connected";
+    } else if (activeAccessTokenCount > 0) {
+      connectionState = "token_issued";
+    } else if (pendingConsentCount > 0 || pendingTokenExchange) {
+      connectionState = "approval_pending";
+    } else if (lastConsentActivity === "denied" || lastConsentActivity === "cancelled") {
+      connectionState = lastConsentActivity;
+    } else if (pinIssued) {
+      connectionState = "approval_pending";
+    }
     return {
       clientCount: Object.keys(this.state.clients).length,
       activeTokenCount,
+      activeAccessTokenCount,
       staticClientId: this.getStaticClientId(),
+      connectionState,
+      pendingConsentCount,
+      pendingTokenExchange,
+      lastSuccessfulMcpRequest,
     };
   }
 
   revokeAllTokens(): number {
     const count = Object.keys(this.state.tokens).length;
     this.state.tokens = {};
+    this.successfulMcpRequests.clear();
     this.authCodes.clear();
     this.persist();
     this.recordEvent("revoked", `모든 OAuth 토큰 ${count}건 폐기됨`);
@@ -594,7 +700,7 @@ export class OAuthServer {
     scope: string | null;
     resource: string | null;
   }, baseUrl: string):
-    | { ok: true; client: OAuthClientRecord; redirectUri: string; scopes: string[]; state?: string; codeChallenge?: string; resource?: string }
+    | ({ ok: true } & ConsentRequest)
     | { ok: false; response: Response } {
     if (!params.clientId) {
       return { ok: false, response: oauthError("invalid_request", "Missing client_id", 400) };
@@ -712,7 +818,7 @@ export class OAuthServer {
     .label { color: #8b949e; font-size: 12px; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.04em; }
     ul { margin: 6px 0 0; padding-left: 18px; }
     li { margin: 4px 0; word-break: break-all; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #79c0ff; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #79c0ff; overflow-wrap: anywhere; }
     .error {
       background: rgba(248, 81, 73, 0.14); border: 1px solid #f85149; color: #ffb4ae;
       border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px;
@@ -793,6 +899,12 @@ export class OAuthServer {
     }, baseUrl);
 
     if (!validated.ok) return validated.response;
+    const now = Date.now();
+    this.pruneExpiredConsents(now);
+    const key = consentKey(validated);
+    if (!this.pendingConsents.has(key) && this.pendingConsents.size < MAX_PENDING_CONSENTS) {
+      this.pendingConsents.set(key, { clientName: validated.client.clientName, expiresAt: now + CONSENT_TTL_MS });
+    }
 
     return this.renderConsentPage({
       client: validated.client,
@@ -882,8 +994,12 @@ export class OAuthServer {
     }, baseUrl);
 
     if (!validated.ok) return validated.response;
+    const now = Date.now();
+    this.pruneExpiredConsents(now);
+    const key = consentKey(validated);
 
     if (fields.decision === "deny") {
+      this.pendingConsents.delete(key);
       this.recordEvent("denied", `${validated.client.clientName} 접근 요청 거부됨`);
       return this.buildRedirectResponse(validated.redirectUri, {
         error: "access_denied",
@@ -892,7 +1008,6 @@ export class OAuthServer {
       });
     }
 
-    const now = Date.now();
     if (this.isRateLimited(now)) {
       return this.renderConsentPage({
         client: validated.client,
@@ -923,6 +1038,7 @@ export class OAuthServer {
       });
     }
 
+    this.pendingConsents.delete(key);
     this.clearPinFailures();
     this.pruneExpiredAuthCodes(now);
     const code = randomToken(32);

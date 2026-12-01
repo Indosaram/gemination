@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -24,12 +25,17 @@ var secretEnvironment = [...]string{
 	"API_KEY", "ADMIN_TOKEN", "GEMINATION_PROVIDER_API_KEY", "GEMINATION_PROVIDER_ADMIN_TOKEN", "UNRELATED_SECRET",
 }
 
+// driverPlan scripts the fixture driver. Reply may contain {{NONCE}}, which the
+// driver replaces with the nonce it reads from the prompt it received.
 type driverPlan struct {
 	Reply    string
 	RawReply string
 	GateURL  string
 	Overflow bool
+	ExitCode int
 }
+
+var promptNonce = regexp.MustCompile(`"nonce": "([^"]+)"`)
 
 func TestMain(m *testing.M) {
 	// Re-execute this binary as the configured Bun driver so tests exercise the
@@ -84,6 +90,9 @@ func runDriverFixture() int {
 			return 1
 		}
 	}
+	if plan.ExitCode != 0 {
+		return plan.ExitCode
+	}
 	if plan.RawReply != "" {
 		fmt.Fprintln(os.Stderr, input.Prompt)
 		fmt.Fprint(os.Stdout, plan.RawReply)
@@ -91,6 +100,9 @@ func runDriverFixture() int {
 	}
 	if plan.Overflow {
 		plan.Reply = strings.Repeat("x", maxDriverOutput)
+	}
+	if match := promptNonce.FindStringSubmatch(input.Prompt); match != nil {
+		plan.Reply = strings.ReplaceAll(plan.Reply, "{{NONCE}}", match[1])
 	}
 	if json.NewEncoder(os.Stdout).Encode(map[string]string{"text": plan.Reply}) != nil {
 		return 1

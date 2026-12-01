@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -195,6 +195,40 @@ describe("OAuthServer metadata and registration", () => {
 });
 
 describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
+  test("records explicit denial and expires an unanswered consent as cancelled only once", async () => {
+    const getUrl = new URL(`${BASE_URL}/oauth/authorize`);
+    getUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: oauth.getStaticClientId()!,
+      redirect_uri: "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      state: "deny-test",
+    }).toString();
+    const context = { publicBaseUrl: BASE_URL, pinIssued: true };
+    const now = new Date("2026-01-01T00:00:00Z");
+    setSystemTime(now);
+    try {
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 1 });
+      const denyBody = new URLSearchParams(getUrl.searchParams);
+      denyBody.set("decision", "deny");
+      const denied = await oauth.handleAuthorizePost(new Request(getUrl, { method: "POST", body: denyBody }), BASE_URL);
+      expect(denied.status).toBe(302);
+      expect(new URL(denied.headers.get("location")!).searchParams.get("error")).toBe("access_denied");
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "denied", pendingConsentCount: 0 });
+
+      getUrl.searchParams.set("state", "abandon-test");
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 1 });
+      setSystemTime(new Date(now.getTime() + 5 * 60 * 1000 + 1));
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "cancelled", pendingConsentCount: 0 });
+      expect(oauth.getRecentEvents().filter(({ kind }) => kind === "denied" || kind === "cancelled").map(({ kind }) => kind))
+        .toEqual(["cancelled", "denied"]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test("long state (>4KB), PKCE S256, single-use code, refresh rotation, and revoke", async () => {
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemination-check";
     const regRes = await oauth.handleRegister(
@@ -251,6 +285,11 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     expect(location.searchParams.get("state")).toBe(longState);
     const code = location.searchParams.get("code")!;
     expect(code.length).toBeGreaterThan(20);
+    expect(oauth.getSummary({ publicBaseUrl: BASE_URL })).toMatchObject({
+      connectionState: "approval_pending",
+      pendingConsentCount: 0,
+      pendingTokenExchange: true,
+    });
 
     // Wrong PKCE verifier fails and consumes the single-use code.
     const badTokenRes = await oauth.handleToken(
@@ -318,6 +357,12 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     // Bearer verification succeeds for matching resource, fails for wrong resource.
     expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(true);
     expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, "https://other.example").ok).toBe(false);
+    expect(oauth.getSummary({ publicBaseUrl: BASE_URL })).toMatchObject({
+      connectionState: "token_issued",
+      pendingTokenExchange: false,
+      lastSuccessfulMcpRequest: null,
+    });
+    expect(oauth.getSummary({ publicBaseUrl: "https://other.example" }).connectionState).toBe("disconnected");
 
     // Refresh token rotation invalidates old refresh token and old access token.
     const refreshRes = await oauth.handleToken(

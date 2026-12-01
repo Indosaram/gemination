@@ -1,3 +1,4 @@
+import { Database, SQLiteError } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
@@ -881,116 +882,115 @@ export interface WorkContextPatch {
   handoff?: WorkHandoff;
 }
 
-interface WorkContextFile {
-  version: 1;
-  contexts: Record<string, WorkContext>;
-}
+type WorkContextWriteOptions = {
+  readonly account?: string;
+  readonly now?: number;
+  readonly client?: RotationCoreClient;
+};
 
 export function getWorkContextPath(baseDir: string): string {
   return join(baseDir, WORK_CONTEXT_FILENAME);
 }
 
-function readWorkContextFile(baseDir: string): WorkContextFile {
-  const path = getWorkContextPath(baseDir);
-  if (!existsSync(path)) return { version: 1, contexts: {} };
+function readWorkContexts(path: string): Record<string, WorkContext> {
   try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as { contexts?: Record<string, WorkContext> };
-    return { version: 1, contexts: raw.contexts && typeof raw.contexts === "object" ? raw.contexts : {} };
-  } catch {
-    return { version: 1, contexts: {} };
+    const raw = JSON.parse(readFileSync(path, "utf8")) as { contexts?: Record<string, WorkContext> } | null;
+    const contexts = raw?.contexts;
+    return contexts && typeof contexts === "object" ? contexts : {};
+  } catch (cause) {
+    if (cause instanceof SyntaxError || (cause instanceof Error && "code" in cause && cause.code === "ENOENT")) {
+      return {};
+    }
+    throw cause;
   }
 }
 
-function writeWorkContextFile(baseDir: string, file: WorkContextFile): void {
-  atomicWriteFile(getWorkContextPath(baseDir), `${JSON.stringify(file, null, 2)}\n`, 0o600);
-}
-
 /** Record progress for a work key. The merge (file de-dup, tail trimming, handoff log) runs in Rust. */
-export async function recordWorkContext(
+export function recordWorkContext(
   baseDir: string,
   workKey: string,
   patch: WorkContextPatch,
-  options: { account?: string; now?: number; client?: RotationCoreClient } = {},
+  options: WorkContextWriteOptions = {},
+): Promise<WorkContext> {
+  return updateWorkContext(baseDir, workKey, { ...options, patchFor: () => patch });
+}
+
+async function updateWorkContext(
+  baseDir: string,
+  workKey: string,
+  options: WorkContextWriteOptions & {
+    readonly patchFor: (previous: WorkContext | undefined, now: number) => WorkContextPatch;
+  },
 ): Promise<WorkContext> {
   const key = workKey.trim();
   if (!key) throw new Error("작업 키(work key)가 필요합니다.");
+  const path = getWorkContextPath(baseDir);
+  ensureDirSecure(dirname(path));
+
+  // All writers lock the same file. Closing the SQLite connection releases the lock.
+  using lock = new Database(`${path}.lock`);
+  const deadline = performance.now() + 5_000;
+  for (;;) {
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      break;
+    } catch (cause) {
+      if (!(cause instanceof SQLiteError) || cause.code !== "SQLITE_BUSY" || performance.now() >= deadline) {
+        throw cause;
+      }
+    }
+    await Bun.sleep(10);
+  }
+
+  const contexts = readWorkContexts(path);
+  const previous = Object.hasOwn(contexts, key) ? contexts[key] : undefined;
   const now = options.now ?? Date.now();
-  const merged = await core(options.client).contextPut<WorkContext>({
+  const merged = await core(options.client).contextMerge<WorkContext>({
     workKey: key,
-    patch: patch as Record<string, unknown>,
+    previous,
+    patch: { ...options.patchFor(previous, now) },
     account: options.account,
     now,
   });
-  const file = readWorkContextFile(baseDir);
-  file.contexts[key] = merged;
-  writeWorkContextFile(baseDir, file);
+  const file = { version: 1, contexts: { ...contexts, [key]: merged } };
+  atomicWriteFile(path, `${JSON.stringify(file, null, 2)}\n`, 0o600);
   return merged;
 }
 
 export async function getWorkContext(
   baseDir: string,
   workKey: string,
-  options: { client?: RotationCoreClient } = {},
+  _options: { client?: RotationCoreClient } = {},
 ): Promise<WorkContext | null> {
   const key = workKey.trim();
   if (!key) return null;
-  const stored = readWorkContextFile(baseDir).contexts[key];
-  if (!stored) return null;
-  const fromCore = await core(options.client).contextGet<WorkContext>(key);
-  if (fromCore) return fromCore;
-  // The sidecar is stateless across restarts: rehydrate it from disk before answering.
-  await core(options.client).contextPut<WorkContext>({
-    workKey: key,
-    patch: {
-      lastProgressSummary: stored.lastProgressSummary,
-      openFiles: stored.openFiles,
-      threadId: stored.threadId,
-      lastSuccessAt: stored.lastSuccessAt,
-    },
-    account: stored.lastAccount,
-    now: stored.updatedAt,
-  });
-  return stored;
+  const contexts = readWorkContexts(getWorkContextPath(baseDir));
+  return Object.hasOwn(contexts, key) ? contexts[key] ?? null : null;
 }
 
 /** Context to attach when work moves to another account. */
-export async function buildHandoffContext(
+export function buildHandoffContext(
   baseDir: string,
   workKey: string,
   fromAccount: string,
   toAccount: string,
   options: { now?: number; note?: string; client?: RotationCoreClient } = {},
 ): Promise<WorkContext> {
-  const existing = await getWorkContext(baseDir, workKey, options);
-  // The next account gets recorded facts only. When no summary was ever recorded the handoff says
-  // so instead of implying the work was captured.
-  const note = existing?.lastProgressSummary
-    ? options.note
-    : [options.note, "기록된 진행 요약 없음"].filter(Boolean).join(" · ");
-  return recordWorkContext(
-    baseDir,
-    workKey,
-    {
-      handoff: { from: fromAccount, to: toAccount, at: options.now ?? Date.now(), note },
-      lastProgressSummary: existing?.lastProgressSummary,
-      openFiles: existing?.openFiles,
-      threadId: existing?.threadId,
-      lastSuccessAt: existing?.lastSuccessAt,
+  return updateWorkContext(baseDir, workKey, {
+    ...options,
+    account: toAccount,
+    patchFor: (previous, now) => {
+      const note = previous?.lastProgressSummary
+        ? options.note
+        : [options.note, "기록된 진행 요약 없음"].filter(Boolean).join(" · ");
+      return { handoff: { from: fromAccount, to: toAccount, at: now, note } };
     },
-    { account: toAccount, now: options.now, client: options.client },
-  );
+  });
 }
 
 export async function listWorkContexts(
   baseDir: string,
-  options: { client?: RotationCoreClient } = {},
+  _options: { client?: RotationCoreClient } = {},
 ): Promise<WorkContext[]> {
-  const fromDisk = Object.values(readWorkContextFile(baseDir).contexts);
-  const { contexts } = await core(options.client).contextList<WorkContext>();
-  const merged = new Map<string, WorkContext>();
-  for (const item of fromDisk) merged.set(item.workKey, item);
-  for (const item of contexts) {
-    if (!merged.has(item.workKey)) merged.set(item.workKey, item);
-  }
-  return [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  return Object.values(readWorkContexts(getWorkContextPath(baseDir))).sort((a, b) => b.updatedAt - a.updatedAt);
 }

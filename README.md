@@ -137,6 +137,9 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 - **독립 포트의 로컬 전용 Studio UI (`http://127.0.0.1:3848/`)**:
   - 외부 터널·리버스 프록시가 절대 도달할 수 없도록 MCP 포트(`3847`)와 별도의 loopback 전용 포트(`port + 1`, 기본 `3848`)에서 동작 (`Host`, 프록시 헤더, `Sec-Fetch-Site`, CSRF 토큰 이중 검증)
   - MCP URL 원클릭 복사, 1회성 승인 PIN 재발급, 허용 폴더 추가/삭제, 쓰기/셸/시크릿 마스킹 실시간 토글, 최근 도구 감사 로그 조회, **원클릭 토큰 비상 차단(Revoke All)**
+  - **연결 상태와 남은 행동**: 미연결 → 승인 대기(PIN 발급됨) → 토큰 발급됨·도구 호출 대기 → 연결됨(클라이언트·시각) 순서로 표시하고, 거절하거나 응답하지 않은 승인은 `승인 거절·취소됨`으로 표시합니다. `남은 행동` 목록이 폴더·쓰기 권한·커넥터·채팅 설정 중 남은 단계로 안내합니다. 연결 기록은 메모리에만 있어 재시작 후에는 다음 도구 호출 성공 때 다시 `연결됨`이 됩니다.
+  - **작업 이어 하기**: 프로필별로 마지막 승인 폴더와 Gemini 채팅 주소를 `<설정 폴더>/studio-state.json`에 기억합니다. 런처는 그 채팅을 열고 프롬프트를 복사하며, 클립보드 쓰기가 막히면 선택 가능한 텍스트 상자로 보여 줍니다. 채팅 주소는 저장·교체·삭제하거나 새 채팅으로 바꿀 수 있습니다.
+  - **파일 실행 영수증**: `write_file`·`edit_file`은 실제로 실행한 뒤에만 `<설정 폴더>/file-receipts.jsonl`에 영수증(작업 ID, 경로, 전후 SHA-256, 바이트 수, 변경 여부)을 남기고 결과에 함께 돌려줍니다. Studio의 최근 파일 패널은 현재 승인 폴더의 영수증만 보여 줍니다. 같은 추가·편집 요청이 반복되면 파일을 다시 바꾸지 않고 `changed: false`와 `duplicateOf`로 앞선 작업을 가리킵니다. 파일 변경 직후 영수증을 쓰기 전에 프로세스가 죽으면 그 변경의 영수증은 남지 않습니다.
 - **실행 중 터미널 단축키**:
   - `c` (MCP URL 복사) · `p` (새 PIN 발급) · `d` (Studio UI 열기) · `g` (Gemini Web 열기) · `r` (모든 토큰 즉시 폐기) · `q` / `Ctrl+C` (종료)
 - **자동 시크릿 마스킹 (Secret Shield)**:
@@ -217,6 +220,7 @@ bun run revoke                                    # 발급된 모든 OAuth 토�
 bun run doctor                                    # Bun, Tailscale, cloudflared, caffeinate, rg, git, 포트 점검
 bun run typecheck && bun test tests               # 타입체크 및 테스트
 bun run core:build                                # Rust rotation-core 사이드카 빌드 (최초 1회, 이후 자동)
+                                                  # 업데이트 후 사이드카 프로토콜 오류가 나면 다시 실행하고, GEMINATION_ROTATION_CORE를 쓴다면 새 경로로 바꾼 뒤 재시작
 bun run core:test                                 # Rust 코어 단위 테스트
 bun run core:bench                                # 계정 선택/쿨다운/컨텍스트 핫패스 벤치마크
 ```
@@ -268,7 +272,9 @@ bun run provider serve
 
 계정 값은 본인의 것으로 바꾸고, API 키는 서버와 클라이언트 실행 환경에 같은 값을 설정하세요. PowerShell에서는 `$env:변수명 = '값'`으로 설정합니다. `--config-dir` 또는 Gemination의 `--profile`을 사용한다면 빌드와 실행에 같은 옵션을 주세요.
 
-서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. 한 번에 한 요청을 처리합니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요.
+서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. 한 번에 한 요청을 처리합니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요. Gemini 응답이 시간 안에 끝나지 않으면 504 `browser_timeout`을 반환합니다.
+
+Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 요청마다 새 nonce를 만들어 프롬프트에 넣습니다. 함수 호출로 인정하는 것은 줄 맨 앞에서 열고 닫는 최상위 코드 블록 하나가 `{"nonce": "<이번 요청의 nonce>", "name": "<도구 이름>", "arguments": {...}}` 객체 하나만 담은 경우뿐입니다. 이름이 요청에 선언된 도구여야 하고 인자가 그 도구의 스키마(`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`)에 맞아야 합니다. nonce가 없거나 이전 요청의 nonce인 블록, 인용(`>`)·목록 안의 블록, 더 긴 코드 블록 안에 든 예시, 코드 블록 밖의 JSON은 실행하지 않고 텍스트로 남깁니다. 이름이나 인자가 맞지 않는 호출은 실행하지 않고 그 이유를 응답 텍스트에 `[Gemination did not run tool call ...]`로 적습니다. 큰 정수 인자는 반올림 없이 그대로 전달합니다.
 
 ### 기본 Gemini 게이트웨이 사용
 
@@ -284,7 +290,7 @@ curl --fail --silent --show-error \
   http://127.0.0.1:8083/v1/models
 ```
 
-`bun run provider omp`는 활성 OMP 모델 설정에 `gemination` 프로바이더를 추가합니다. 다른 로컬 포트를 사용하면 `provider serve`와 `provider omp`에 같은 `--port`를 지정하세요. 이미 등록된 주소를 옮길 때는 OMP 모델 파일의 `providers.gemination.baseUrl`을 업데이트하세요. 기존 HTTPS 게이트웨이는 `bun run provider omp https://gateway.example/v1`로 등록할 수 있습니다. MCP 도구는 아래의 `bun run connect omp`로 연결합니다.
+`bun run provider omp`는 활성 OMP 에이전트 폴더에 `extensions/gemination-provider.js`를 설치합니다. OMP는 평소 시작할 때 이 확장을 불러오고, OMP 실행 환경에 `GEMINATION_PROVIDER_API_KEY`가 있으면 게이트웨이의 모델을 찾아 등록합니다. 호환되는 `providers.gemination` 항목이 OMP 모델 파일에 이미 있으면 그대로 사용하고 파일을 고치지 않습니다. OMP는 `models.json`을 `models.yml`로 옮길 수 있으니 둘 중 실제로 있는 파일을 확인하세요. 다른 로컬 포트를 사용하면 `provider serve`와 `provider omp`에 같은 `--port`를 지정하세요. 확장으로 등록한 주소를 바꾸려면 관리되는 확장 파일을 `extensions` 폴더 밖으로 옮긴 뒤 등록을 다시 실행하세요. 모델 파일로 등록한 경우에는 그 파일의 `providers.gemination.baseUrl`을 고치세요. 기존 HTTPS 게이트웨이는 `bun run provider omp https://gateway.example/v1`로 등록할 수 있습니다. MCP 도구는 아래의 `bun run connect omp`로 연결합니다.
 
 ---
 

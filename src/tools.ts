@@ -14,6 +14,13 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import { version as PKG_VERSION } from "../package.json";
 import {
+  type FileReceipt,
+  findDuplicateFileReceipt,
+  fingerprintFileWrite,
+  sha256,
+  withFileReceiptWriter,
+} from "./file-receipts.ts";
+import {
   getGitNullHooksPath,
   killProcessGracefully,
   resolveShellCommand,
@@ -422,11 +429,14 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
   async function runTool(
     toolName: string,
     summary: string,
-    fn: () => Promise<CallToolResult> | CallToolResult,
+    fn: (auditReceipt: (receipt: FileReceipt) => void) => Promise<CallToolResult> | CallToolResult,
   ): Promise<CallToolResult> {
     const started = Date.now();
+    let auditSummary = summary;
     try {
-      const rawRes = await fn();
+      const rawRes = await fn((receipt) => {
+        auditSummary = `receipt=${receipt.operationId.slice(0, 8)} changed=${receipt.changed} ${summary}`;
+      });
       const shielded = ctx.config.shieldSecrets
         ? shieldToolResult(rawRes)
         : { result: rawRes, masked: [] as string[] };
@@ -436,7 +446,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         clientId: ctx.authInfo?.clientId,
         ok: !shielded.result.isError,
         durationMs: Date.now() - started,
-        summary,
+        summary: auditSummary,
         maskedSecrets: uniqueMasked,
       });
       return shielded.result;
@@ -448,7 +458,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         clientId: ctx.authInfo?.clientId,
         ok: false,
         durationMs: Date.now() - started,
-        summary,
+        summary: auditSummary,
         error: msg,
       });
       return errorResult(msg);
@@ -620,29 +630,47 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
       annotations: writeAnn,
     },
     ({ path, content, append }) =>
-      runTool("write_file", `${append ? "append" : "write"} ${path}`, () => {
+      runTool("write_file", `${append ? "append" : "write"} ${path}`, (auditReceipt) => {
         if (!ctx.config.allowWrite) {
           throw new SecurityError("Filesystem writes are disabled (--read-only mode)");
         }
-        const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
-          allowMissingLeaf: true,
-          configDir: ctx.configDir,
-        });
-        if (!ctx.config.allowShell && isProtectedGitMetadataPath(target)) {
-          throw new SecurityError(
-            "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
-          );
-        }
-        mkdirSync(dirname(target), { recursive: true });
-        if (append && existsSync(target)) {
-          appendFileSync(target, content, "utf8");
-        } else {
-          writeFileSync(target, content, "utf8");
-        }
-        return jsonResult({
-          path: target,
-          bytesWritten: Buffer.byteLength(content, "utf8"),
-          append,
+        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt) => {
+          const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+            allowMissingLeaf: true,
+            configDir: ctx.configDir,
+          });
+          if (!ctx.config.allowShell && isProtectedGitMetadataPath(target)) {
+            throw new SecurityError(
+              "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
+            );
+          }
+          const payload = Buffer.from(content, "utf8");
+          const fingerprint = fingerprintFileWrite(target, payload, append);
+          const { beforeSha256 } = fingerprint;
+          const request = append
+            ? { kind: "append", contentSha256: fingerprint.contentSha256 } as const
+            : undefined;
+          const duplicate = request && beforeSha256 !== null
+            ? findDuplicateFileReceipt(ctx.configDir, { path: target, afterSha256: beforeSha256, request })
+            : undefined;
+          const afterSha256 = duplicate?.afterSha256 ?? fingerprint.afterSha256;
+          const changed = beforeSha256 !== afterSha256;
+          if (changed || (append && !duplicate)) {
+            mkdirSync(dirname(target), { recursive: true });
+            if (append) appendFileSync(target, payload);
+            else writeFileSync(target, payload);
+          }
+          const receipt = recordFileReceipt({
+            tool: "write_file",
+            path: target,
+            beforeSha256,
+            afterSha256,
+            bytes: duplicate ? fingerprint.bytes - payload.byteLength : fingerprint.bytes,
+            changed,
+            ...(duplicate && { duplicateOf: duplicate.operationId }),
+          }, request);
+          auditReceipt(receipt);
+          return jsonResult({ path: target, bytesWritten: changed ? payload.byteLength : 0, append, receipt });
         });
       }),
   );
@@ -660,42 +688,66 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
       annotations: writeAnn,
     },
     ({ path, target, replacement, replaceAll }) =>
-      runTool("edit_file", `edit ${path}`, () => {
+      runTool("edit_file", `edit ${path}`, (auditReceipt) => {
         if (!ctx.config.allowWrite) {
           throw new SecurityError("Filesystem writes are disabled (--read-only mode)");
         }
-        const safePath = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
-          configDir: ctx.configDir,
-        });
-        if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
-          throw new SecurityError(
-            "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
-          );
-        }
-        const st = statSync(safePath);
-        if (!st.isFile()) {
-          return errorResult(`Not a regular file: ${safePath}`);
-        }
-        if (st.size > MAX_EDITABLE_FILE_BYTES) {
-          return errorResult(`File too large (${st.size} bytes; max ${MAX_EDITABLE_FILE_BYTES}): ${safePath}`);
-        }
-        const original = readFileSync(safePath, "utf8");
-        const occurrences = original.split(target).length - 1;
-        if (occurrences === 0) {
-          return errorResult(`Target snippet not found in ${safePath}`);
-        }
-        if (occurrences > 1 && !replaceAll) {
-          return errorResult(
-            `Target snippet matched ${occurrences} times in ${safePath}; pass replaceAll=true or provide more surrounding context`,
-          );
-        }
-        const updated = replaceAll
-          ? original.split(target).join(replacement)
-          : original.replace(target, () => replacement);
-        writeFileSync(safePath, updated, "utf8");
-        return jsonResult({
-          path: safePath,
-          replacements: replaceAll ? occurrences : 1,
+        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt) => {
+          const safePath = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+            configDir: ctx.configDir,
+          });
+          if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
+            throw new SecurityError(
+              "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
+            );
+          }
+          const st = statSync(safePath);
+          if (!st.isFile()) {
+            return errorResult(`Not a regular file: ${safePath}`);
+          }
+          if (st.size > MAX_EDITABLE_FILE_BYTES) {
+            return errorResult(`File too large (${st.size} bytes; max ${MAX_EDITABLE_FILE_BYTES}): ${safePath}`);
+          }
+          const originalBytes = readFileSync(safePath);
+          const beforeSha256 = sha256(originalBytes);
+          // Edit targets and replacements use JavaScript string code units.
+          const request = {
+            kind: "edit",
+            targetSha256: sha256(Buffer.from(target, "utf16le")),
+            replacementSha256: sha256(Buffer.from(replacement, "utf16le")),
+            replaceAll,
+          } as const;
+          const duplicate = findDuplicateFileReceipt(ctx.configDir, { path: safePath, afterSha256: beforeSha256, request });
+          let occurrences = 0;
+          let bytes = originalBytes.byteLength;
+          let afterSha256 = beforeSha256;
+          if (!duplicate) {
+            const original = originalBytes.toString("utf8");
+            const fragments = original.split(target);
+            occurrences = fragments.length - 1;
+            if (occurrences === 0) return errorResult(`Target snippet not found in ${safePath}`);
+            if (occurrences > 1 && !replaceAll) {
+              return errorResult(
+                `Target snippet matched ${occurrences} times in ${safePath}; pass replaceAll=true or provide more surrounding context`,
+              );
+            }
+            const updated = replaceAll ? fragments.join(replacement) : original.replace(target, () => replacement);
+            const finalBytes = Buffer.from(updated, "utf8");
+            bytes = finalBytes.byteLength;
+            afterSha256 = sha256(finalBytes);
+            if (beforeSha256 !== afterSha256) writeFileSync(safePath, finalBytes);
+          }
+          const receipt = recordFileReceipt({
+            tool: "edit_file",
+            path: safePath,
+            beforeSha256,
+            afterSha256,
+            bytes,
+            changed: beforeSha256 !== afterSha256,
+            ...(duplicate && { duplicateOf: duplicate.operationId }),
+          }, request);
+          auditReceipt(receipt);
+          return jsonResult({ path: safePath, replacements: occurrences, receipt });
         });
       }),
   );

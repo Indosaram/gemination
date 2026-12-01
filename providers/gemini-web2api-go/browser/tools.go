@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
+	"strings"
 
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
 )
@@ -34,9 +36,11 @@ type namedToolChoice struct {
 }
 
 type toolPolicy struct {
-	definitions   []map[string]any
-	choice        any
-	allowed       map[string]struct{}
+	definitions []map[string]any
+	choice      any
+	// allowed maps each callable tool name to its parameters schema.
+	allowed       map[string]json.RawMessage
+	nonce         string
 	requireCall   bool
 	allowParallel bool
 }
@@ -48,7 +52,7 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 	}
 	policy := toolPolicy{
 		definitions:   make([]map[string]any, 0, len(tools)),
-		allowed:       make(map[string]struct{}, len(tools)),
+		allowed:       make(map[string]json.RawMessage, len(tools)),
 		allowParallel: request.ParallelToolCalls == nil || *request.ParallelToolCalls,
 	}
 	for _, tool := range tools {
@@ -62,7 +66,7 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 		if _, duplicate := policy.allowed[fn.Name]; duplicate {
 			return toolPolicy{}, invalidRequest("Tool names must be unique.")
 		}
-		policy.allowed[fn.Name] = struct{}{}
+		policy.allowed[fn.Name] = fn.Parameters
 		policy.definitions = append(policy.definitions, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -108,7 +112,7 @@ func (policy *toolPolicy) setChoice(raw json.RawMessage) *apiError {
 		return invalidRequest("The chosen function must be a declared tool.")
 	}
 	policy.choice = map[string]any{"type": "function", "function": map[string]any{"name": name}}
-	policy.allowed = map[string]struct{}{name: {}}
+	policy.allowed = map[string]json.RawMessage{name: policy.allowed[name]}
 	policy.requireCall = true
 	return nil
 }
@@ -141,16 +145,31 @@ func validToolSchema(raw json.RawMessage) bool {
 	}
 }
 
+// parseReply returns the reply text and the calls that may run. Calls that
+// name another tool or break its parameters schema are replaced by a note in
+// the text, so the client and the next turn see why nothing ran.
 func (policy toolPolicy) parseReply(text string) (string, []app.ToolCall, bool) {
 	if len(policy.allowed) == 0 {
 		return text, nil, true
 	}
-	clean, calls := app.ParseToolCalls(text)
+	clean, calls := app.ParseToolCalls(text, policy.nonce)
 	permitted := calls[:0]
+	var notes []string
 	for _, call := range calls {
-		if _, ok := policy.allowed[call.Function.Name]; ok {
-			permitted = append(permitted, call)
+		problem := "it is not an allowed tool"
+		if schema, ok := policy.allowed[call.Function.Name]; ok {
+			problem = checkArguments(schema, call.Function.Arguments)
 		}
+		if problem == "" {
+			permitted = append(permitted, call)
+		} else if toolNamePattern.MatchString(call.Function.Name) {
+			notes = append(notes, fmt.Sprintf("[Gemination did not run tool call %q: %s]", call.Function.Name, problem))
+		} else {
+			notes = append(notes, "[Gemination did not run a tool call: "+problem+"]")
+		}
+	}
+	if len(notes) > 0 {
+		clean = strings.TrimSpace(clean + "\n\n" + strings.Join(notes, "\n"))
 	}
 	if len(permitted) == 0 && (policy.requireCall || clean == "") || len(permitted) > 1 && !policy.allowParallel {
 		return "", nil, false

@@ -168,10 +168,10 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
       if (explicit && options.port !== undefined) throw new ProviderError("Choose a base URL or --port.");
       const baseUrl = apiRoot(explicit || `http://127.0.0.1:${port}/v1`);
       // Older MCP installations may still have their pre-provider node_modules.
-      // Load the YAML-based registrar only when a client requests model registration.
+      // Load the registrar and its YAML parser only when a client requests model registration.
       const { registerOmpProvider } = await import("./omp-provider.ts");
       const path = registerOmpProvider(baseUrl);
-      console.log(`Gemination provider: ${baseUrl}\nOMP models: ${path}\nList models: omp models gemination`);
+      console.log(`Gemination provider: ${baseUrl}\nOMP registration: ${path}\nList models: omp models gemination`);
       break;
     }
     default:

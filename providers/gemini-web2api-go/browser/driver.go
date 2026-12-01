@@ -20,6 +20,9 @@ const (
 	browserTimeout    = 2 * time.Minute
 	driverGracePeriod = 5 * time.Second
 	maxDriverOutput   = 1 << 20
+	// driverTimeoutExit is the driver's exit status when Gemini did not finish
+	// replying within the driver's own deadline.
+	driverTimeoutExit = 124
 )
 
 var inheritedDriverEnv = [...]string{
@@ -72,6 +75,7 @@ func driverFromEnv() (browserDriver, error) {
 var (
 	errDriverOutputLimit = errors.New("browser driver output exceeded its limit")
 	errDriverReply       = errors.New("invalid browser driver reply")
+	errDriverTimeout     = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
 )
 
 type driverOutput struct {
@@ -110,11 +114,14 @@ func (d browserDriver) run(ctx context.Context, prompt string) (string, error) {
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	}
 	err = cmd.Run()
+	var exit *exec.ExitError
 	switch {
 	case output.overflow:
 		return "", errDriverOutputLimit
 	case ctx.Err() != nil:
 		return "", ctx.Err()
+	case errors.As(err, &exit) && exit.ExitCode() == driverTimeoutExit:
+		return "", errDriverTimeout
 	case err != nil:
 		return "", fmt.Errorf("run browser driver: %w", err)
 	}

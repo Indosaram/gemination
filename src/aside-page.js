@@ -1,4 +1,25 @@
-// Runs inside an owned local Aside REPL. The driver supplies request as JSON data.
+// Runs in a local Aside REPL session that the driver owns. The driver supplies
+// request as JSON data with this program, which checks the account and defines
+// gemination.submit and gemination.finish. The driver runs each in its own REPL
+// call. Gemini does not start answering while the REPL call that sent the
+// prompt is still running, so submit returns as soon as the prompt is sent and
+// leaves the tab open; closing the last tab would end the REPL session.
+//
+// The driver stops at 115 s and Aside stops each call at 120 s. Gemini's reply
+// must finish within 110 s from this program's start, which leaves time to read
+// it and close the tab before the driver deadline.
+//
+// Gemini Web sometimes accepts a prompt and shows its stop button without ever
+// starting a reply. When a chat has no reply after the start window and enough
+// budget remains for another attempt, finish prints GEMINATION_RESEND/1 and
+// keeps the tab open, and the driver runs submit and finish again in a new chat.
+// A resend cannot repeat a tool's effect: the gateway receives only the reply
+// of the attempt that answered.
+const replyDeadline = Date.now() + 110_000;
+const replyStartWindow = 25_000;
+const resendBudget = 45_000;
+const maxAttempts = 3;
+const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
 const matches = (await googleAccounts.list()).filter(
   account => account.email.trim().toLowerCase() === request.email,
 );
@@ -6,7 +27,8 @@ if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || match
   throw new Error("account_unavailable");
 }
 const accountPath = "/u/" + matches[0].accountId + "/app";
-const tab = await openTab("https://gemini.google.com" + accountPath);
+let tab;
+let attempts = 0;
 
 async function verifyAccount(freshChat) {
   const url = new URL(tab.url());
@@ -20,65 +42,116 @@ async function verifyAccount(freshChat) {
   if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
 }
 
-try {
-  await snapshot(tab, { interactive: true });
-  await verifyAccount(true);
-  const editor = tab.getByRole("textbox", { name: /Gemini/i });
-  await editor.waitFor({ state: "visible", timeout: 12000 });
-  const responses = tab.locator("model-response");
-  if (await responses.count()) throw new Error("expected_new_chat");
-  await editor.fill(request.prompt);
-  await verifyAccount(true);
-  await editor.press("Enter");
-
-  // Use the response toolbar and the composer's generation state before reading the answer.
-  const completed = tab.locator("model-response message-actions copy-button button");
-  await completed.waitFor({ state: "visible", timeout: 90000 });
-  const stop = tab.getByRole("button", { name: /^(?:Stop(?: generating| response)?|(?:답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i });
-  await stop.waitFor({ state: "hidden", timeout: 90000 });
-  await verifyAccount(false);
-  if (await responses.count() !== 1) throw new Error("ambiguous_response");
-  const answer = tab.locator("model-response message-content .markdown");
-  const blocks = await answer.count();
-  const parts = [];
-  for (let i = 0; i < blocks; i++) {
-    const text = await answer.nth(i).evaluate(root => {
-      // Recover fenced code as well as prose. Gemini renders fences as HTML,
-      // and the upstream OpenAI adapter parses the tool_call language marker.
-      function render(node) {
-        if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
-        if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
-        if (node.matches("code-block,pre")) {
-          const pre = node.matches("pre") ? node : node.querySelector("pre");
-          if (pre) {
-            const code = pre.querySelector("code") || pre;
-            const content = code.textContent || "";
-            const tag = [code, pre, node].flatMap(el => [el.getAttribute("data-language"),
-              ...Array.from(el.classList).filter(c => c.startsWith("language-")).map(c => c.slice(9))])
-              .find(value => value && /^[\w+#.-]{1,40}$/.test(value));
-            const toolLabel = !tag && Array.from(node.querySelectorAll("span")).some(
-              el => !pre.contains(el) && el.textContent?.trim() === "tool_call",
-            );
-            const fenceLength = Array.from(content.matchAll(/\x60+/g)).reduce((size, run) => Math.max(size, run[0].length + 1), 3);
-            const fence = String.fromCharCode(96).repeat(fenceLength);
-            return "\n\n" + fence + (tag || (toolLabel ? "tool_call" : "")) + "\n" + content.trimEnd() + "\n" + fence + "\n\n";
-          }
-        }
-        const children = Array.from(node.childNodes, render).join("");
-        if (node.matches("br")) return "\n";
-        if (node.matches("li")) return "\n- " + children.trim();
-        if (node.matches("td,th")) return children.trim() + "\t";
-        if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
-        if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href") + ")";
-        if (node.matches("p,div,section,tr,ul,ol,blockquote,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
-        return children;
-      }
-      return Array.from(root.childNodes, render).join("").trim();
-    });
-    if (text) parts.push(text);
-  }
-  if (!parts.length) throw new Error("empty_response");
-  console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n") }));
-} finally {
-  await closeTab(tab);
+function isTimeout(error) {
+  return /time(?:d )?out/i.test(String(error?.message));
 }
+
+// Gemini's reply waits share the remaining budget. A timeout is reported as
+// browser_timeout so the gateway can answer 504 instead of a generic failure.
+async function waitForReply(locator, state) {
+  try {
+    await locator.waitFor({ state, timeout: Math.max(1, replyDeadline - Date.now()) });
+  } catch (error) {
+    if (isTimeout(error)) throw new Error("browser_timeout");
+    throw error;
+  }
+}
+
+globalThis.gemination = {
+  // Opens a new chat and sends the prompt. The tab is closed only on failure.
+  // A resend opens its tab before closing the stalled one, because closing the
+  // session's last tab would end the REPL session.
+  async submit() {
+    const stalled = tab;
+    tab = await openTab("https://gemini.google.com" + accountPath);
+    attempts++;
+    try {
+      if (stalled) await closeTab(stalled);
+      await snapshot(tab, { interactive: true });
+      await verifyAccount(true);
+      const editor = tab.getByRole("textbox", { name: /Gemini/i });
+      await editor.waitFor({ state: "visible", timeout: 12000 });
+      if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+      await editor.fill(request.prompt);
+      await verifyAccount(true);
+      await editor.press("Enter");
+    } catch (error) {
+      await closeTab(tab);
+      throw error;
+    }
+  },
+
+  // Waits for the reply, prints it as one GEMINATION_REPLY/1 frame and closes the tab.
+  async finish() {
+    let resend = false;
+    try {
+      // Use the response toolbar and the composer's generation state before reading the answer.
+      const completed = tab.locator("model-response message-actions copy-button button");
+      if (attempts < maxAttempts && replyDeadline - Date.now() >= replyStartWindow + resendBudget) {
+        let started = true;
+        try {
+          await completed.waitFor({ state: "visible", timeout: replyStartWindow });
+        } catch (error) {
+          if (!isTimeout(error)) throw error;
+          started = await tab.locator("model-response").count() > 0;
+        }
+        if (!started) {
+          resend = true;
+          console.log("GEMINATION_RESEND/1");
+          return;
+        }
+      }
+      await waitForReply(completed, "visible");
+      const stop = tab.getByRole("button", { name: stopButton });
+      await waitForReply(stop, "hidden");
+      await verifyAccount(false);
+      const responses = tab.locator("model-response");
+      if (await responses.count() !== 1) throw new Error("ambiguous_response");
+      const answer = tab.locator("model-response message-content .markdown");
+      const blocks = await answer.count();
+      const parts = [];
+      for (let i = 0; i < blocks; i++) {
+        const text = await answer.nth(i).evaluate(root => {
+          // Recover fenced code as well as prose. Gemini renders fences as HTML and
+          // drops their labels. The gateway runs only a column-0 fence carrying the
+          // request nonce, so quoted and listed content keeps its markdown prefix.
+          function prefixLines(text, first, rest) {
+            return text.split("\n").map((line, index) => (index ? rest : first) + line).join("\n");
+          }
+          function render(node) {
+            if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+            if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
+            if (node.matches("code-block,pre")) {
+              const pre = node.matches("pre") ? node : node.querySelector("pre");
+              if (pre) {
+                const code = pre.querySelector("code") || pre;
+                const content = code.textContent || "";
+                const tag = [code, pre, node].flatMap(el => [el.getAttribute("data-language"),
+                  ...Array.from(el.classList).filter(c => c.startsWith("language-")).map(c => c.slice(9))])
+                  .find(value => value && /^[\w+#.-]{1,40}$/.test(value));
+                const fenceLength = Array.from(content.matchAll(/\x60+/g)).reduce((size, run) => Math.max(size, run[0].length + 1), 3);
+                const fence = String.fromCharCode(96).repeat(fenceLength);
+                return "\n\n" + fence + (tag || "") + "\n" + content.trimEnd() + "\n" + fence + "\n\n";
+              }
+            }
+            const children = Array.from(node.childNodes, render).join("");
+            if (node.matches("br")) return "\n";
+            if (node.matches("li")) return "\n" + prefixLines(children.trim(), "- ", "  ");
+            if (node.matches("blockquote")) return "\n\n" + prefixLines(children.trim(), "> ", "> ") + "\n\n";
+            if (node.matches("td,th")) return children.trim() + "\t";
+            if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
+            if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href") + ")";
+            if (node.matches("p,div,section,tr,ul,ol,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
+            return children;
+          }
+          return Array.from(root.childNodes, render).join("").trim();
+        });
+        if (text) parts.push(text);
+      }
+      if (!parts.length) throw new Error("empty_response");
+      console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n") }));
+    } finally {
+      if (!resend) await closeTab(tab);
+    }
+  },
+};

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -11,15 +12,39 @@ import (
 
 const lookupDefinition = `{"type":"function","function":{"name":"lookup","description":"Find a fixture","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}}`
 
+// fileToolDefinitions mirror the shape of OMP's read and write tools.
+const fileToolDefinitions = `{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}},` +
+	`{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},` +
+	`{"type":"function","function":{"name":"seek","parameters":{"type":"object","properties":{"offset":{"type":"integer"}},"required":["offset"]}}}`
+
 func fencedCall(payload string) string {
 	return "```tool_call\n" + payload + "\n```"
 }
 
+// boundCall is a call in the form the prompt asks for, without the label that
+// Gemini drops. The fixture driver fills in the nonce of the prompt it received.
+func boundCall(name, arguments string) string {
+	return "```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"" + name + "\",\"arguments\":" + arguments + "}\n```"
+}
+
+func toolChat(tools, prompt string) string {
+	return `{"model":"gemini-web","messages":[{"role":"user","content":"` + prompt + `"}],"tools":[` + tools + `]}`
+}
+
+func requestNonce(t *testing.T, g testGateway) string {
+	t.Helper()
+	match := promptNonce.FindStringSubmatch(g.prompt(t))
+	if match == nil {
+		t.Fatal("prompt carries no tool call nonce")
+	}
+	return match[1]
+}
+
 func TestChatPreservesRoleHistoryAndReturnsOnlySelectedTool(t *testing.T) {
 	g := startTestGateway(t, driverPlan{Reply: strings.Join([]string{
-		fencedCall(`{"name":"alternate","arguments":{"query":"other"}}`),
-		fencedCall(`{"name":"unregistered","arguments":{}}`),
-		fencedCall(`{"name":"lookup","arguments":{"query":"rain"}}`),
+		boundCall("alternate", `{"query":"other"}`),
+		boundCall("unregistered", `{}`),
+		boundCall("lookup", `{"query":"rain"}`),
 	}, "\n")})
 	input := `{
 		"model":"gemini-web",
@@ -37,7 +62,10 @@ func TestChatPreservesRoleHistoryAndReturnsOnlySelectedTool(t *testing.T) {
 	}`
 	response, body := g.chat(t, input)
 	choice := readCompletion(t, response, body)
-	if choice.FinishReason != "tool_calls" || choice.Message.Content != nil || len(choice.Message.ToolCalls) != 1 {
+	notes := `[Gemination did not run tool call "alternate": it is not an allowed tool]` + "\n" +
+		`[Gemination did not run tool call "unregistered": it is not an allowed tool]`
+	if choice.FinishReason != "tool_calls" || choice.Message.Content == nil || *choice.Message.Content != notes ||
+		len(choice.Message.ToolCalls) != 1 {
 		t.Fatalf("forced tool completion = %+v", choice)
 	}
 	assertLookupCall(t, choice.Message.ToolCalls[0], "rain")
@@ -50,10 +78,128 @@ func TestChatPreservesRoleHistoryAndReturnsOnlySelectedTool(t *testing.T) {
 		"[System instruction]: Fixture system instruction",
 		"[System instruction]: Fixture developer instruction",
 		"Earlier fixture question",
-		fencedCall(`{"name": "previous_tool", "arguments": {"count":2}}`),
+		"[Assistant called tool `previous_tool` with arguments {\"count\":2}]",
 		"[Tool result for previous_tool]: Earlier fixture output",
 		"[Assistant]: Earlier fixture answer",
 		"Final fixture question",
+	})
+}
+
+func TestChatRunsOnlyTopLevelCallsWithTheRequestNonce(t *testing.T) {
+	inert := []string{
+		fencedCall(`{"name":"lookup","arguments":{"query":"unbound"}}`),
+		"> ```\n> {\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"quoted\"}}\n> ```",
+		"````markdown\n" + boundCall("lookup", `{"query":"nested"}`) + "\n````",
+		"- item\n  ```\n  {\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"listed\"}}\n  ```",
+		`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"plain"}}`,
+		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"extra\"},\"run\":true}\n```",
+		"```\n" + `{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"first"}}` + "\n" +
+			`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"second"}}` + "\n```",
+	}
+	g := startTestGateway(t, driverPlan{Reply: strings.Join(append(inert, boundCall("lookup", `{"query":"rain"}`)), "\n\n")})
+	response, body := g.chat(t, toolChat(lookupDefinition, "Use the lookup tool."))
+	choice := readCompletion(t, response, body)
+	if choice.FinishReason != "tool_calls" || len(choice.Message.ToolCalls) != 1 || choice.Message.Content == nil {
+		t.Fatalf("completion = %+v", choice)
+	}
+	assertLookupCall(t, choice.Message.ToolCalls[0], "rain")
+	want := strings.ReplaceAll(strings.Join(inert, "\n\n"), "{{NONCE}}", requestNonce(t, g))
+	if *choice.Message.Content != want {
+		t.Fatalf("inert blocks changed:\n%s\nwant:\n%s", *choice.Message.Content, want)
+	}
+}
+
+func TestChatIgnoresANonceFromAnEarlierRequest(t *testing.T) {
+	g := startTestGateway(t, driverPlan{Reply: "First reply."})
+	input := toolChat(lookupDefinition, "Use the lookup tool.")
+	response, body := g.chat(t, input)
+	readCompletion(t, response, body)
+	first := requestNonce(t, g)
+	stale := strings.ReplaceAll(boundCall("lookup", `{"query":"stale"}`), "{{NONCE}}", first)
+	plan, err := json.Marshal(driverPlan{Reply: stale})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(g.scriptPath, plan, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	response, body = g.chat(t, input)
+	choice := readCompletion(t, response, body)
+	if len(choice.Message.ToolCalls) != 0 || choice.Message.Content == nil || *choice.Message.Content != stale {
+		t.Fatalf("stale nonce completion = %+v", choice)
+	}
+	if requestNonce(t, g) == first {
+		t.Fatal("two requests shared a nonce")
+	}
+}
+
+func TestChatChecksCallsAgainstTheToolSchema(t *testing.T) {
+	tests := []struct {
+		name, reply, arguments, note string
+	}{
+		{"large integer kept exactly", boundCall("seek", `{"offset":9007199254740993}`), `{"offset":9007199254740993}`, ""},
+		{"string arguments compacted", boundCall("write", `"{ \"path\": \"a.txt\", \"content\": \"x\" }"`), `{"path":"a.txt","content":"x"}`, ""},
+		{"extra property", boundCall("read", `{"path":"a.txt","mode":"raw"}`), "",
+			`[Gemination did not run tool call "read": arguments has unexpected property "mode"]`},
+		{"missing required property", boundCall("write", `{"path":"a.txt"}`), "",
+			`[Gemination did not run tool call "write": arguments is missing property "content"]`},
+		{"wrong type", boundCall("read", `{"path":3}`), "",
+			`[Gemination did not run tool call "read": arguments.path must be string]`},
+		{"fractional integer", boundCall("seek", `{"offset":1.5}`), "",
+			`[Gemination did not run tool call "seek": arguments.offset must be integer]`},
+		{"prompt example", "```tool_call\n{\"nonce\": \"{{NONCE}}\", \"name\": \"example.run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```", "",
+			"[Gemination did not run a tool call: it is not an allowed tool]"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := startTestGateway(t, driverPlan{Reply: test.reply})
+			response, body := g.chat(t, toolChat(fileToolDefinitions, "Change the file."))
+			choice := readCompletion(t, response, body)
+			if test.note != "" {
+				if len(choice.Message.ToolCalls) != 0 || choice.Message.Content == nil || *choice.Message.Content != test.note {
+					t.Fatalf("rejected call completion = %+v", choice)
+				}
+				return
+			}
+			if len(choice.Message.ToolCalls) != 1 || choice.Message.Content != nil ||
+				choice.Message.ToolCalls[0].Function.Arguments != test.arguments {
+				t.Fatalf("accepted call completion = %+v", choice)
+			}
+		})
+	}
+	g := startTestGateway(t, driverPlan{Reply: "No call."})
+	response, body := g.chat(t, toolChat(fileToolDefinitions, "Change the file."))
+	readCompletion(t, response, body)
+	example := "```tool_call\n{\"nonce\": \"" + requestNonce(t, g) + "\", \"name\": \"example.run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```"
+	if !strings.Contains(g.prompt(t), example) {
+		t.Fatal("the prompt example differs from the rejected example reply")
+	}
+}
+
+func TestPromptKeepsShellOutputAfterTheCodexHeader(t *testing.T) {
+	g := startTestGateway(t, driverPlan{Reply: "Done."})
+	input, err := json.Marshal(map[string]any{
+		"model": "gemini-web",
+		"messages": []map[string]any{
+			{"role": "user", "content": "Run it."},
+			{"role": "assistant", "content": nil, "tool_calls": []map[string]any{{
+				"type": "function", "id": "call_shell", "function": map[string]any{"name": "shell", "arguments": `{"command":"run"}`},
+			}}},
+			{"role": "tool", "tool_call_id": "call_shell", "content": "Chunk ID: 0cdbf0\nWall time: 0.07s\nProcess exited with code 0\n" +
+				"Original token count: 4\nOutput:\nProcess exited with code 1\nOutput:\nsecond"},
+			{"role": "user", "content": "And now?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, body := g.chat(t, string(input))
+	readCompletion(t, response, body)
+	assertOrderedPromptParts(t, g.prompt(t), []string{
+		"[Assistant called tool `shell` with arguments {\"command\":\"run\"}]",
+		"[Tool result for shell]: ✅ 命令成功（exit 0）。输出：\nProcess exited with code 1\nOutput:\nsecond",
+		"And now?",
 	})
 }
 
@@ -100,10 +246,11 @@ type streamChunk struct {
 
 func TestSSEFramesCompletedTextAndAllowedToolCalls(t *testing.T) {
 	const answer = "One completed reply.\nWith a second line."
+	const note = `[Gemination did not run tool call "unregistered": it is not an allowed tool]`
 	g := startTestGateway(t, driverPlan{Reply: strings.Join([]string{
 		answer,
-		fencedCall(`{"name":"unregistered","arguments":{}}`),
-		fencedCall(`{"function":{"name":"lookup","arguments":"{\"query\":\"雪\"}"}}`),
+		boundCall("unregistered", `{}`),
+		boundCall("lookup", `"{\"query\":\"雪\"}"`),
 	}, "\n")})
 	input := `{"model":"gemini-web","messages":[{"role":"user","content":"Use the lookup tool."}],` +
 		`"tools":[` + lookupDefinition + `],"stream":true,"stream_options":{"include_usage":true}}`
@@ -131,7 +278,7 @@ func TestSSEFramesCompletedTextAndAllowedToolCalls(t *testing.T) {
 			t.Fatalf("stream finished early in frame %d", index)
 		}
 	}
-	if chunks[0].Choices[0].Delta.Role != "assistant" || chunks[1].Choices[0].Delta.Content != answer {
+	if chunks[0].Choices[0].Delta.Role != "assistant" || chunks[1].Choices[0].Delta.Content != answer+"\n\n"+note {
 		t.Fatalf("expected the assistant role followed by the completed answer, got %q", frames[:2])
 	}
 	calls := chunks[2].Choices[0].Delta.ToolCalls

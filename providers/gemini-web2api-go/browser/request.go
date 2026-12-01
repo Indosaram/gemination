@@ -86,7 +86,8 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if problem != nil {
 		return submission{}, problem
 	}
-	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice)
+	tools.nonce = app.NewToolNonce()
+	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce)
 	if strings.TrimSpace(prompt) == "" {
 		return submission{}, invalidRequest("Messages must contain text or tool calls.")
 	}

@@ -1,0 +1,203 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import * as z from "zod/v4";
+import { ensureDirSecure } from "./config.ts";
+import { SecurityError } from "./security.ts";
+
+const FILE_RECEIPTS_FILENAME = "file-receipts.jsonl";
+const APPEND_RETRY_MS = 10 * 60 * 1000;
+const READ_CHUNK_BYTES = 64 * 1024;
+const MAX_RECEIPT_LINE_BYTES = 256 * 1024;
+const MAX_RECENT_RECEIPT_BYTES = 1024 * 1024;
+const NEWLINE = 0x0a;
+const EMPTY_LINE = Buffer.alloc(0);
+
+const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const receiptSchema = z.object({
+  operationId: z.string().min(1),
+  tool: z.enum(["write_file", "edit_file"]),
+  path: z.string().refine(isAbsolute),
+  beforeSha256: sha256Schema.nullable(),
+  afterSha256: sha256Schema,
+  bytes: z.int().nonnegative(),
+  changed: z.boolean(),
+  duplicateOf: z.string().min(1).optional(),
+  at: z.iso.datetime(),
+});
+const requestSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("append"), contentSha256: sha256Schema }),
+  z.object({
+    kind: z.literal("edit"),
+    targetSha256: sha256Schema,
+    replacementSha256: sha256Schema,
+    replaceAll: z.boolean().default(false),
+  }),
+]);
+const recordSchema = receiptSchema.extend({ request: requestSchema.optional() });
+
+export type FileReceipt = Readonly<z.infer<typeof receiptSchema>>;
+type FileReceiptRequest = Readonly<z.infer<typeof requestSchema>>;
+type FileReceiptRecord = Readonly<z.infer<typeof recordSchema>>;
+type FileReceiptLookup = {
+  readonly path: string;
+  readonly afterSha256: string;
+  readonly request: FileReceiptRequest;
+};
+
+export function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+type FileWriteFingerprint = {
+  readonly beforeSha256: string | null;
+  readonly afterSha256: string;
+  readonly contentSha256: string;
+  readonly bytes: number;
+};
+
+export function fingerprintFileWrite(path: string, content: Uint8Array, append: boolean): FileWriteFingerprint {
+  const contentSha256 = sha256(content);
+  const existing = statSync(path, { throwIfNoEntry: false });
+  if (!existing) {
+    return { beforeSha256: null, afterSha256: contentSha256, contentSha256, bytes: content.byteLength };
+  }
+  if (!existing.isFile()) throw new SecurityError(`Not a regular file: ${path}`);
+
+  const fd = openSync(path, "r");
+  try {
+    const before = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let bytesRead = 0;
+    let count = readSync(fd, buffer);
+    while (count > 0) {
+      before.update(buffer.subarray(0, count));
+      bytesRead += count;
+      count = readSync(fd, buffer);
+    }
+    const beforeSha256 = append ? before.copy().digest("hex") : before.digest("hex");
+    return {
+      beforeSha256,
+      afterSha256: append ? before.update(content).digest("hex") : contentSha256,
+      contentSha256,
+      bytes: append ? bytesRead + content.byteLength : content.byteLength,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+type FileReceiptEffect = Omit<FileReceipt, "operationId" | "at">;
+type FileReceiptRecorder = (effect: FileReceiptEffect, request?: FileReceiptRequest) => FileReceipt;
+
+export function withFileReceiptWriter<T>(configDir: string, operation: (record: FileReceiptRecorder) => T): T {
+  ensureDirSecure(configDir);
+  const lockPath = join(configDir, `${FILE_RECEIPTS_FILENAME}.lock`);
+  closeSync(openSync(lockPath, "a", 0o600));
+  // Keep lookup, mutation, and receipt recording together across stdio and HTTP servers.
+  using lock = new Database(lockPath);
+  lock.exec("PRAGMA busy_timeout = 5000");
+  return lock.transaction(() => {
+    const fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), "a+", 0o600);
+    try {
+      return operation((effect, request) => recordFileReceipt(fd, effect, request));
+    } finally {
+      closeSync(fd);
+    }
+  }).immediate();
+}
+
+function recordFileReceipt(fd: number, effect: FileReceiptEffect, request?: FileReceiptRequest): FileReceipt {
+  const receipt = { ...effect, operationId: randomUUID(), at: new Date().toISOString() };
+  const record = request && !receipt.duplicateOf ? { ...receipt, request } : receipt;
+  const { size } = fstatSync(fd);
+  const lastByte = Buffer.alloc(1);
+  const continuesPartialLine = size > 0 && readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== NEWLINE;
+  appendFileSync(fd, `${continuesPartialLine ? "\n" : ""}${JSON.stringify(record)}\n`);
+  return receipt;
+}
+
+function parseRecord(line: Buffer | null): FileReceiptRecord | undefined {
+  if (!line?.length) return undefined;
+  try {
+    const parsed = recordSchema.safeParse(JSON.parse(line.toString("utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+function joinLine(prefix: Buffer, suffix: Buffer | null): Buffer | null {
+  if (!suffix || prefix.length + suffix.length > MAX_RECEIPT_LINE_BYTES) return null;
+  return suffix.length === 0 ? prefix : Buffer.concat([prefix, suffix]);
+}
+
+function* readRecords(configDir: string, maxBytes = Number.POSITIVE_INFINITY): Generator<FileReceiptRecord> {
+  let fd: number;
+  try {
+    fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), "r");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    let offset = fstatSync(fd).size;
+    const start = Math.max(0, offset - maxBytes);
+    let suffix: Buffer | null = EMPTY_LINE;
+    while (offset > start) {
+      const nextOffset = Math.max(start, offset - READ_CHUNK_BYTES);
+      const chunk = Buffer.allocUnsafe(offset - nextOffset);
+      let end = readSync(fd, chunk, 0, chunk.length, nextOffset);
+      while (end > 0) {
+        const newline = chunk.lastIndexOf(NEWLINE, end - 1);
+        if (newline < 0) break;
+        const record = parseRecord(joinLine(chunk.subarray(newline + 1, end), suffix));
+        if (record) yield record;
+        suffix = EMPTY_LINE;
+        end = newline;
+      }
+      suffix = joinLine(chunk.subarray(0, end), suffix);
+      offset = nextOffset;
+    }
+    const first = start === 0 ? parseRecord(suffix) : undefined;
+    if (first) yield first;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readRecentFileReceipts(configDir: string, limit: number): readonly FileReceipt[] {
+  if (!(limit >= 1)) return [];
+  const receipts: FileReceipt[] = [];
+  for (const { request: _request, ...receipt } of readRecords(configDir, MAX_RECENT_RECEIPT_BYTES)) {
+    receipts.push(receipt);
+    if (receipts.length >= Math.floor(limit)) break;
+  }
+  return receipts;
+}
+
+function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boolean {
+  if (left.kind === "append") {
+    return right.kind === "append" && left.contentSha256 === right.contentSha256;
+  }
+  return right.kind === "edit"
+    && left.targetSha256 === right.targetSha256
+    && left.replacementSha256 === right.replacementSha256
+    && left.replaceAll === right.replaceAll;
+}
+
+export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceipt | undefined {
+  const now = Date.now();
+  for (const { request, ...receipt } of readRecords(configDir)) {
+    if (receipt.duplicateOf || receipt.path !== lookup.path || receipt.afterSha256 !== lookup.afterSha256) continue;
+    if (!request || !sameRequest(request, lookup.request)) continue;
+    if (request.kind === "append") {
+      const age = now - Date.parse(receipt.at);
+      if (age < 0 || age > APPEND_RETRY_MS) continue;
+    }
+    return receipt;
+  }
+  return undefined;
+}

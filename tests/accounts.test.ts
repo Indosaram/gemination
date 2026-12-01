@@ -26,7 +26,7 @@ import {
   type AccountsFile,
   type RotationPolicy,
 } from "../src/accounts.ts";
-import { RotationCoreClient } from "../src/rotation-client.ts";
+import { ensureRotationCore, RotationCoreClient } from "../src/rotation-client.ts";
 
 /**
  * Rotation tests. No network, no browser: the Rust core is exercised through its real sidecar
@@ -470,15 +470,111 @@ describe("work-scoped context across account switches", () => {
     expect(handed.handoffs[0]?.note).toContain("기록된 진행 요약 없음");
   });
 
-  test("context is persisted to disk so a restart keeps it", async () => {
-    const base = makeBase(["a"]);
+  test.each([
+    { scenario: "without a prior read", readFirst: false },
+    { scenario: "after reading the context", readFirst: true },
+  ])("first write after restart preserves the handoff history $scenario", async ({ readFirst }) => {
+    const base = makeBase(["a", "b"]);
     const client = coreClient();
-    await recordWorkContext(base, "work-1", { lastProgressSummary: "half done" }, { account: "a", client });
-    // A fresh client simulates a restart: the sidecar has no memory of it.
+    const handoff = { from: "a", to: "b", at: FIXED_NOW, note: "resume review" };
+    await recordWorkContext(base, "work-1", {
+      lastProgressSummary: "half done",
+      openFiles: ["review.ts"],
+      threadId: "review-thread",
+      lastSuccessAt: FIXED_NOW,
+      handoff,
+    }, { account: "b", now: FIXED_NOW, client });
+    await client.close();
+
     const fresh = coreClient();
-    const context = await getWorkContext(base, "work-1", { client: fresh });
-    expect(context?.lastProgressSummary).toBe("half done");
+    if (readFirst) {
+      expect(await getWorkContext(base, "work-1", { client: fresh })).toMatchObject({ handoffs: [handoff] });
+    }
+    const nextHandoff = { from: "b", to: "a", at: FIXED_NOW + 1_000 };
+    await recordWorkContext(base, "work-1", {
+      openFiles: ["review.test.ts"],
+      handoff: nextHandoff,
+    }, { account: "a", now: nextHandoff.at, client: fresh });
+
     const listed = await listWorkContexts(base, { client: fresh });
+    expect(listed).toEqual([{
+      workKey: "work-1",
+      lastProgressSummary: "half done",
+      openFiles: ["review.ts", "review.test.ts"],
+      threadId: "review-thread",
+      updatedAt: nextHandoff.at,
+      lastSuccessAt: FIXED_NOW,
+      lastAccount: "a",
+      handoffs: [handoff, nextHandoff],
+    }]);
+  });
+
+  test("concurrent processes preserve independent work keys and merge updates to the same key", async () => {
+    const base = makeBase([]);
+    const binary = ensureRotationCore();
+    const accountsUrl = new URL("../src/accounts.ts", import.meta.url).href;
+    const clientUrl = new URL("../src/rotation-client.ts", import.meta.url).href;
+    const writer = `
+      import { recordWorkContext } from ${JSON.stringify(accountsUrl)};
+      import { closeRotationCore } from ${JSON.stringify(clientUrl)};
+      const [, base, key] = process.argv;
+      const patch = { openFiles: [key + ".ts"] };
+      process.send("ready");
+      await Bun.stdin.text();
+      try {
+        await Promise.all([
+          recordWorkContext(base, key, patch, { now: ${FIXED_NOW} }),
+          recordWorkContext(base, "shared", patch, { now: ${FIXED_NOW} }),
+        ]);
+      } finally {
+        await closeRotationCore();
+      }
+    `;
+
+    const workers = ["alpha", "beta"].map((workKey) => {
+      const ready = Promise.withResolvers<boolean>();
+      const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", writer, base, workKey], {
+        env: { GEMINATION_ROTATION_CORE: binary },
+        stdin: "pipe",
+        stdout: "ignore",
+        stderr: "inherit",
+        timeout: 4_000,
+        ipc: (message) => {
+          if (message === "ready") ready.resolve(true);
+        },
+      });
+      return { child, ready: Promise.race([ready.promise, child.exited.then(() => false)]) };
+    });
+
+    try {
+      // Release both writers after they have loaded the application in separate processes.
+      expect(await Promise.all(workers.map(({ ready }) => ready))).toEqual([true, true]);
+      for (const { child } of workers) child.stdin.end();
+      expect(await Promise.all(workers.map(({ child }) => child.exited))).toEqual([0, 0]);
+    } finally {
+      for (const { child } of workers) child.kill();
+      await Promise.all(workers.map(({ child }) => child.exited));
+    }
+
+    const listed = await listWorkContexts(base, { client: coreClient() });
+    expect(Object.fromEntries(listed.map((item) => [item.workKey, [...item.openFiles].sort()]))).toEqual({
+      alpha: ["alpha.ts"],
+      beta: ["beta.ts"],
+      shared: ["alpha.ts", "beta.ts"],
+    });
+  });
+
+  test("work keys are isolated by profile when the sidecar is shared", async () => {
+    const first = makeBase([]);
+    const second = makeBase([]);
+    const client = coreClient();
+    await recordWorkContext(first, "work-1", { openFiles: ["first.ts"] }, { now: FIXED_NOW, client });
+    await recordWorkContext(first, "work-2", { openFiles: ["extra.ts"] }, { now: FIXED_NOW, client });
+    await recordWorkContext(second, "work-1", { openFiles: ["second.ts"] }, { now: FIXED_NOW, client });
+
+    expect((await getWorkContext(first, "work-1", { client }))?.openFiles).toEqual(["first.ts"]);
+    expect((await getWorkContext(second, "work-1", { client }))?.openFiles).toEqual(["second.ts"]);
+    const listed = await listWorkContexts(second, { client });
     expect(listed.map((item) => item.workKey)).toEqual(["work-1"]);
   });
 

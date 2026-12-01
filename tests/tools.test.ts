@@ -1,10 +1,23 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { defaultConfig } from "../src/config.ts";
+import { readRecentFileReceipts } from "../src/file-receipts.ts";
 import { ProcessManager } from "../src/process-manager.ts";
 import { AuditLogger } from "../src/security.ts";
 import { createGeminationMcpServer } from "../src/tools.ts";
@@ -44,6 +57,13 @@ async function connectTestClient(overrides: Partial<GeminationConfig> = {}): Pro
 function parseToolJson(result: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
   const content = (result.content as Array<{ type: string; text?: string }>) ?? [];
   return JSON.parse(content[0]?.text ?? "{}") as Record<string, unknown>;
+}
+
+function receiptOperationId(result: Record<string, unknown>): unknown {
+  const { receipt } = result;
+  return receipt && typeof receipt === "object" && "operationId" in receipt
+    ? receipt.operationId
+    : undefined;
 }
 
 beforeEach(() => {
@@ -117,6 +137,236 @@ describe("Gemination MCP tools", () => {
         }),
       );
       expect(listRes.count).toBeGreaterThanOrEqual(2);
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt for an identical overwrite preserves the file's mtime", async () => {
+    const path = join(workspaceDir, "unchanged.txt");
+    const content = "unchanged\n";
+    writeFileSync(path, content);
+    utimesSync(path, 1_700_000_000, 1_700_000_000);
+    const mtime = statSync(path).mtimeMs;
+    const { client, close } = await connectTestClient();
+    try {
+      const result = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "unchanged.txt", content },
+      }));
+
+      expect(statSync(path).mtimeMs).toBe(mtime);
+      expect(result).toMatchObject({ bytesWritten: 0, receipt: { changed: false } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt skips a repeated append after reopening the tools", async () => {
+    const path = join(workspaceDir, "append.txt");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "append.txt", content: "next\n", append: true } };
+    const initial = await connectTestClient();
+    const originalReceiptId = await initial.client.callTool(append)
+      .then((result) => receiptOperationId(parseToolJson(result)))
+      .finally(initial.close);
+    const restarted = await connectTestClient();
+    try {
+      const result = parseToolJson(await restarted.client.callTool(append));
+
+      expect(readFileSync(path)).toEqual(Buffer.from("start\nnext\n"));
+      expect(originalReceiptId).toEqual(expect.any(String));
+      expect(result).toMatchObject({
+        bytesWritten: 0,
+        append: true,
+        receipt: { changed: false, duplicateOf: originalReceiptId },
+      });
+    } finally {
+      await restarted.close();
+    }
+  });
+
+  test("file receipt identifies a repeated empty append to an existing file", async () => {
+    const path = join(workspaceDir, "append.txt");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "append.txt", content: "", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      const first = parseToolJson(await client.callTool(append));
+      const originalReceiptId = receiptOperationId(first);
+
+      const result = parseToolJson(await client.callTool(append));
+
+      expect(originalReceiptId).toEqual(expect.any(String));
+      expect(result).toMatchObject({ receipt: { changed: false, duplicateOf: originalReceiptId } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt hashes the full bytes after a distinct second append", async () => {
+    const path = join(workspaceDir, "append.bin");
+    const prefix = Buffer.from([0xff, 0x00, 0xab]);
+    writeFileSync(path, prefix);
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool({ name: "write_file", arguments: { path: "append.bin", content: "first\n", append: true } });
+      const previousBytes = readFileSync(path);
+
+      const result = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "append.bin", content: "café\n", append: true },
+      }));
+
+      const finalBytes = readFileSync(path);
+      expect(finalBytes).toEqual(Buffer.concat([prefix, Buffer.from("first\ncafé\n")]));
+      expect(result).toMatchObject({
+        receipt: {
+          beforeSha256: createHash("sha256").update(previousBytes).digest("hex"),
+          afterSha256: createHash("sha256").update(finalBytes).digest("hex"),
+          bytes: finalBytes.length,
+          changed: true,
+        },
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt allows repeating an append after the file content changes", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      writeFileSync(path, "replaced\n");
+
+      const result = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("replaced\nentry\n");
+      expect(result).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt allows repeating an append after ten minutes", async () => {
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      await client.callTool(append);
+
+      setSystemTime(new Date("2026-01-01T00:10:01.000Z"));
+      const result = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(join(workspaceDir, "log.txt"), "utf8")).toBe("entry\nentry\n");
+      expect(result).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      setSystemTime();
+      await close();
+    }
+  });
+
+  test.each([
+    ["the target disappears", "updated"],
+    ["the target remains", "original updated"],
+    ["the target appears twice", "original original"],
+  ])("file receipt suppresses a repeated edit when %s", async (_condition, replacement) => {
+    const path = join(workspaceDir, "edit.txt");
+    writeFileSync(path, "original\n");
+    const { client, close } = await connectTestClient();
+    try {
+      const edit = { name: "edit_file", arguments: { path: "edit.txt", target: "original", replacement } };
+      const first = await client.callTool(edit);
+      const originalReceiptId = receiptOperationId(parseToolJson(first));
+      const retry = await client.callTool(edit);
+
+      expect(retry.isError).not.toBe(true);
+      expect(readFileSync(path, "utf8")).toBe(`${replacement}\n`);
+      expect(originalReceiptId).toEqual(expect.any(String));
+      expect(parseToolJson(retry)).toMatchObject({
+        replacements: 0,
+        receipt: { changed: false, duplicateOf: originalReceiptId },
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt treats replaceAll as a distinct edit request", async () => {
+    const path = join(workspaceDir, "edit.txt");
+    writeFileSync(path, "original\n");
+    const { client, close } = await connectTestClient();
+    try {
+      const args = { path: "edit.txt", target: "original", replacement: "original original" };
+      await client.callTool({ name: "edit_file", arguments: args });
+
+      const result = parseToolJson(await client.callTool({
+        name: "edit_file", arguments: { ...args, replaceAll: true },
+      }));
+
+      expect(result).toMatchObject({ replacements: 2, receipt: { changed: true } });
+      expect(readFileSync(path, "utf8")).toBe("original original original original\n");
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt ledger returns the newest valid entries after a malformed partial row", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      const ledgerPath = join(configDir, "file-receipts.jsonl");
+      await client.callTool({ name: "write_file", arguments: { path: "first.txt", content: "first" } });
+      const second = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "résumé.txt", content: "second", append: true },
+      }));
+      appendFileSync(ledgerPath, `${"!".repeat(70 * 1024)}\n{}\n{"operationId":`);
+
+      const third = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "third.txt", content: "third" },
+      }));
+
+      expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([third.receipt, second.receipt]);
+      if (process.platform !== "win32") expect(statSync(ledgerPath).mode & 0o777).toBe(0o600);
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt ID and changed flag appear in the masked audit summary", async () => {
+    const path = "Bearer fixture-audit-value.txt";
+    const { client, close } = await connectTestClient();
+    try {
+      const result = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path, content: "content\n" },
+      }));
+
+      const operationId = receiptOperationId(result);
+      expect(operationId).toEqual(expect.any(String));
+      const [event] = new AuditLogger(configDir).readRecent(1);
+      expect(event?.summary).toContain(`receipt=${String(operationId).slice(0, 8)} changed=true`);
+      expect(event?.summary).not.toContain("fixture-audit-value");
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt failure leaves the target untouched when the ledger cannot be opened", async () => {
+    const path = join(workspaceDir, "create.txt");
+    mkdirSync(join(configDir, "file-receipts.jsonl"));
+    const { client, close } = await connectTestClient();
+    try {
+      const result = await client.callTool({
+        name: "write_file",
+        arguments: { path: "create.txt", content: "first append", append: true },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(existsSync(path)).toBe(false);
     } finally {
       await close();
     }
