@@ -591,6 +591,20 @@ describe("Studio setup and file receipts", () => {
     }
   });
 
+  test("reads a bare app address saved by an earlier version as no remembered chat", () => {
+    const ws = realpathSync(makeTempDir("gemination-studio-legacy-ws-"));
+    const configDir = makeTempDir("gemination-studio-legacy-");
+    const updatedAt = "2026-11-01T00:00:00.000Z";
+    writeFileSync(join(configDir, "studio-state.json"), JSON.stringify({
+      default: { lastRoot: ws, geminiChatUrl: "https://gemini.google.com/u/1/app", updatedAt },
+      other: { lastRoot: null, geminiChatUrl: "https://gemini.google.com/app/kept-chat", updatedAt },
+    }));
+    expect(readStudioState(configDir, "default")).toEqual({ profile: "default", lastRoot: ws, geminiChatUrl: null, updatedAt });
+    expect(updateStudioState(configDir, "default", { lastRoot: null })).toMatchObject({ lastRoot: null, geminiChatUrl: null });
+    expect(readStudioState(configDir, "other")).toMatchObject({ geminiChatUrl: "https://gemini.google.com/app/kept-chat" });
+    expect(() => updateStudioState(configDir, "default", { geminiChatUrl: "https://gemini.google.com/u/1/app" })).toThrow();
+  });
+
   test("OAuth status observes successful tools and lists masked receipts only for approved folders", async () => {
     const ws1 = realpathSync(makeTempDir("gemination-studio-file-ws1-"));
     const ws2 = realpathSync(makeTempDir("gemination-studio-file-ws2-"));

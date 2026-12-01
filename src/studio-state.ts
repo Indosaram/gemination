@@ -36,7 +36,12 @@ const studioProfileStateSchema = z.object({
   geminiChatUrl: geminiChatUrlSchema.nullable(),
   updatedAt: z.iso.datetime(),
 });
-const studioStateFileSchema = z.record(studioProfileNameSchema, studioProfileStateSchema);
+// Versions before 0.3.0 saved a bare /app as the chat. It names no chat to
+// resume, so it reads as none instead of failing every profile in the file.
+const savedStudioProfileStateSchema = studioProfileStateSchema.extend({
+  geminiChatUrl: z.union([geminiChatUrlSchema, geminiAppUrlSchema.transform(() => null)]).nullable(),
+});
+const studioStateFileSchema = z.record(studioProfileNameSchema, savedStudioProfileStateSchema);
 
 type StudioProfileState = Readonly<z.infer<typeof studioProfileStateSchema>>;
 export type StudioState = Readonly<{
