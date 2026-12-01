@@ -250,6 +250,27 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test("file receipt does not repeat an append whose final receipt was lost", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      const first = receiptOperationId(parseToolJson(await client.callTool(append)));
+      // Keep only the pending record, as if the process died before completing the receipt.
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+
+      const retry = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+      expect(first).toEqual(expect.any(String));
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+      expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([retry.receipt]);
+    } finally {
+      await close();
+    }
+  });
+
   test("file receipt allows an append that matches an older append after an overwrite", async () => {
     const path = join(workspaceDir, "log.txt");
     writeFileSync(path, "");

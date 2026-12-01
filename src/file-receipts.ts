@@ -35,7 +35,10 @@ const requestSchema = z.discriminatedUnion("kind", [
     replaceAll: z.boolean().default(false),
   }),
 ]);
-const recordSchema = receiptSchema.extend({ request: requestSchema.optional() });
+// A pending record is written before the file changes and completed by a
+// record with the same operationId after it. If completing fails, a retry
+// finds the pending record and does not change the file again.
+const recordSchema = receiptSchema.extend({ request: requestSchema.optional(), pending: z.literal(true).optional() });
 
 export type FileReceipt = Readonly<z.infer<typeof receiptSchema>>;
 type FileReceiptRequest = Readonly<z.infer<typeof requestSchema>>;
@@ -89,7 +92,7 @@ export function fingerprintFileWrite(path: string, content: Uint8Array, append: 
 }
 
 type FileReceiptEffect = Omit<FileReceipt, "operationId" | "at">;
-type FileReceiptRecorder = (effect: FileReceiptEffect, request?: FileReceiptRequest) => FileReceipt;
+type FileReceiptRecorder = (effect: FileReceiptEffect, request?: FileReceiptRequest, mutate?: () => void) => FileReceipt;
 
 export function withFileReceiptWriter<T>(configDir: string, operation: (record: FileReceiptRecorder) => T): T {
   ensureDirSecure(configDir);
@@ -103,21 +106,36 @@ export function withFileReceiptWriter<T>(configDir: string, operation: (record: 
     try {
       // Windows opens a directory here, so check before any file changes.
       if (!fstatSync(fd).isFile()) throw new Error("The file receipt ledger is not a regular file");
-      return operation((effect, request) => recordFileReceipt(fd, effect, request));
+      return operation((effect, request, mutate) => recordFileReceipt(fd, effect, request, mutate));
     } finally {
       closeSync(fd);
     }
   }).immediate();
 }
 
-function recordFileReceipt(fd: number, effect: FileReceiptEffect, request?: FileReceiptRequest): FileReceipt {
-  const receipt = { ...effect, operationId: randomUUID(), at: new Date().toISOString() };
-  const record = request && !receipt.duplicateOf ? { ...receipt, request } : receipt;
+function recordFileReceipt(
+  fd: number,
+  effect: FileReceiptEffect,
+  request?: FileReceiptRequest,
+  mutate?: () => void,
+): FileReceipt {
+  const operationId = randomUUID();
+  const withRequest = (receipt: FileReceipt): FileReceiptRecord =>
+    request && !receipt.duplicateOf ? { ...receipt, request } : receipt;
+  if (mutate) {
+    appendRecord(fd, { ...withRequest({ ...effect, operationId, at: new Date().toISOString() }), pending: true });
+    mutate();
+  }
+  const receipt = { ...effect, operationId, at: new Date().toISOString() };
+  appendRecord(fd, withRequest(receipt));
+  return receipt;
+}
+
+function appendRecord(fd: number, record: FileReceiptRecord): void {
   const { size } = fstatSync(fd);
   const lastByte = Buffer.alloc(1);
   const continuesPartialLine = size > 0 && readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== NEWLINE;
   appendFileSync(fd, `${continuesPartialLine ? "\n" : ""}${JSON.stringify(record)}\n`);
-  return receipt;
 }
 
 function parseRecord(line: Buffer | null): FileReceiptRecord | undefined {
@@ -178,8 +196,8 @@ export function readRecentFileReceipts(
 ): readonly FileReceipt[] {
   if (!(limit >= 1)) return [];
   const receipts: FileReceipt[] = [];
-  for (const { request: _request, ...receipt } of readRecords(configDir, MAX_RECENT_RECEIPT_BYTES)) {
-    if (!include(receipt)) continue;
+  for (const { request: _request, pending, ...receipt } of readRecords(configDir, MAX_RECENT_RECEIPT_BYTES)) {
+    if (pending || !include(receipt)) continue;
     receipts.push(receipt);
     if (receipts.length >= Math.floor(limit)) break;
   }
@@ -198,16 +216,18 @@ function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boole
 
 // The latest change to the path decides: a retry repeats a request only when
 // that change, or a later no-op of the same request, left the current bytes.
+// A pending record counts as a change only when the file holds its result;
+// otherwise the request that wrote it failed before changing the file.
 export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceipt | undefined {
   const now = Date.now();
-  for (const { request, ...receipt } of readRecords(configDir)) {
+  for (const { request, pending, ...receipt } of readRecords(configDir)) {
     if (receipt.path !== lookup.path || receipt.duplicateOf) continue;
     const age = now - Date.parse(receipt.at);
     if (receipt.afterSha256 === lookup.afterSha256 && request && sameRequest(request, lookup.request)
         && (request.kind !== "append" || (age >= 0 && age <= APPEND_RETRY_MS))) {
       return receipt;
     }
-    if (receipt.changed) return undefined;
+    if (receipt.changed && (!pending || receipt.afterSha256 === lookup.afterSha256)) return undefined;
   }
   return undefined;
 }

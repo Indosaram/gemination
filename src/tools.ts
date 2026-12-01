@@ -655,11 +655,13 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             : undefined;
           const afterSha256 = duplicate?.afterSha256 ?? fingerprint.afterSha256;
           const changed = beforeSha256 !== afterSha256;
-          if (changed || (append && !duplicate)) {
-            mkdirSync(dirname(target), { recursive: true });
-            if (append) appendFileSync(target, payload);
-            else writeFileSync(target, payload);
-          }
+          const mutate = changed || (append && !duplicate)
+            ? () => {
+              mkdirSync(dirname(target), { recursive: true });
+              if (append) appendFileSync(target, payload);
+              else writeFileSync(target, payload);
+            }
+            : undefined;
           const receipt = recordFileReceipt({
             tool: "write_file",
             path: target,
@@ -668,7 +670,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             bytes: duplicate ? fingerprint.bytes - payload.byteLength : fingerprint.bytes,
             changed,
             ...(duplicate && { duplicateOf: duplicate.operationId }),
-          }, request);
+          }, request, mutate);
           auditReceipt(receipt);
           return jsonResult({ path: target, bytesWritten: changed ? payload.byteLength : 0, append, receipt });
         });
@@ -721,6 +723,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           let occurrences = 0;
           let bytes = originalBytes.byteLength;
           let afterSha256 = beforeSha256;
+          let mutate: (() => void) | undefined;
           if (!duplicate) {
             const original = originalBytes.toString("utf8");
             const fragments = original.split(target);
@@ -735,7 +738,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             const finalBytes = Buffer.from(updated, "utf8");
             bytes = finalBytes.byteLength;
             afterSha256 = sha256(finalBytes);
-            if (beforeSha256 !== afterSha256) writeFileSync(safePath, finalBytes);
+            if (beforeSha256 !== afterSha256) mutate = () => writeFileSync(safePath, finalBytes);
           }
           const receipt = recordFileReceipt({
             tool: "edit_file",
@@ -745,7 +748,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             bytes,
             changed: beforeSha256 !== afterSha256,
             ...(duplicate && { duplicateOf: duplicate.operationId }),
-          }, request);
+          }, request, mutate);
           auditReceipt(receipt);
           return jsonResult({ path: safePath, replacements: occurrences, receipt });
         });
