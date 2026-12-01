@@ -190,16 +190,18 @@ function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boole
     && left.replaceAll === right.replaceAll;
 }
 
+// The latest change to the path decides: a retry repeats a request only when
+// that change, or a later no-op of the same request, left the current bytes.
 export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceipt | undefined {
   const now = Date.now();
   for (const { request, ...receipt } of readRecords(configDir)) {
-    if (receipt.duplicateOf || receipt.path !== lookup.path || receipt.afterSha256 !== lookup.afterSha256) continue;
-    if (!request || !sameRequest(request, lookup.request)) continue;
-    if (request.kind === "append") {
-      const age = now - Date.parse(receipt.at);
-      if (age < 0 || age > APPEND_RETRY_MS) continue;
+    if (receipt.path !== lookup.path || receipt.duplicateOf) continue;
+    const age = now - Date.parse(receipt.at);
+    if (receipt.afterSha256 === lookup.afterSha256 && request && sameRequest(request, lookup.request)
+        && (request.kind !== "append" || (age >= 0 && age <= APPEND_RETRY_MS))) {
+      return receipt;
     }
-    return receipt;
+    if (receipt.changed) return undefined;
   }
   return undefined;
 }

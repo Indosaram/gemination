@@ -250,6 +250,25 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test("file receipt allows an append that matches an older append after an overwrite", async () => {
+    const path = join(workspaceDir, "log.txt");
+    writeFileSync(path, "");
+    const append = (content: string) => ({ name: "write_file", arguments: { path: "log.txt", content, append: true } });
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append("A"));
+      await client.callTool(append("B"));
+      await client.callTool({ name: "write_file", arguments: { path: "log.txt", content: "A" } });
+
+      const result = parseToolJson(await client.callTool(append("A")));
+
+      expect(readFileSync(path, "utf8")).toBe("AA");
+      expect(result).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
   test("file receipt allows repeating an append after ten minutes", async () => {
     const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
     const { client, close } = await connectTestClient();
