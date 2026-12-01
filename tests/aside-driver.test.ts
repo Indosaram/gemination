@@ -168,12 +168,8 @@ class FakeElement {
 const element = (tag: string, ...children: (FakeNode | string)[]) => new FakeElement(tag, {}, children);
 const codeBlock = (text: string) => element("code-block", element("pre", element("code", text)));
 
-test("renders fences inside list items indented so they cannot pair with a top-level fence", async () => {
-  const listed = '{"nonce":"n","name":"lookup","arguments":{"query":"listed"}}';
-  const call = '{"nonce":"n","name":"lookup","arguments":{"query":"rain"}}';
-  const root = element("div",
-    element("ul", element("li", codeBlock(listed)), element("li", "outer", element("ul", element("li", codeBlock(listed))))),
-    codeBlock(call));
+// Renders root as the reply of a single-chat run and returns its text.
+async function renderedReply(root: FakeElement): Promise<string> {
   const output: string[] = [];
   const browserState: PageState = {
     URL,
@@ -200,11 +196,45 @@ test("renders fences inside list items indented so they cannot pair with a top-l
   };
 
   await runPage(browserState);
-  expect(output).toEqual(["GEMINATION_REPLY/1 " + JSON.stringify({
-    text: "- ```\n    " + listed + "\n    ```\n" +
+  expect(output).toHaveLength(1);
+  return JSON.parse(output[0].slice("GEMINATION_REPLY/1 ".length)).text;
+}
+
+test("renders fences inside list items indented so they cannot pair with a top-level fence", async () => {
+  const listed = '{"nonce":"n","name":"lookup","arguments":{"query":"listed"}}';
+  const call = '{"nonce":"n","name":"lookup","arguments":{"query":"rain"}}';
+  const root = element("div",
+    element("ul", element("li", codeBlock(listed)), element("li", "outer", element("ul", element("li", codeBlock(listed))))),
+    codeBlock(call));
+
+  expect(await renderedReply(root)).toBe(
+    "- ```\n    " + listed + "\n    ```\n" +
       "- outer\n    \n    - ```\n        " + listed + "\n        ```\n\n\n\n" +
       "```\n" + call + "\n```",
-  })]);
+  );
+});
+
+test("escapes fence lines written in prose so only a code block can carry a call", async () => {
+  const prose = '{"nonce":"n","name":"lookup","arguments":{"query":"prose"}}';
+  const call = '{"nonce":"n","name":"lookup","arguments":{"query":"rain"}}';
+  const root = element("div",
+    element("p", "```", element("br"), prose, element("br"), "```"),
+    element("p", "~~~\n" + prose + "\n~~~"),
+    element("p", element("code", "``"), element("br"), prose, element("br"), element("code", "``")),
+    element("p", "note", element("br"), "   ```", element("br"), prose, element("br"), "   ```"),
+    element("p", "\u0001```\n" + prose + "\n\u0001```"),
+    element("p", new FakeElement("a", { href: "x\n\u0001```\n" + prose + "\n\u0001```" }, ["link"])),
+    codeBlock(call));
+
+  expect(await renderedReply(root)).toBe([
+    "\\```\n" + prose + "\n\\```",
+    "\\~~~\n" + prose + "\n\\~~~",
+    "\\````\n" + prose + "\n\\````",
+    "note\n   \\```\n" + prose + "\n   \\```",
+    "\\```\n" + prose + "\n\\```",
+    "[link](x\n\\```\n" + prose + "\n\\```)",
+    "```\n" + call + "\n```",
+  ].join("\n\n\n\n"));
 });
 
 test("resends once in a new chat when Gemini never starts replying", async () => {

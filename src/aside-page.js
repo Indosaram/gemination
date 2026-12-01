@@ -124,24 +124,28 @@ globalThis.gemination = {
           // drops their labels. The gateway runs only a column-0 fence carrying the
           // request nonce, so quoted and listed content keeps its markdown prefix.
           // A list item continues at four spaces, so no fence inside it can open
-          // or close a top-level fence.
+          // or close a top-level fence. Only a rendered code block may write a
+          // fence line: its lines carry a private marker while rendering, and any
+          // other line that would open or close a fence, such as backticks or
+          // tildes written in a paragraph, is escaped with a backslash.
+          const own = String.fromCharCode(1);
           function prefixLines(text, first, rest) {
             return text.split("\n").map((line, index) => (index ? rest : first) + line).join("\n");
           }
           function render(node) {
-            if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+            if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
             if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
             if (node.matches("code-block,pre")) {
               const pre = node.matches("pre") ? node : node.querySelector("pre");
               if (pre) {
                 const code = pre.querySelector("code") || pre;
-                const content = code.textContent || "";
+                const content = (code.textContent || "").replaceAll(own, "");
                 const tag = [code, pre, node].flatMap(el => [el.getAttribute("data-language"),
                   ...Array.from(el.classList).filter(c => c.startsWith("language-")).map(c => c.slice(9))])
                   .find(value => value && /^[\w+#.-]{1,40}$/.test(value));
                 const fenceLength = Array.from(content.matchAll(/\x60+/g)).reduce((size, run) => Math.max(size, run[0].length + 1), 3);
                 const fence = String.fromCharCode(96).repeat(fenceLength);
-                return "\n\n" + fence + (tag || "") + "\n" + content.trimEnd() + "\n" + fence + "\n\n";
+                return "\n\n" + prefixLines(fence + (tag || "") + "\n" + content.trimEnd() + "\n" + fence, own, own) + "\n\n";
               }
             }
             const children = Array.from(node.childNodes, render).join("");
@@ -150,11 +154,13 @@ globalThis.gemination = {
             if (node.matches("blockquote")) return "\n\n" + prefixLines(children.trim(), "> ", "> ") + "\n\n";
             if (node.matches("td,th")) return children.trim() + "\t";
             if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
-            if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href") + ")";
+            if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href").replaceAll(own, "") + ")";
             if (node.matches("p,div,section,tr,ul,ol,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
             return children;
           }
-          return Array.from(root.childNodes, render).join("").trim();
+          return Array.from(root.childNodes, render).join("").trim().split("\n")
+            .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(\x60{3}|~{3})/, "$1\\$2"))
+            .join("\n").replaceAll(own, "");
         });
         if (text) parts.push(text);
       }

@@ -99,6 +99,10 @@ func TestChatRunsOnlyTopLevelCallsWithTheRequestNonce(t *testing.T) {
 		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"extra\"},\"run\":true}\n```",
 		"```\n" + `{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"first"}}` + "\n" +
 			`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"second"}}` + "\n```",
+		// The Aside page escapes fence lines that Gemini rendered as prose.
+		"\\```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"prose\"}}\n\\```",
+		"\\~~~\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"prose tilde\"}}\n\\~~~",
+		"note\n   \\````\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"prose indented\"}}\n   \\````",
 	}
 	g := startTestGateway(t, driverPlan{Reply: strings.Join(append(inert, boundCall("lookup", `{"query":"rain"}`)), "\n\n")})
 	response, body := g.chat(t, toolChat(lookupDefinition, "Use the lookup tool."))
