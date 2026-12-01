@@ -89,6 +89,40 @@ test("reports a reply that starts but does not finish in time as browser_timeout
   expect(timeouts[1]).toBeLessThanOrEqual(110_000);
 });
 
+test("reports a final account check that times out as browser_timeout", async () => {
+  let closed = 0;
+  const timeouts: number[] = [];
+  const browserState: PageState = {
+    URL,
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => {
+      let sent = false;
+      return {
+        url: () => url,
+        locator: (selector: string) => ({
+          waitFor: ({ timeout }: { timeout: number }) => {
+            if (!sent || !selector.includes("mavatar")) return;
+            timeouts.push(timeout);
+            throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
+          },
+          count: () => Number(sent && selector === "model-response"),
+          getAttribute: () => "Google Account: Example (" + email + ")",
+        }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+      };
+    },
+    closeTab: () => { closed++; },
+  };
+
+  await expect(runPage(browserState)).rejects.toThrow("browser_timeout");
+  expect(closed).toBe(1);
+  expect(timeouts).toHaveLength(1);
+  expect(timeouts[0]).toBeGreaterThan(12_000);
+  expect(timeouts[0]).toBeLessThanOrEqual(110_000);
+});
+
 test("resends once in a new chat when Gemini never starts replying", async () => {
   const opened: string[] = [];
   const closed: string[] = [];

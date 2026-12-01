@@ -36,7 +36,9 @@ async function verifyAccount(freshChat) {
   const correctPath = url.pathname === chatRoot || (!freshChat && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  await account.waitFor({ state: "visible", timeout: 12000 });
+  // The final check shares the reply budget, so a late reply still ends as browser_timeout.
+  if (freshChat) await account.waitFor({ state: "visible", timeout: 12000 });
+  else await waitForReply(account, "visible");
   const label = await account.getAttribute("aria-label");
   const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
   if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
