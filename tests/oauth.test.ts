@@ -204,6 +204,7 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
       state: "deny-test",
     }).toString();
     const context = { publicBaseUrl: BASE_URL, pinIssued: true };
+    const otherEndpoint = { publicBaseUrl: "https://other.example", pinIssued: false };
     const now = new Date("2026-01-01T00:00:00Z");
     setSystemTime(now);
     try {
@@ -220,8 +221,11 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
       expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
       expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
       expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 1 });
+      // A consent for this endpoint does not show up on another public endpoint.
+      expect(oauth.getSummary(otherEndpoint)).toMatchObject({ connectionState: "disconnected", pendingConsentCount: 0 });
       setSystemTime(new Date(now.getTime() + 5 * 60 * 1000 + 1));
       expect(oauth.getSummary(context)).toMatchObject({ connectionState: "cancelled", pendingConsentCount: 0 });
+      expect(oauth.getSummary(otherEndpoint)).toMatchObject({ connectionState: "disconnected", pendingConsentCount: 0 });
       expect(oauth.getRecentEvents().filter(({ kind }) => kind === "denied" || kind === "cancelled").map(({ kind }) => kind))
         .toEqual(["cancelled", "denied"]);
     } finally {

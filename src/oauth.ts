@@ -158,6 +158,8 @@ export interface OAuthLifecycleEvent {
   ts: string;
   kind: OAuthLifecycleKind;
   detail: string;
+  // The endpoint a consent event belongs to; absent events apply to every endpoint.
+  resource?: string;
 }
 
 export interface SanitizedOAuthClient {
@@ -211,7 +213,7 @@ export class OAuthServer {
   private config: GeminationConfig;
   private state: PersistedOAuthState;
   private readonly authCodes = new Map<string, AuthorizationCodeRecord>();
-  private readonly pendingConsents = new Map<string, { readonly clientName: string; readonly expiresAt: number }>();
+  private readonly pendingConsents = new Map<string, { readonly clientName: string; readonly expiresAt: number; readonly resource?: string }>();
   private readonly successfulMcpRequests = new Map<string, McpToolObservation>();
   private globalPinFailures: number[] = [];
   private dcrTimestamps: number[] = [];
@@ -233,11 +235,12 @@ export class OAuthServer {
     this.config = config;
   }
 
-  private recordEvent(kind: OAuthLifecycleKind, detail: string): void {
+  private recordEvent(kind: OAuthLifecycleKind, detail: string, resource?: string): void {
     this.recentEvents.unshift({
       ts: new Date().toISOString(),
       kind,
       detail,
+      resource,
     });
     if (this.recentEvents.length > MAX_OAUTH_EVENTS) {
       this.recentEvents.length = MAX_OAUTH_EVENTS;
@@ -248,7 +251,7 @@ export class OAuthServer {
     for (const [key, consent] of this.pendingConsents) {
       if (consent.expiresAt <= now) {
         this.pendingConsents.delete(key);
-        this.recordEvent("cancelled", `${consent.clientName} 승인 요청 시간 만료`);
+        this.recordEvent("cancelled", `${consent.clientName} 승인 요청 시간 만료`, consent.resource);
       }
     }
   }
@@ -409,10 +412,13 @@ export class OAuthServer {
       }
     }
 
-    const pendingConsentCount = this.pendingConsents.size;
+    let pendingConsentCount = 0;
+    for (const consent of this.pendingConsents.values()) {
+      if (matchesEndpoint(consent.resource)) pendingConsentCount += 1;
+    }
     const pendingTokenExchange = Array.from(this.authCodes.values()).some((code) => matchesEndpoint(code.resource));
-    const lastConsentActivity = this.recentEvents.find(({ kind }) =>
-      kind === "denied" || kind === "cancelled" || kind === "approved" || kind === "pin_rotated"
+    const lastConsentActivity = this.recentEvents.find(({ kind, resource }) =>
+      (kind === "denied" || kind === "cancelled" || kind === "approved" || kind === "pin_rotated") && matchesEndpoint(resource)
     )?.kind;
     let connectionState: OAuthSummary["connectionState"] = "disconnected";
     if (lastSuccessfulMcpRequest) {
@@ -903,7 +909,7 @@ export class OAuthServer {
     this.pruneExpiredConsents(now);
     const key = consentKey(validated);
     if (!this.pendingConsents.has(key) && this.pendingConsents.size < MAX_PENDING_CONSENTS) {
-      this.pendingConsents.set(key, { clientName: validated.client.clientName, expiresAt: now + CONSENT_TTL_MS });
+      this.pendingConsents.set(key, { clientName: validated.client.clientName, expiresAt: now + CONSENT_TTL_MS, resource: validated.resource });
     }
 
     return this.renderConsentPage({
@@ -1000,7 +1006,7 @@ export class OAuthServer {
 
     if (fields.decision === "deny") {
       this.pendingConsents.delete(key);
-      this.recordEvent("denied", `${validated.client.clientName} 접근 요청 거부됨`);
+      this.recordEvent("denied", `${validated.client.clientName} 접근 요청 거부됨`, validated.resource);
       return this.buildRedirectResponse(validated.redirectUri, {
         error: "access_denied",
         error_description: "The local owner denied access",
@@ -1053,7 +1059,7 @@ export class OAuthServer {
       expiresAt: now + AUTH_CODE_TTL_MS,
       used: false,
     });
-    this.recordEvent("approved", `${validated.client.clientName} PIN 승인 완료`);
+    this.recordEvent("approved", `${validated.client.clientName} PIN 승인 완료`, validated.resource);
 
     if (!process.env.GEMINATION_PIN?.trim()) {
       this.resetPin();
