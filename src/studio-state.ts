@@ -5,20 +5,28 @@ import { atomicWriteFile, PROFILE_NAME_RE } from "./config.ts";
 
 const STUDIO_STATE_FILENAME = "studio-state.json";
 const CHAT_URL_ORIGIN = "https://gemini.google.com";
-const CHAT_URL_PATH = /^\/(?:u\/\d+\/)?app(?:\/[a-zA-Z0-9_-]+)*\/?$/;
+const APP_URL_PATH = /^\/(?:u\/\d+\/)?app(?:\/[a-zA-Z0-9_-]+)*\/?$/;
+const CHAT_URL_PATH = /^\/(?:u\/\d+\/)?app(?:\/[a-zA-Z0-9_-]+)+\/?$/;
 const CHAT_URL_ERROR = "https://gemini.google.com의 채팅 주소를 입력하세요. 주소에 ? 또는 # 이후 내용이 있으면 지워 주세요.";
 
-export const geminiChatUrlSchema = z.string().trim().max(2048)
-  .regex(/^[^\s\\"'?\x00-\x1f\x7f#]+$/, CHAT_URL_ERROR)
-  .pipe(z.url({ error: CHAT_URL_ERROR }))
-  .transform((value, ctx) => {
-    const url = new URL(value);
-    if (url.origin !== CHAT_URL_ORIGIN || url.username || url.password || !CHAT_URL_PATH.test(url.pathname)) {
-      ctx.addIssue({ code: "custom", message: CHAT_URL_ERROR });
-      return z.NEVER;
-    }
-    return url.href;
-  });
+function geminiUrlSchema(path: RegExp) {
+  return z.string().trim().max(2048)
+    .regex(/^[^\s\\"'?\x00-\x1f\x7f#]+$/, CHAT_URL_ERROR)
+    .pipe(z.url({ error: CHAT_URL_ERROR }))
+    .transform((value, ctx) => {
+      const url = new URL(value);
+      if (url.origin !== CHAT_URL_ORIGIN || url.username || url.password || !path.test(url.pathname)) {
+        ctx.addIssue({ code: "custom", message: CHAT_URL_ERROR });
+        return z.NEVER;
+      }
+      return url.href;
+    });
+}
+
+// Any Gemini app page, including a new chat at /app or /u/N/app.
+export const geminiAppUrlSchema = geminiUrlSchema(APP_URL_PATH);
+// A chat to resume needs its ID after /app; a bare /app opens a new chat.
+export const geminiChatUrlSchema = geminiUrlSchema(CHAT_URL_PATH);
 
 export const studioProfileNameSchema = z.string().regex(PROFILE_NAME_RE).refine((value) => !value.includes(".."));
 export const studioRootSchema = z.string().refine(isAbsolute);

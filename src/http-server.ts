@@ -55,6 +55,7 @@ import {
 import { getBackgroundServiceStatus } from "./service.ts";
 import { isNativeFolderPickerAvailable, pickFolderDialogAsync } from "./setup-wizard.ts";
 import {
+  geminiAppUrlSchema,
   geminiChatUrlSchema,
   readStudioState,
   studioProfileNameSchema,
@@ -84,7 +85,7 @@ const openGeminiSchema = z.union([
   z.strictObject({ profile: studioProfileNameSchema, lastRoot: studioRootSchema, newChat: z.boolean() }),
   z.strictObject({
     mode: z.enum(["dedicated", "default"]).optional(),
-    url: z.union([z.literal(GEMINI_DEVMODE_URL), geminiChatUrlSchema]).optional(),
+    url: z.union([z.literal(GEMINI_DEVMODE_URL), geminiAppUrlSchema]).optional(),
   }),
 ]);
 

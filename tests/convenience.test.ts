@@ -555,6 +555,8 @@ describe("Studio setup and file receipts", () => {
         "https://gemini.google.com.invalid/app/saved-chat",
         "https://user:password@gemini.google.com/app/saved-chat",
         "https://gemini.google.com/settings",
+        "https://gemini.google.com/app",
+        "https://gemini.google.com/u/2/app/",
         `${savedUrl}?token=fake-token`,
         `${savedUrl}#fragment`,
       ]) {
