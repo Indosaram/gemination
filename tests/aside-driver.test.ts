@@ -89,11 +89,17 @@ test("reports a reply that starts but does not finish in time as browser_timeout
   expect(timeouts[1]).toBeLessThanOrEqual(110_000);
 });
 
-test("reports a final account check that times out as browser_timeout", async () => {
+test.each(["waitFor", "getAttribute"])("reports a final account %s past the reply deadline as browser_timeout", async step => {
+  let now = 0;
   let closed = 0;
-  const timeouts: number[] = [];
+  const timeouts: (number | undefined)[] = [];
+  const timedOut = (method: string, timeout?: number) => {
+    timeouts.push(timeout);
+    throw new Error(`locator.${method}: timed out after ${timeout}ms`);
+  };
   const browserState: PageState = {
     URL,
+    Date: { now: () => now },
     request: { email, prompt: "fixture" },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
@@ -103,12 +109,15 @@ test("reports a final account check that times out as browser_timeout", async ()
         url: () => url,
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
-            if (!sent || !selector.includes("mavatar")) return;
-            timeouts.push(timeout);
-            throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
+            // The reply completes 500 ms before the deadline.
+            if (sent && selector.includes("copy-button")) now = 109_500;
+            if (sent && step === "waitFor" && selector.includes("mavatar")) timedOut(step, timeout);
           },
           count: () => Number(sent && selector === "model-response"),
-          getAttribute: () => "Google Account: Example (" + email + ")",
+          getAttribute: (_name: string, options?: { timeout?: number }) => {
+            if (sent && step === "getAttribute") timedOut(step, options?.timeout);
+            return "Google Account: Example (" + email + ")";
+          },
         }),
         getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
       };
@@ -117,10 +126,85 @@ test("reports a final account check that times out as browser_timeout", async ()
   };
 
   await expect(runPage(browserState)).rejects.toThrow("browser_timeout");
-  expect(closed).toBe(1);
-  expect(timeouts).toHaveLength(1);
-  expect(timeouts[0]).toBeGreaterThan(12_000);
-  expect(timeouts[0]).toBeLessThanOrEqual(110_000);
+  expect({ closed, timeouts }).toEqual({ closed: 1, timeouts: [500] });
+});
+
+// A minimal element tree for the page's reply renderer, which runs in the tab.
+type FakeNode = FakeElement | { nodeType: 3; textContent: string };
+
+class FakeElement {
+  readonly nodeType = 1;
+  readonly childNodes: FakeNode[];
+  constructor(readonly tag: string, readonly attributes: Record<string, string>, children: (FakeNode | string)[]) {
+    this.childNodes = children.map(child => typeof child === "string" ? { nodeType: 3, textContent: child } : child);
+  }
+  get classList(): string[] {
+    return (this.attributes.class ?? "").split(" ").filter(Boolean);
+  }
+  get textContent(): string {
+    return this.childNodes.map(child => child.textContent).join("");
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes[name] ?? null;
+  }
+  // Supports the selector lists the renderer uses: tag, [attr] and [attr="value"].
+  matches(selectors: string): boolean {
+    return selectors.split(",").some(selector => {
+      const [, tag, attribute, value] = selector.match(/^([\w-]*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/)!;
+      return (!tag || tag === this.tag) &&
+        (!attribute || (value === undefined ? attribute in this.attributes : this.attributes[attribute] === value));
+    });
+  }
+  querySelector(selector: string): FakeElement | null {
+    for (const child of this.childNodes) {
+      if (!(child instanceof FakeElement)) continue;
+      const found = child.matches(selector) ? child : child.querySelector(selector);
+      if (found) return found;
+    }
+    return null;
+  }
+}
+
+const element = (tag: string, ...children: (FakeNode | string)[]) => new FakeElement(tag, {}, children);
+const codeBlock = (text: string) => element("code-block", element("pre", element("code", text)));
+
+test("renders fences inside list items indented so they cannot pair with a top-level fence", async () => {
+  const listed = '{"nonce":"n","name":"lookup","arguments":{"query":"listed"}}';
+  const call = '{"nonce":"n","name":"lookup","arguments":{"query":"rain"}}';
+  const root = element("div",
+    element("ul", element("li", codeBlock(listed)), element("li", "outer", element("ul", element("li", codeBlock(listed))))),
+    codeBlock(call));
+  const output: string[] = [];
+  const browserState: PageState = {
+    URL,
+    Node: { TEXT_NODE: 3 },
+    Element: FakeElement,
+    request: { email, prompt: "fixture" },
+    console: { log: (line: string) => output.push(line) },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => {
+      let sent = false;
+      return {
+        url: () => url,
+        locator: (selector: string) => ({
+          waitFor: () => {},
+          count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
+          nth: () => ({ evaluate: (render: (node: FakeElement) => string) => render(root) }),
+          getAttribute: () => "Google Account: Example (" + email + ")",
+        }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+      };
+    },
+    closeTab: () => {},
+  };
+
+  await runPage(browserState);
+  expect(output).toEqual(["GEMINATION_REPLY/1 " + JSON.stringify({
+    text: "- ```\n    " + listed + "\n    ```\n" +
+      "- outer\n    \n    - ```\n        " + listed + "\n        ```\n\n\n\n" +
+      "```\n" + call + "\n```",
+  })]);
 });
 
 test("resends once in a new chat when Gemini never starts replying", async () => {

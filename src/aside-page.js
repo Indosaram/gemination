@@ -36,10 +36,15 @@ async function verifyAccount(freshChat) {
   const correctPath = url.pathname === chatRoot || (!freshChat && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  // The final check shares the reply budget, so a late reply still ends as browser_timeout.
-  if (freshChat) await account.waitFor({ state: "visible", timeout: 12000 });
-  else await waitForReply(account, "visible");
-  const label = await account.getAttribute("aria-label");
+  let label;
+  if (freshChat) {
+    await account.waitFor({ state: "visible", timeout: 12000 });
+    label = await account.getAttribute("aria-label");
+  } else {
+    // The final check shares the reply budget, so a late reply still ends as browser_timeout.
+    await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout }));
+    label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }));
+  }
   const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
   if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
 }
@@ -48,11 +53,12 @@ function isTimeout(error) {
   return /time(?:d )?out/i.test(String(error?.message));
 }
 
-// Gemini's reply waits share the remaining budget. A timeout is reported as
-// browser_timeout so the gateway can answer 504 instead of a generic failure.
-async function waitForReply(locator, state) {
+// Gemini's reply waits share the remaining budget: run gets the milliseconds
+// left. A timeout is reported as browser_timeout so the gateway can answer 504
+// instead of a generic failure.
+async function beforeDeadline(run) {
   try {
-    await locator.waitFor({ state, timeout: Math.max(1, replyDeadline - Date.now()) });
+    return await run(Math.max(1, replyDeadline - Date.now()));
   } catch (error) {
     if (isTimeout(error)) throw new Error("browser_timeout");
     throw error;
@@ -103,9 +109,9 @@ globalThis.gemination = {
           return;
         }
       }
-      await waitForReply(completed, "visible");
+      await beforeDeadline(timeout => completed.waitFor({ state: "visible", timeout }));
       const stop = tab.getByRole("button", { name: stopButton });
-      await waitForReply(stop, "hidden");
+      await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }));
       await verifyAccount(false);
       const responses = tab.locator("model-response");
       if (await responses.count() !== 1) throw new Error("ambiguous_response");
@@ -117,6 +123,8 @@ globalThis.gemination = {
           // Recover fenced code as well as prose. Gemini renders fences as HTML and
           // drops their labels. The gateway runs only a column-0 fence carrying the
           // request nonce, so quoted and listed content keeps its markdown prefix.
+          // A list item continues at four spaces, so no fence inside it can open
+          // or close a top-level fence.
           function prefixLines(text, first, rest) {
             return text.split("\n").map((line, index) => (index ? rest : first) + line).join("\n");
           }
@@ -138,7 +146,7 @@ globalThis.gemination = {
             }
             const children = Array.from(node.childNodes, render).join("");
             if (node.matches("br")) return "\n";
-            if (node.matches("li")) return "\n" + prefixLines(children.trim(), "- ", "  ");
+            if (node.matches("li")) return "\n" + prefixLines(children.trim(), "- ", "    ");
             if (node.matches("blockquote")) return "\n\n" + prefixLines(children.trim(), "> ", "> ") + "\n\n";
             if (node.matches("td,th")) return children.trim() + "\t";
             if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
