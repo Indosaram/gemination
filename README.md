@@ -274,7 +274,7 @@ bun run provider serve
 
 서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. 한 번에 한 요청을 처리합니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요. Gemini 응답이 시간 안에 끝나지 않으면 504 `browser_timeout`을 반환합니다.
 
-Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 요청마다 새 nonce를 만들어 프롬프트에 넣습니다. 함수 호출로 인정하는 것은 줄 맨 앞에서 열고 닫는 최상위 코드 블록 하나가 `{"nonce": "<이번 요청의 nonce>", "name": "<도구 이름>", "arguments": {...}}` 객체 하나만 담은 경우뿐입니다. 이름이 요청에 선언된 도구여야 하고 인자가 그 도구의 스키마(`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`)에 맞아야 합니다. nonce가 없거나 이전 요청의 nonce인 블록, `arguments`가 없는 블록, 인용(`>`)·목록 안의 블록, 더 긴 코드 블록(줄 앞을 공백 3칸까지 들여 쓴 블록 포함) 안에 든 예시, 코드 블록 밖의 JSON은 실행하지 않고 텍스트로 남깁니다. 이름이나 인자가 맞지 않는 호출은 실행하지 않고 그 이유를 응답 텍스트에 `[Gemination did not run tool call ...]`로 적습니다. 큰 정수 인자는 반올림 없이 그대로 전달하고, `enum`과 정수 검사는 숫자를 정확한 값으로 비교합니다.
+Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 요청마다 새 nonce를 만들어 프롬프트에 넣습니다. 함수 호출로 인정하는 것은 줄 맨 앞에서 열고 닫는 최상위 코드 블록 하나가 `{"nonce": "<이번 요청의 nonce>", "name": "<도구 이름>", "arguments": {...}}` 객체 하나만 담은 경우뿐입니다. 이름이 요청에 선언된 도구여야 하고 인자가 그 도구의 스키마(`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`)에 맞아야 합니다. nonce가 없거나 이전 요청의 nonce인 블록, `arguments`가 없거나 객체가 아닌 블록(객체를 JSON 문자열로 감싼 경우 포함), 인용(`>`)·목록 안의 블록, 더 긴 코드 블록(줄 앞을 공백 3칸까지 들여 쓴 블록 포함) 안에 든 예시, 코드 블록 밖의 JSON은 실행하지 않고 텍스트로 남깁니다. 이름이나 인자가 맞지 않는 호출은 실행하지 않고 그 이유를 응답 텍스트에 `[Gemination did not run tool call ...]`로 적습니다. 큰 정수 인자는 반올림 없이 그대로 전달하고, `enum`과 정수 검사는 숫자를 정확한 값으로 비교합니다.
 
 ### 기본 Gemini 게이트웨이 사용
 

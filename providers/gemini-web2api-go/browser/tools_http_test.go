@@ -94,6 +94,7 @@ func TestChatRunsOnlyTopLevelCallsWithTheRequestNonce(t *testing.T) {
 		"- item\n  ```\n  {\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"listed\"}}\n  ```",
 		`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"plain"}}`,
 		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\"}\n```",
+		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":\"{\\\"query\\\":\\\"encoded\\\"}\"}\n```",
 		"```\n{\"nonce\":\"{{NONCE}}\",\"name\":\"lookup\",\"arguments\":{\"query\":\"extra\"},\"run\":true}\n```",
 		"```\n" + `{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"first"}}` + "\n" +
 			`{"nonce":"{{NONCE}}","name":"lookup","arguments":{"query":"second"}}` + "\n```",
@@ -141,7 +142,7 @@ func TestChatChecksCallsAgainstTheToolSchema(t *testing.T) {
 		name, reply, arguments, note string
 	}{
 		{"large integer kept exactly", boundCall("seek", `{"offset":9007199254740993}`), `{"offset":9007199254740993}`, ""},
-		{"string arguments compacted", boundCall("write", `"{ \"path\": \"a.txt\", \"content\": \"x\" }"`), `{"path":"a.txt","content":"x"}`, ""},
+		{"object arguments compacted", boundCall("write", `{ "path": "a.txt", "content": "x" }`), `{"path":"a.txt","content":"x"}`, ""},
 		{"extra property", boundCall("read", `{"path":"a.txt","mode":"raw"}`), "",
 			`[Gemination did not run tool call "read": arguments has unexpected property "mode"]`},
 		{"missing required property", boundCall("write", `{"path":"a.txt"}`), "",
@@ -260,7 +261,7 @@ func TestSSEFramesCompletedTextAndAllowedToolCalls(t *testing.T) {
 	g := startTestGateway(t, driverPlan{Reply: strings.Join([]string{
 		answer,
 		boundCall("unregistered", `{}`),
-		boundCall("lookup", `"{\"query\":\"雪\"}"`),
+		boundCall("lookup", `{"query":"雪"}`),
 	}, "\n")})
 	input := `{"model":"gemini-web","messages":[{"role":"user","content":"Use the lookup tool."}],` +
 		`"tools":[` + lookupDefinition + `],"stream":true,"stream_options":{"include_usage":true}}`

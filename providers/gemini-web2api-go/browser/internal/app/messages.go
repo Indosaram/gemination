@@ -361,13 +361,9 @@ func nonceCall(body, nonce string) *ToolCall {
 	}
 }
 
-// objectArguments accepts a JSON object, or a string holding one, and returns
-// it compacted without re-encoding its values.
+// objectArguments accepts only a JSON object and returns it compacted without
+// re-encoding its values; a string holding an object is not a call.
 func objectArguments(raw json.RawMessage) (string, bool) {
-	var encoded string
-	if json.Unmarshal(raw, &encoded) == nil {
-		raw = json.RawMessage(encoded)
-	}
 	raw = bytes.TrimSpace(raw)
 	var compact bytes.Buffer
 	if !singleObject(raw, new(json.RawMessage)) || json.Compact(&compact, raw) != nil {
