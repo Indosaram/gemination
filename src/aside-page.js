@@ -30,11 +30,23 @@ const accountPath = "/u/" + matches[0].accountId + "/app";
 let tab;
 let attempts = 0;
 
-async function verifyAccount(freshChat) {
-  const url = new URL(tab.url());
+// Throws account_mismatch unless href is this account's Gemini chat. A fresh
+// chat must be the chat root itself.
+function checkAddress(href, freshChat) {
+  const url = new URL(href);
   const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
   const correctPath = url.pathname === chatRoot || (!freshChat && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
+}
+
+// Throws account_mismatch unless the account link's label names this account.
+function checkLabel(label) {
+  const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+  if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
+}
+
+async function verifyAccount(freshChat) {
+  checkAddress(tab.url(), freshChat);
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   let label;
   if (freshChat) {
@@ -45,8 +57,7 @@ async function verifyAccount(freshChat) {
     await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout }));
     label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }));
   }
-  const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
-  if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
+  checkLabel(label);
 }
 
 function isTimeout(error) {
@@ -119,7 +130,10 @@ globalThis.gemination = {
       const blocks = await answer.count();
       const parts = [];
       for (let i = 0; i < blocks; i++) {
-        const text = await answer.nth(i).evaluate(root => {
+        // Each block is read with the address and the account link of the same
+        // document, so a navigation after verifyAccount cannot hand over
+        // another account's reply.
+        const block = await answer.nth(i).evaluate(root => {
           // Recover fenced code as well as prose. Gemini renders fences as HTML and
           // drops their labels. The gateway runs only a column-0 fence carrying the
           // request nonce, so quoted and listed content keeps its markdown prefix.
@@ -158,11 +172,16 @@ globalThis.gemination = {
             if (node.matches("p,div,section,tr,ul,ol,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
             return children;
           }
-          return Array.from(root.childNodes, render).join("").trim().split("\n")
+          const text = Array.from(root.childNodes, render).join("").trim().split("\n")
             .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(\x60{3}|~{3})/, "$1\\$2"))
             .join("\n").replaceAll(own, "");
+          // The function runs in the page, so it repeats verifyAccount's selector.
+          const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+          return { href: location.href, label: account?.getAttribute("aria-label"), text };
         });
-        if (text) parts.push(text);
+        checkAddress(block.href, false);
+        checkLabel(block.label);
+        if (block.text) parts.push(block.text);
       }
       if (!parts.length) throw new Error("empty_response");
       console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n") }));

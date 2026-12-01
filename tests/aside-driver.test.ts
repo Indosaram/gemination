@@ -167,6 +167,12 @@ class FakeElement {
 
 const element = (tag: string, ...children: (FakeNode | string)[]) => new FakeElement(tag, {}, children);
 const codeBlock = (text: string) => element("code-block", element("pre", element("code", text)));
+// The page document as the reply renderer sees it: only the account link.
+function fakeDocument(label: string) {
+  return {
+    querySelector: (selector: string) => selector.startsWith("a.mavatar-footer-left") ? new FakeElement("a", { "aria-label": label }, []) : null,
+  };
+}
 
 // Renders root as the reply of a single-chat run and returns its text.
 async function renderedReply(root: FakeElement): Promise<string> {
@@ -175,6 +181,8 @@ async function renderedReply(root: FakeElement): Promise<string> {
     URL,
     Node: { TEXT_NODE: 3 },
     Element: FakeElement,
+    document: fakeDocument("Google Account: Example (" + email + ")"),
+    location: { href: "https://gemini.google.com/u/1/app/c1" },
     request: { email, prompt: "fixture" },
     console: { log: (line: string) => output.push(line) },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
@@ -186,7 +194,7 @@ async function renderedReply(root: FakeElement): Promise<string> {
         locator: (selector: string) => ({
           waitFor: () => {},
           count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
-          nth: () => ({ evaluate: (render: (node: FakeElement) => string) => render(root) }),
+          nth: () => ({ evaluate: <T>(render: (node: FakeElement) => T) => render(root) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
@@ -237,6 +245,44 @@ test("escapes fence lines written in prose so only a code block can carry a call
   ].join("\n\n\n\n"));
 });
 
+test.each([
+  { scenario: "another account's label", href: "https://gemini.google.com/u/1/app/c1", label: "other@example.org" },
+  { scenario: "another account's chat", href: "https://gemini.google.com/u/2/app/c1", label: email },
+])("fails closed when the page shows $scenario as the reply is read", async ({ href, label }) => {
+  // The address and the account link were right when checked, but the
+  // document the reply is read from belongs to another account.
+  const output: string[] = [];
+  const reply = element("p", "another account's reply");
+  const browserState: PageState = {
+    URL,
+    Node: { TEXT_NODE: 3 },
+    Element: FakeElement,
+    request: { email, prompt: "fixture" },
+    console: { log: (line: string) => output.push(line) },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    document: fakeDocument("Google Account: Example (" + label + ")"),
+    location: { href },
+    openTab: (url: string) => {
+      let sent = false;
+      return {
+        url: () => url,
+        locator: (selector: string) => ({
+          waitFor: () => {},
+          count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
+          nth: () => ({ evaluate: <T>(render: (node: FakeElement) => T) => render(element("div", reply)) }),
+          getAttribute: () => "Google Account: Example (" + email + ")",
+        }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+      };
+    },
+    closeTab: () => {},
+  };
+
+  await expect(runPage(browserState)).rejects.toThrow("account_mismatch");
+  expect(output).toEqual([]);
+});
+
 test("resends once in a new chat when Gemini never starts replying", async () => {
   const opened: string[] = [];
   const closed: string[] = [];
@@ -262,7 +308,7 @@ test("resends once in a new chat when Gemini never starts replying", async () =>
             }
           },
           count: () => Number(sent && id !== "tab-1" && (selector === "model-response" || selector.endsWith(".markdown"))),
-          nth: () => ({ evaluate: () => "answer from " + id }),
+          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: "answer from " + id }) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
