@@ -13,7 +13,7 @@
 
 Google의 현재 정책상 **`gemini.google.com` 웹 채팅의 '맞춤 앱(Custom Apps / 커스텀 커넥터)' 기능은 미국(US) 지역 + 영어 설정 + 만 18세 이상 개인 Google 계정**으로 제한되어 있어, 한국 리전/한국어 계정에서는 메뉴가 나타나지 않거나 비활성화될 수 있습니다.
 
-Gemination `v0.2.0`은 이를 **공식 경로로 완전 해결**하기 위해 아래 두 가지를 기본 제공합니다:
+Gemination은 한국 리전에서 아래 두 가지 연결 방식을 제공합니다.
 
 1. **한국 리전 즉시 연동 — `stdio` MCP + 1클릭 클라이언트 등록 (`bun run connect`)**:
    - 외부 HTTPS 터널(Tailscale/Cloudflare)이나 웹 '맞춤 앱' 설정 없이 로컬 **Gemini CLI (`@google/gemini-cli`)**, **Claude Desktop**, **Cursor**, **Oh My Pi (omp)**, VS Code / Antigravity 등에 바로 연동됩니다.
@@ -36,7 +36,7 @@ Gemination `v0.2.0`은 이를 **공식 경로로 완전 해결**하기 위해 �
 ```sh
 git clone https://github.com/remorser58/gemination.git
 cd gemination
-bun install
+bun install --frozen-lockfile
 ```
 
 터널 방식에 따라 **둘 중 하나만** 준비하면 됩니다 (본인 도메인이 없어도 사용 가능):
@@ -246,6 +246,45 @@ bun run src/cli.ts profiles open work             # 해당 계정 브라우저�
 (MCP: `work_context`).
 
 자세한 아키텍처와 UI 설계는 [docs/architecture.md](docs/architecture.md) 및 [docs/design.md](docs/design.md)를 참고하세요.
+
+---
+
+## OpenAI 호환 모델 게이트웨이
+
+Gemination 모델 게이트웨이는 로컬 `http://127.0.0.1:8083/v1`에서 OpenAI 호환 API를 제공합니다. 아래 명령은 Gemination 릴리스 소스를 내려받고 위 설치 절차를 마친 폴더에서 실행하세요.
+
+### Aside에서 로그인한 Gemini Web 계정 사용
+
+Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.
+
+```sh
+export GEMINATION_ASIDE_PROFILE='<your-aside-profile-id>'
+export GEMINATION_GOOGLE_ACCOUNT='you@example.com'
+export GEMINATION_PROVIDER_API_KEY="$(bun -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')"
+bun run provider build-browser
+bun run provider omp
+bun run provider serve
+```
+
+계정 값은 본인의 것으로 바꾸고, API 키는 서버와 클라이언트 실행 환경에 같은 값을 설정하세요. PowerShell에서는 `$env:변수명 = '값'`으로 설정합니다. `--config-dir` 또는 Gemination의 `--profile`을 사용한다면 빌드와 실행에 같은 옵션을 주세요.
+
+서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. 한 번에 한 요청을 처리합니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요.
+
+### 기본 Gemini 게이트웨이 사용
+
+Aside 프로필과 Google 계정 환경 변수를 설정하지 않고 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
+
+### 클라이언트 연결
+
+OpenAI 호환 클라이언트에 Base URL `http://127.0.0.1:8083/v1`과 `GEMINATION_PROVIDER_API_KEY`에 설정한 값을 입력하세요. 모델 조회와 채팅 경로는 각각 `/v1/models`, `/v1/chat/completions`입니다.
+
+```sh
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $GEMINATION_PROVIDER_API_KEY" \
+  http://127.0.0.1:8083/v1/models
+```
+
+`bun run provider omp`는 활성 OMP 모델 설정에 `gemination` 프로바이더를 추가합니다. 다른 로컬 포트를 사용하면 `provider serve`와 `provider omp`에 같은 `--port`를 지정하세요. 이미 등록된 주소를 옮길 때는 OMP 모델 파일의 `providers.gemination.baseUrl`을 업데이트하세요. 기존 HTTPS 게이트웨이는 `bun run provider omp https://gateway.example/v1`로 등록할 수 있습니다. MCP 도구는 아래의 `bun run connect omp`로 연결합니다.
 
 ---
 

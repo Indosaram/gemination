@@ -1,0 +1,95 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestChatRejectsConcurrentDriverSubmission(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(gate.Close)
+	g := startTestGateway(t, driverPlan{Reply: "First reply.", GateURL: gate.URL})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	first := g.makeRequest(t, httpRequest{method: http.MethodPost, path: chatPath, key: testAPIKey, body: validChat})
+	type result struct {
+		response *http.Response
+		err      error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		response, err := g.server.Client().Do(first)
+		finished <- result{response: response, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first driver did not open its local gate")
+	}
+
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "browser_busy")
+	close(release)
+
+	select {
+	case firstResult := <-finished:
+		if firstResult.err != nil {
+			t.Fatal(firstResult.err)
+		}
+		defer firstResult.response.Body.Close()
+		body, err := io.ReadAll(firstResult.response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		choice := readCompletion(t, firstResult.response, body)
+		if choice.Message.Content == nil || *choice.Message.Content != "First reply." {
+			t.Fatalf("first request content = %+v", choice.Message)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first request did not finish after release")
+	}
+}
+
+func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
+	const privateReply = "private fixture browser reply"
+	tests := []struct {
+		name string
+		plan driverPlan
+	}{
+		{"malformed driver output", driverPlan{RawReply: privateReply}},
+		{"oversized driver output", driverPlan{Overflow: true}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := startTestGateway(t, test.plan)
+			input := strings.TrimSuffix(validChat, "}") + `,"stream":true}`
+			response, body := g.chat(t, input)
+			assertAPIError(t, response, body, http.StatusBadGateway, "browser_failed")
+			if response.Header.Get("Content-Type") != "application/json" ||
+				strings.Contains(string(body), privateReply) || strings.Contains(string(body), "What is next?") {
+				t.Fatalf("unredacted or streamed driver failure = %q", body)
+			}
+		})
+	}
+}

@@ -1,0 +1,130 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	browserTimeout    = 2 * time.Minute
+	driverGracePeriod = 5 * time.Second
+	maxDriverOutput   = 1 << 20
+)
+
+var inheritedDriverEnv = [...]string{
+	"PATH", "HOME", "TMPDIR", "TMP", "TEMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+	"USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA",
+	"PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+	"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+}
+
+type browserDriver struct {
+	bunPath    string
+	scriptPath string
+	env        []string
+}
+
+func driverFromEnv() (browserDriver, error) {
+	bunPath := strings.TrimSpace(os.Getenv("GEMINATION_DRIVER_BUN"))
+	scriptPath := strings.TrimSpace(os.Getenv("GEMINATION_DRIVER_PATH"))
+	asidePath := strings.TrimSpace(os.Getenv("GEMINATION_ASIDE_BIN"))
+	paths := [...]struct{ name, value string }{
+		{"GEMINATION_DRIVER_BUN", bunPath},
+		{"GEMINATION_DRIVER_PATH", scriptPath},
+		{"GEMINATION_ASIDE_BIN", asidePath},
+	}
+	for _, path := range paths {
+		if !filepath.IsAbs(path.value) {
+			return browserDriver{}, fmt.Errorf("%s must be an absolute path", path.name)
+		}
+	}
+	profile := strings.TrimSpace(os.Getenv("GEMINATION_ASIDE_PROFILE"))
+	account := strings.TrimSpace(os.Getenv("GEMINATION_GOOGLE_ACCOUNT"))
+	if profile == "" || account == "" {
+		return browserDriver{}, errors.New("GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT are required")
+	}
+
+	env := []string{
+		"GEMINATION_ASIDE_BIN=" + asidePath,
+		"GEMINATION_ASIDE_PROFILE=" + profile,
+		"GEMINATION_GOOGLE_ACCOUNT=" + account,
+	}
+	for _, key := range inheritedDriverEnv {
+		if value, exists := os.LookupEnv(key); exists {
+			env = append(env, key+"="+value)
+		}
+	}
+	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env}, nil
+}
+
+var (
+	errDriverOutputLimit = errors.New("browser driver output exceeded its limit")
+	errDriverReply       = errors.New("invalid browser driver reply")
+)
+
+type driverOutput struct {
+	buffer   bytes.Buffer
+	overflow bool
+	cancel   context.CancelFunc
+}
+
+func (out *driverOutput) Write(data []byte) (int, error) {
+	if len(data) > maxDriverOutput-out.buffer.Len() {
+		out.overflow = true
+		out.cancel()
+		return 0, errDriverOutputLimit
+	}
+	return out.buffer.Write(data)
+}
+
+func (d browserDriver) run(ctx context.Context, prompt string) (string, error) {
+	input, err := json.Marshal(struct {
+		Prompt string `json:"prompt"`
+	}{Prompt: prompt})
+	if err != nil {
+		return "", fmt.Errorf("encode driver input: %w", err)
+	}
+
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	output := driverOutput{cancel: cancel}
+	cmd := exec.CommandContext(childCtx, d.bunPath, "run", "--no-env-file", d.scriptPath)
+	cmd.Env = d.env
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.Stdout = &output
+	// Leave stderr connected to the null device. The driver may print browser data.
+	cmd.WaitDelay = driverGracePeriod
+	if runtime.GOOS != "windows" {
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	}
+	err = cmd.Run()
+	switch {
+	case output.overflow:
+		return "", errDriverOutputLimit
+	case ctx.Err() != nil:
+		return "", ctx.Err()
+	case err != nil:
+		return "", fmt.Errorf("run browser driver: %w", err)
+	}
+
+	var reply struct {
+		Text *string `json:"text"`
+	}
+	data := output.buffer.Bytes()
+	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" {
+		return "", errDriverReply
+	}
+	return *reply.Text, nil
+}

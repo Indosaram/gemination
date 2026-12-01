@@ -35,8 +35,17 @@ export function resolvePosixShell(): string {
 
 export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.GEMINATION_PIN;
-  delete env.GEMINATION_CONFIG_DIR;
+  for (const name of Object.keys(env)) {
+    switch (name.toUpperCase()) {
+      case "GEMINATION_PIN":
+      case "GEMINATION_CONFIG_DIR":
+      case "GEMINATION_PROVIDER_API_KEY":
+      case "GEMINATION_PROVIDER_ADMIN_TOKEN":
+      case "GEMINATION_ASIDE_PROFILE":
+      case "GEMINATION_GOOGLE_ACCOUNT":
+        delete env[name];
+    }
+  }
   return env;
 }
 

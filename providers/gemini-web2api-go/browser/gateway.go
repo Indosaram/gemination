@@ -1,0 +1,172 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
+)
+
+const modelID = "gemini-web"
+
+type gateway struct {
+	keyDigest [sha256.Size]byte
+	driver    browserDriver
+	active    chan struct{}
+}
+
+func newGateway(apiKey string, driver browserDriver) *gateway {
+	return &gateway{keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, active: make(chan struct{}, 1)}
+}
+
+func (g *gateway) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /v1/models", g.authenticated(listModels))
+	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.complete))
+	return mux
+}
+
+func (g *gateway) authenticated(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !g.authorized(r) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeAPIError(w, &apiError{http.StatusUnauthorized, "authentication_error", "invalid_api_key", "A valid Bearer API key is required."})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (g *gateway) authorized(r *http.Request) bool {
+	headers := r.Header.Values("Authorization")
+	if len(headers) != 1 {
+		return false
+	}
+	scheme, token, found := strings.Cut(headers[0], " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return false
+	}
+	digest := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(digest[:], g.keyDigest[:]) == 1
+}
+
+func listModels(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object": "list",
+		"data": []map[string]any{{
+			"id": modelID, "object": "model", "created": 0, "owned_by": "gemination",
+			"max_model_len": 16384, "max_output_tokens": 4096, "reasoning": false,
+			"input_modalities": []string{"text"}, "output_modalities": []string{"text"},
+		}},
+	})
+}
+
+func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
+	request, problem := readSubmission(w, r)
+	if problem != nil {
+		writeAPIError(w, problem)
+		return
+	}
+	select {
+	case g.active <- struct{}{}:
+		defer func() { <-g.active }()
+	default:
+		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
+	defer cancel()
+	text, err := g.driver.run(ctx, request.prompt)
+	if err != nil {
+		writeAPIError(w, browserError(err))
+		return
+	}
+	text, calls, valid := request.tools.parseReply(text)
+	if !valid {
+		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
+		return
+	}
+	writeCompletion(w, request.stream, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})
+}
+
+type completionMessage struct {
+	Role      string
+	Content   string
+	ToolCalls []app.ToolCall
+}
+
+func writeCompletion(w http.ResponseWriter, stream bool, message completionMessage) {
+	id, created := app.NewCompletionID(), time.Now().Unix()
+	finishReason := "stop"
+	if len(message.ToolCalls) > 0 {
+		finishReason = "tool_calls"
+	}
+	if stream {
+		sse := app.NewSSEWriter(w, id, created, modelID)
+		sse.SendContent(message.Content)
+		if len(message.ToolCalls) > 0 {
+			sse.SendToolCalls(message.ToolCalls)
+		}
+		sse.Finish(finishReason, nil)
+		return
+	}
+	responseMessage := map[string]any{"role": message.Role, "content": nil}
+	if message.Content != "" {
+		responseMessage["content"] = message.Content
+	}
+	if len(message.ToolCalls) > 0 {
+		responseMessage["tool_calls"] = message.ToolCalls
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "object": "chat.completion", "created": created, "model": modelID,
+		"choices": []map[string]any{{"index": 0, "message": responseMessage, "finish_reason": finishReason}},
+	})
+}
+
+type apiError struct {
+	status  int
+	kind    string
+	code    string
+	message string
+}
+
+func invalidRequest(message string) *apiError {
+	return &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_request", message}
+}
+
+func browserError(err error) *apiError {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return &apiError{http.StatusGatewayTimeout, "upstream_error", "browser_timeout", "The browser request timed out."}
+	case errors.Is(err, context.Canceled):
+		return &apiError{http.StatusServiceUnavailable, "upstream_error", "browser_canceled", "The browser request was canceled."}
+	default:
+		return &apiError{http.StatusBadGateway, "upstream_error", "browser_failed", "The browser driver did not return a valid reply."}
+	}
+}
+
+func writeAPIError(w http.ResponseWriter, problem *apiError) {
+	writeJSON(w, problem.status, map[string]any{"error": map[string]string{
+		"type": problem.kind, "code": problem.code, "message": problem.message,
+	}})
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		slog.Debug("HTTP response write failed")
+	}
+}

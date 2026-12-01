@@ -47,6 +47,7 @@ import { installOmpIntegration, uninstallOmpIntegration } from "./omp-integratio
 import { OAuthServer } from "./oauth.ts";
 import { createKeepAwakeController } from "./power.ts";
 import { ProcessManager } from "./process-manager.ts";
+import { runProviderCommand } from "./provider.ts";
 import { attachRuntimeHotkeys } from "./runtime-keys.ts";
 import { getPlatformUiMeta, getTunnelInstallHint, tryCopyToClipboard } from "./platform.ts";
 import { AuditLogger } from "./security.ts";
@@ -279,6 +280,7 @@ Commands:
   up            One-click start: interactive tunnel/workspace picker, auto-init, probe, dashboard & copy URL
   stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
   connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | agy | omp | claude-desktop | cursor | status | snippet | remove)
+  provider      Start or build the model gateway, or register it in OMP (serve | build-browser | omp [base-url])
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -291,7 +293,7 @@ Commands:
 
 Options:
   --root <dir>                  Allow workspace root (repeatable)
-  --port <n>                    Local loopback MCP port (default: ${DEFAULT_PORT}; Studio UI binds on port + 1)
+  --port <n>                    MCP port (default: ${DEFAULT_PORT}; Studio binds on port + 1) or provider port (default: 8083)
   --tunnel <tailscale|quick|none>
                                 Tunnel mode (default: interactive prompt in TTY, else saved mode or quick)
   --funnel-port <443|8443|10000>
@@ -1716,8 +1718,8 @@ function runConnectCommand(parsed: ParsedArgs): void {
   }
 }
 
-async function main(): Promise<void> {
-  const parsed = parseCliArgs(process.argv.slice(2));
+async function main(argv: string[]): Promise<void> {
+  const parsed = parseCliArgs(argv);
   if (parsed.help || parsed.command === "help") {
     printHelp();
     return;
@@ -1743,6 +1745,9 @@ async function dispatchCommand(parsed: ParsedArgs): Promise<void> {
       break;
     case "connect":
       runConnectCommand(parsed);
+      break;
+    case "provider":
+      await runProviderCommand(parsed);
       break;
     case "setup":
       await runSetup(parsed);
@@ -1776,8 +1781,14 @@ async function dispatchCommand(parsed: ParsedArgs): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  const message = err instanceof Error ? err.message : String(err);
-  console.error(`Error: ${message}`);
-  process.exit(1);
-});
+export async function runCli(argv: string[]): Promise<void> {
+  try {
+    await main(argv);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Error: ${message}`);
+    process.exit(1);
+  }
+}
+
+if (import.meta.main) await runCli(process.argv.slice(2));

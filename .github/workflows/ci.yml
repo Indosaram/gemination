@@ -27,5 +27,10 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Build rotation sidecar
+        run: cargo build --locked --release --manifest-path crates/rotation-core/Cargo.toml --bin rotation-core
+
       - name: Run test suite
+        env:
+          GEMINATION_ROTATION_CORE: ${{ github.workspace }}/crates/rotation-core/target/release/rotation-core${{ runner.os == 'Windows' && '.exe' || '' }}
         run: bun test tests

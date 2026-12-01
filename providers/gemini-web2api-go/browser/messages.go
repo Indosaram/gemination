@@ -1,0 +1,116 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+
+	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
+)
+
+type requestMessage struct {
+	Role       string         `json:"role"`
+	Content    any            `json:"content"`
+	Name       string         `json:"name"`
+	ToolCalls  []app.ToolCall `json:"tool_calls"`
+	ToolCallID string         `json:"tool_call_id"`
+}
+
+func parseMessages(raw json.RawMessage) ([]map[string]any, *apiError) {
+	var messages []requestMessage
+	if strictJSON(raw, &messages) != nil || len(messages) == 0 {
+		return nil, invalidRequest("Messages must be a non-empty array of chat messages.")
+	}
+	formatted := make([]map[string]any, 0, len(messages))
+	pending := make(map[string]string)
+	hasInput := false
+	for _, message := range messages {
+		text, ok := textContent(message.Content)
+		if !ok || (message.Content == nil && (message.Role != "assistant" || len(message.ToolCalls) == 0)) {
+			return nil, invalidRequest("Message content must be text or text parts. Tool-calling assistants may omit it.")
+		}
+		if message.Name != "" && !toolNamePattern.MatchString(message.Name) {
+			return nil, invalidRequest("Invalid message participant name.")
+		}
+		if len(message.ToolCalls) > 0 && message.Role != "assistant" || message.ToolCallID != "" && message.Role != "tool" {
+			return nil, invalidRequest("Only assistant messages can contain tool calls, and only tool results can cite tool call IDs.")
+		}
+		if strings.TrimSpace(text) != "" || len(message.ToolCalls) > 0 || message.Role == "tool" {
+			hasInput = true
+		}
+		entry := map[string]any{"role": message.Role, "content": text}
+		switch message.Role {
+		case "developer":
+			entry["role"] = "system"
+		case "system", "user":
+		case "assistant":
+			calls, problem := formatHistoryCalls(message.ToolCalls, pending)
+			if problem != nil {
+				return nil, problem
+			}
+			entry["tool_calls"] = calls
+		case "tool":
+			name, found := pending[message.ToolCallID]
+			if !found || (message.Name != "" && message.Name != name) {
+				return nil, invalidRequest("Tool results must match an earlier assistant tool call.")
+			}
+			delete(pending, message.ToolCallID)
+			entry["name"] = name
+		default:
+			return nil, invalidRequest("Unsupported message role.")
+		}
+		if message.Name != "" && message.Role != "tool" {
+			entry["content"] = message.Name + ": " + text
+		}
+		formatted = append(formatted, entry)
+	}
+	if !hasInput {
+		return nil, invalidRequest("Messages must contain text or tool calls.")
+	}
+	return formatted, nil
+}
+
+func textContent(content any) (string, bool) {
+	switch value := content.(type) {
+	case nil:
+		return "", true
+	case string:
+		return value, true
+	case []any:
+		parts := make([]string, 0, len(value))
+		for _, value := range value {
+			part, ok := value.(map[string]any)
+			if !ok || len(part) != 2 || (part["type"] != "text" && part["type"] != "input_text") {
+				return "", false
+			}
+			text, ok := part["text"].(string)
+			if !ok {
+				return "", false
+			}
+			parts = append(parts, text)
+		}
+		return strings.Join(parts, " "), true
+	default:
+		return "", false
+	}
+}
+
+func formatHistoryCalls(calls []app.ToolCall, pending map[string]string) ([]any, *apiError) {
+	formatted := make([]any, 0, len(calls))
+	for _, call := range calls {
+		_, duplicate := pending[call.ID]
+		if duplicate || strings.TrimSpace(call.ID) == "" || call.Type != "function" ||
+			!toolNamePattern.MatchString(call.Function.Name) || !jsonObject([]byte(call.Function.Arguments)) {
+			return nil, invalidRequest("Assistant tool calls need unique IDs, function names, and JSON object arguments.")
+		}
+		pending[call.ID] = call.Function.Name
+		formatted = append(formatted, map[string]any{
+			"function": map[string]any{"name": call.Function.Name, "arguments": call.Function.Arguments},
+		})
+	}
+	return formatted, nil
+}
+
+func jsonObject(raw []byte) bool {
+	return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) && json.Valid(raw)
+}

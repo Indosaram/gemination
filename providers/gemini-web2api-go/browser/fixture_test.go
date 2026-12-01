@@ -1,0 +1,193 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testAPIKey  = "fixture-gateway-key"
+	testProfile = "fixture-profile"
+	testAccount = "fixture@example.invalid"
+	chatPath    = "/v1/chat/completions"
+)
+
+var secretEnvironment = [...]string{
+	"API_KEY", "ADMIN_TOKEN", "GEMINATION_PROVIDER_API_KEY", "GEMINATION_PROVIDER_ADMIN_TOKEN", "UNRELATED_SECRET",
+}
+
+type driverPlan struct {
+	Reply    string
+	RawReply string
+	GateURL  string
+	Overflow bool
+}
+
+func TestMain(m *testing.M) {
+	// Re-execute this binary as the configured Bun driver so tests exercise the
+	// real HTTP handler, child process, and JSON pipes without needing a browser.
+	if len(os.Args) > 1 && os.Args[1] == "run" {
+		os.Exit(runDriverFixture())
+	}
+	os.Exit(m.Run())
+}
+
+func runDriverFixture() int {
+	if len(os.Args) != 4 || os.Args[2] != "--no-env-file" {
+		return 1
+	}
+	scriptPath := os.Args[3]
+	if err := os.WriteFile(scriptPath+".started", nil, 0o600); err != nil {
+		return 1
+	}
+	for _, key := range secretEnvironment {
+		if _, leaked := os.LookupEnv(key); leaked {
+			return 1
+		}
+	}
+	if os.Getenv("GEMINATION_ASIDE_PROFILE") != testProfile || os.Getenv("GEMINATION_GOOGLE_ACCOUNT") != testAccount ||
+		!filepath.IsAbs(os.Getenv("GEMINATION_ASIDE_BIN")) || os.Getenv("HOME") != filepath.Dir(scriptPath) {
+		return 1
+	}
+	var input struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil || strings.TrimSpace(input.Prompt) == "" {
+		return 1
+	}
+	if err := os.WriteFile(scriptPath+".prompt", []byte(input.Prompt), 0o600); err != nil {
+		return 1
+	}
+	data, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return 1
+	}
+	var plan driverPlan
+	if json.Unmarshal(data, &plan) != nil {
+		return 1
+	}
+	if plan.GateURL != "" {
+		client := &http.Client{Timeout: 5 * time.Second}
+		res, err := client.Get(plan.GateURL)
+		if err != nil {
+			return 1
+		}
+		if res.Body.Close() != nil || res.StatusCode != http.StatusNoContent {
+			return 1
+		}
+	}
+	if plan.RawReply != "" {
+		fmt.Fprintln(os.Stderr, input.Prompt)
+		fmt.Fprint(os.Stdout, plan.RawReply)
+		return 0
+	}
+	if plan.Overflow {
+		plan.Reply = strings.Repeat("x", maxDriverOutput)
+	}
+	if json.NewEncoder(os.Stdout).Encode(map[string]string{"text": plan.Reply}) != nil {
+		return 1
+	}
+	return 0
+}
+
+type testGateway struct {
+	server     *httptest.Server
+	scriptPath string
+}
+
+func startTestGateway(t *testing.T, plan driverPlan) testGateway {
+	t.Helper()
+	dir := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(dir, "driver.json")
+	config, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scriptPath, config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range secretEnvironment {
+		t.Setenv(secret, testAPIKey)
+	}
+	t.Setenv("HOME", dir)
+	t.Setenv("GEMINATION_DRIVER_BUN", self)
+	t.Setenv("GEMINATION_DRIVER_PATH", scriptPath)
+	t.Setenv("GEMINATION_ASIDE_BIN", filepath.Join(dir, "aside"))
+	t.Setenv("GEMINATION_ASIDE_PROFILE", testProfile)
+	t.Setenv("GEMINATION_GOOGLE_ACCOUNT", testAccount)
+	driver, err := driverFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(newGateway(testAPIKey, driver).handler())
+	server.Client().Timeout = 10 * time.Second
+	t.Cleanup(server.Close)
+	return testGateway{server: server, scriptPath: scriptPath}
+}
+
+type httpRequest struct {
+	method string
+	path   string
+	key    string
+	body   string
+}
+
+func (g testGateway) makeRequest(t *testing.T, input httpRequest) *http.Request {
+	t.Helper()
+	r, err := http.NewRequest(input.method, g.server.URL+input.path, strings.NewReader(input.body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.key != "" {
+		r.Header.Set("Authorization", "Bearer "+input.key)
+	}
+	r.Header.Set("Content-Type", "application/json")
+	return r
+}
+
+func (g testGateway) request(t *testing.T, input httpRequest) (*http.Response, []byte) {
+	t.Helper()
+	response, err := g.server.Client().Do(g.makeRequest(t, input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response, body
+}
+
+func (g testGateway) chat(t *testing.T, body string) (*http.Response, []byte) {
+	t.Helper()
+	return g.request(t, httpRequest{method: http.MethodPost, path: chatPath, key: testAPIKey, body: body})
+}
+
+func (g testGateway) prompt(t *testing.T) string {
+	t.Helper()
+	prompt, err := os.ReadFile(g.scriptPath + ".prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(prompt)
+}
+
+func (g testGateway) assertNoDriver(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(g.scriptPath + ".started"); !os.IsNotExist(err) {
+		t.Fatalf("expected no driver start, stat error = %v", err)
+	}
+}

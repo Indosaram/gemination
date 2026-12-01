@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { getConfigDir } from "../src/config.ts";
-import { AuditLogger, checkCommandSafety, isPathInside, resolveSafePath, SecurityError } from "../src/security.ts";
+import { AuditLogger, buildSanitizedChildEnv, checkCommandSafety, isPathInside, resolveSafePath, SecurityError } from "../src/security.ts";
 
 let workspaceDir: string;
 let outsideDir: string;
@@ -22,6 +22,32 @@ afterEach(() => {
   rmSync(workspaceDir, { recursive: true, force: true });
   rmSync(outsideDir, { recursive: true, force: true });
   rmSync(configDir, { recursive: true, force: true });
+});
+
+test("keeps model gateway credentials and account settings out of workspace processes", () => {
+  const settings = {
+    GEMINATION_PROVIDER_API_KEY: "gateway-test-key",
+    GEMINATION_PROVIDER_ADMIN_TOKEN: "gateway-test-admin",
+    GEMINATION_ASIDE_PROFILE: "fixture-profile",
+    GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
+  } as const;
+  const entries = Object.entries(settings);
+  const previous = entries.map(([name]) => process.env[name]);
+  try {
+    for (const [name, value] of entries) process.env[name] = value;
+    const child = buildSanitizedChildEnv();
+    for (const [name, value] of entries) {
+      expect(child[name]).toBeUndefined();
+      expect(process.env[name]).toBe(value);
+    }
+    expect(child.PATH).toBe(process.env.PATH);
+  } finally {
+    for (const [index, [name]] of entries.entries()) {
+      const value = previous[index];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 describe("resolveSafePath", () => {
