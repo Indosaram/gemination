@@ -101,6 +101,8 @@ export function withFileReceiptWriter<T>(configDir: string, operation: (record: 
   return lock.transaction(() => {
     const fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), "a+", 0o600);
     try {
+      // Windows opens a directory here, so check before any file changes.
+      if (!fstatSync(fd).isFile()) throw new Error("The file receipt ledger is not a regular file");
       return operation((effect, request) => recordFileReceipt(fd, effect, request));
     } finally {
       closeSync(fd);
