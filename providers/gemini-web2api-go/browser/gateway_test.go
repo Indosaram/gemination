@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
 )
@@ -117,20 +119,16 @@ func TestGeminiErrorSentenceIsARetryableUpstreamError(t *testing.T) {
 }
 
 func TestChatSendsTheSamePromptAgainAfterAGeminiErrorSentence(t *testing.T) {
-	g := startTestGateway(t, driverPlan{Reply: geminiErrorSentences[1]})
+	clock := newTestClock()
+	g := launchTestGateway(t, driverPlan{Reply: geminiErrorSentences[1]}, clock.now)
 	response, body := g.chat(t, validChat)
 	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
 
-	plan, err := json.Marshal(driverPlan{Reply: "Recovered answer."})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(g.scriptPath, plan, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	g.replan(t, driverPlan{Reply: "Recovered answer."})
 	if err := os.Remove(g.scriptPath + ".started"); err != nil {
 		t.Fatal(err)
 	}
+	clock.advance(15 * time.Second)
 	response, body = g.chat(t, validChat)
 	choice := readCompletion(t, response, body)
 	if choice.Message.Content == nil || *choice.Message.Content != "Recovered answer." || choice.FinishReason != "stop" {
@@ -141,6 +139,107 @@ func TestChatSendsTheSamePromptAgainAfterAGeminiErrorSentence(t *testing.T) {
 	}
 	if prompt := g.prompt(t); prompt != "What is next?" {
 		t.Fatalf("retry prompt = %q", prompt)
+	}
+}
+
+func TestGeminiErrorRepliesAreSpacedOutAndCapped(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	t.Setenv(errorReplyRetryDelayEnv, delay.String())
+	clock := newTestClock()
+	g := launchTestGateway(t, driverPlan{Reply: geminiErrorSentences[0]}, clock.now)
+
+	// OMP's HTTP transport sends one request up to 6 times while the responses allow a retry.
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+	assertRetryHeaders(t, response, "", "")
+	started := time.Now()
+	response, body = g.chat(t, validChat)
+	if held := time.Since(started); held < delay {
+		t.Fatalf("the second send reached the browser after %v, want at least %v", held, delay)
+	}
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+	assertRetryHeaders(t, response, "", "false")
+	for range 4 {
+		response, body = g.chat(t, validChat)
+		assertAPIError(t, response, body, http.StatusTooManyRequests, "gemini_error_cooldown")
+		assertRetryHeaders(t, response, "900", "false")
+	}
+	if runs := g.runs(t); runs != 2 {
+		t.Fatalf("6 requests ran the driver %d times, want 2", runs)
+	}
+
+	clock.advance(15 * time.Minute)
+	response, body = g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+	assertRetryHeaders(t, response, "", "")
+	if runs := g.runs(t); runs != 3 {
+		t.Fatalf("the driver ran %d times after the cooldown, want 3", runs)
+	}
+}
+
+func TestAnAnswerResetsTheGeminiErrorReplyCount(t *testing.T) {
+	clock := newTestClock()
+	g := launchTestGateway(t, driverPlan{Reply: geminiErrorSentences[0]}, clock.now)
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+
+	g.replan(t, driverPlan{Reply: "An answer."})
+	clock.advance(15 * time.Second)
+	response, body = g.chat(t, validChat)
+	readCompletion(t, response, body)
+
+	g.replan(t, driverPlan{Reply: geminiErrorSentences[0]})
+	started := time.Now()
+	response, body = g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+	assertRetryHeaders(t, response, "", "")
+	if held := time.Since(started); held > 5*time.Second {
+		t.Fatalf("a send after an answer was held for %v", held)
+	}
+	if runs := g.runs(t); runs != 3 {
+		t.Fatalf("the driver ran %d times, want 3", runs)
+	}
+}
+
+func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
+	tests := []struct{ name, value string }{
+		{errorReplyRetryDelayEnv, "15"},
+		{errorReplyRetryDelayEnv, "-1s"},
+		{errorReplyLimitEnv, "0"},
+		{errorReplyLimitEnv, "two"},
+		{errorReplyCooldownEnv, "0s"},
+		{errorReplyCooldownEnv, "15"},
+	}
+	for _, test := range tests {
+		t.Run(test.name+"="+test.value, func(t *testing.T) {
+			t.Setenv(test.name, test.value)
+			if _, err := trafficPolicyFromEnv(); err == nil || !strings.Contains(err.Error(), test.name) {
+				t.Fatalf("error = %v, want a failure naming %s", err, test.name)
+			}
+		})
+	}
+	policy, err := trafficPolicyFromEnv()
+	if err != nil || policy != (trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute}) {
+		t.Fatalf("default policy = %+v, error = %v", policy, err)
+	}
+}
+
+// testClock is a gateway clock that moves only when a test advances it.
+type testClock struct{ elapsed *atomic.Int64 }
+
+func newTestClock() testClock { return testClock{elapsed: new(atomic.Int64)} }
+
+func (c testClock) now() time.Time {
+	return time.Unix(1700000000, 0).Add(time.Duration(c.elapsed.Load()))
+}
+
+func (c testClock) advance(d time.Duration) { c.elapsed.Add(int64(d)) }
+
+func assertRetryHeaders(t *testing.T, response *http.Response, retryAfter, shouldRetry string) {
+	t.Helper()
+	if response.Header.Get("Retry-After") != retryAfter || response.Header.Get("X-Should-Retry") != shouldRetry {
+		t.Fatalf("Retry-After = %q, X-Should-Retry = %q, want %q and %q",
+			response.Header.Get("Retry-After"), response.Header.Get("X-Should-Retry"), retryAfter, shouldRetry)
 	}
 }
 

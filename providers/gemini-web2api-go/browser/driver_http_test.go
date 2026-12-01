@@ -50,6 +50,7 @@ func TestChatRejectsConcurrentDriverSubmission(t *testing.T) {
 
 	response, body := g.chat(t, validChat)
 	assertAPIError(t, response, body, http.StatusTooManyRequests, "browser_busy")
+	assertRetryHeaders(t, response, "", "false")
 	close(release)
 
 	select {
@@ -107,5 +108,7 @@ func TestDriverTimeoutExitIsGatewayTimeout(t *testing.T) {
 		g := startTestGateway(t, driverPlan{Reply: "unused", ExitCode: test.exit})
 		response, body := g.chat(t, validChat)
 		assertAPIError(t, response, body, test.status, test.code)
+		// A failed browser session may have sent the prompt, so the client must not send it again.
+		assertRetryHeaders(t, response, "", "false")
 	}
 }

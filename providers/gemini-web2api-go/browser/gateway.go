@@ -27,11 +27,17 @@ var geminiErrorReplies = map[string]bool{
 type gateway struct {
 	keyDigest [sha256.Size]byte
 	driver    browserDriver
+	policy    trafficPolicy
+	now       func() time.Time
 	active    chan struct{}
+	// The fields below belong to the request that holds active.
+	errorReplies       int // consecutive turns Gemini ended with an error sentence
+	lastErrorReply     time.Time
+	errorCooldownUntil time.Time
 }
 
-func newGateway(apiKey string, driver browserDriver) *gateway {
-	return &gateway{keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, active: make(chan struct{}, 1)}
+func newGateway(apiKey string, driver browserDriver, policy trafficPolicy, now func() time.Time) *gateway {
+	return &gateway{keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: policy, now: now, active: make(chan struct{}, 1)}
 }
 
 func (g *gateway) handler() http.Handler {
@@ -89,24 +95,53 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	case g.active <- struct{}{}:
 		defer func() { <-g.active }()
 	default:
+		refuseRetry(w, 0)
 		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."})
 		return
+	}
+	if wait := g.errorCooldownUntil.Sub(g.now()); wait > 0 {
+		refuseRetry(w, wait)
+		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "gemini_error_cooldown", "Gemini ended consecutive turns with an error message; the account is cooling down."})
+		return
+	}
+	// The client may send the request again after Gemini ended a turn with an
+	// error sentence; space that send out.
+	if g.errorReplies > 0 {
+		if wait := g.lastErrorReply.Add(g.policy.retryDelay).Sub(g.now()); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-r.Context().Done():
+				return
+			}
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
 	defer cancel()
 	text, err := g.driver.run(ctx, request.prompt)
 	if err != nil {
+		refuseRetry(w, 0)
 		writeAPIError(w, browserError(err))
 		return
 	}
 	text, calls, valid := request.tools.parseReply(text)
-	if !valid {
-		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
+	if valid && len(calls) == 0 && geminiErrorReplies[strings.TrimSpace(text)] {
+		g.errorReplies++
+		g.lastErrorReply = g.now()
+		// Only the first error turns may be sent again; the last one starts the cooldown.
+		if g.errorReplies >= g.policy.limit {
+			g.errorReplies = 0
+			g.errorCooldownUntil = g.lastErrorReply.Add(g.policy.cooldown)
+			refuseRetry(w, 0)
+		}
+		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
 		return
 	}
-	if len(calls) == 0 && geminiErrorReplies[strings.TrimSpace(text)] {
-		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
+	// Gemini answered, so earlier error turns are no longer consecutive.
+	g.errorReplies = 0
+	if !valid {
+		refuseRetry(w, 0)
+		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
 		return
 	}
 	writeCompletion(w, request.stream, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})

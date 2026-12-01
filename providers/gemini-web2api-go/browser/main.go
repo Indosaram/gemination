@@ -39,12 +39,17 @@ func run(ctx context.Context, port int) error {
 	if err != nil {
 		return fmt.Errorf("configure browser driver: %w", err)
 	}
+	policy, err := trafficPolicyFromEnv()
+	if err != nil {
+		return err
+	}
+	// A request may wait for the error-reply retry delay before its browser session.
 	server := &http.Server{
 		Addr:              net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		Handler:           newGateway(key, driver).handler(),
+		Handler:           newGateway(key, driver, policy, time.Now).handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second,
+		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second + policy.retryDelay,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },

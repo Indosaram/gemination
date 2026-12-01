@@ -126,6 +126,9 @@ test("starts the browser gateway with its driver paths, account binding and scop
     GEMINATION_PROVIDER_ADMIN_TOKEN: "unrelated-admin-token",
     ASIDE_API_TOKEN: "unrelated-aside-token",
     SQL_DSN: "unrelated-sql-credential",
+    GEMINATION_ERROR_REPLY_RETRY_DELAY: "20s",
+    GEMINATION_ERROR_REPLY_LIMIT: "3",
+    GEMINATION_ERROR_REPLY_COOLDOWN: "30m",
   });
 
   expect(result.exitCode).toBe(0);
@@ -142,6 +145,9 @@ test("starts the browser gateway with its driver paths, account binding and scop
       HOME: root,
       TMPDIR: root,
       XDG_CONFIG_HOME: root,
+      GEMINATION_ERROR_REPLY_RETRY_DELAY: "20s",
+      GEMINATION_ERROR_REPLY_LIMIT: "3",
+      GEMINATION_ERROR_REPLY_COOLDOWN: "30m",
     },
   });
   expect(invocation.env.PATH.split(delimiter)).toContain(root);

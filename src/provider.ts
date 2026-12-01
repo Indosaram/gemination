@@ -11,6 +11,8 @@ const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-g
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
 const goOsEnv = [...stockOsEnv, "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME", "GOCACHE"] as const;
+// The browser gateway's traffic limits; it validates them at startup.
+const trafficEnv = ["GEMINATION_ERROR_REPLY_RETRY_DELAY", "GEMINATION_ERROR_REPLY_LIMIT", "GEMINATION_ERROR_REPLY_COOLDOWN"] as const;
 
 type BrowserBinding = {
   readonly GEMINATION_ASIDE_PROFILE: string;
@@ -72,6 +74,7 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
     cmd: [binary, "--port", String(port)],
     env: {
       ...browserEnvironment(),
+      ...selectEnvironment(trafficEnv),
       ...binding,
       GEMINATION_ASIDE_BIN: resolve(aside),
       GEMINATION_DRIVER_BUN: process.execPath,

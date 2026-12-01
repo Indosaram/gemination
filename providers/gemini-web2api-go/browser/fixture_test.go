@@ -54,6 +54,13 @@ func runDriverFixture() int {
 	if err := os.WriteFile(scriptPath+".started", nil, 0o600); err != nil {
 		return 1
 	}
+	runs, err := os.OpenFile(scriptPath+".runs", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return 1
+	}
+	if _, err := runs.WriteString("run\n"); err != nil || runs.Close() != nil {
+		return 1
+	}
 	for _, key := range secretEnvironment {
 		if _, leaked := os.LookupEnv(key); leaked {
 			return 1
@@ -117,6 +124,13 @@ type testGateway struct {
 
 func startTestGateway(t *testing.T, plan driverPlan) testGateway {
 	t.Helper()
+	return launchTestGateway(t, plan, time.Now)
+}
+
+// launchTestGateway starts a gateway whose traffic policy comes from the
+// test's environment and whose clock is now.
+func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) testGateway {
+	t.Helper()
 	dir := t.TempDir()
 	self, err := os.Executable()
 	if err != nil {
@@ -143,7 +157,11 @@ func startTestGateway(t *testing.T, plan driverPlan) testGateway {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(newGateway(testAPIKey, driver).handler())
+	policy, err := trafficPolicyFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(newGateway(testAPIKey, driver, policy, now).handler())
 	server.Client().Timeout = 10 * time.Second
 	t.Cleanup(server.Close)
 	return testGateway{server: server, scriptPath: scriptPath}
@@ -201,5 +219,30 @@ func (g testGateway) assertNoDriver(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat(g.scriptPath + ".started"); !os.IsNotExist(err) {
 		t.Fatalf("expected no driver start, stat error = %v", err)
+	}
+}
+
+// runs is the number of driver runs since the gateway started.
+func (g testGateway) runs(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile(g.scriptPath + ".runs")
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+// replan makes later driver runs follow plan.
+func (g testGateway) replan(t *testing.T, plan driverPlan) {
+	t.Helper()
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(g.scriptPath, data, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
