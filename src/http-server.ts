@@ -567,8 +567,8 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         try {
           const deniedPaths = getSensitiveDeniedPaths(options.configDir);
           const caseInsensitiveDenied = process.platform === "win32" || process.platform === "darwin";
-          fileReceipts = readRecentFileReceipts(options.configDir, 20)
-            .filter(({ path }) => studioRoots.some((root) => isPathInside(path, root))
+          fileReceipts = readRecentFileReceipts(options.configDir, 20, ({ path }) =>
+            studioRoots.some((root) => isPathInside(path, root))
               && !deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitiveDenied)))
             .map((receipt) => options.config.shieldSecrets ? { ...receipt, path: maskSecrets(receipt.path).text } : receipt);
         } catch {

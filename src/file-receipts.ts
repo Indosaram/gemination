@@ -170,10 +170,16 @@ function* readRecords(configDir: string, maxBytes = Number.POSITIVE_INFINITY): G
   }
 }
 
-export function readRecentFileReceipts(configDir: string, limit: number): readonly FileReceipt[] {
+// include filters before the limit, so a caller showing only some paths still gets up to limit entries.
+export function readRecentFileReceipts(
+  configDir: string,
+  limit: number,
+  include: (receipt: FileReceipt) => boolean = () => true,
+): readonly FileReceipt[] {
   if (!(limit >= 1)) return [];
   const receipts: FileReceipt[] = [];
   for (const { request: _request, ...receipt } of readRecords(configDir, MAX_RECENT_RECEIPT_BYTES)) {
+    if (!include(receipt)) continue;
     receipts.push(receipt);
     if (receipts.length >= Math.floor(limit)) break;
   }

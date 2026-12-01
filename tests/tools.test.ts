@@ -336,7 +336,7 @@ describe("Gemination MCP tools", () => {
     const { client, close } = await connectTestClient();
     try {
       const ledgerPath = join(configDir, "file-receipts.jsonl");
-      await client.callTool({ name: "write_file", arguments: { path: "first.txt", content: "first" } });
+      const first = parseToolJson(await client.callTool({ name: "write_file", arguments: { path: "first.txt", content: "first" } }));
       const second = parseToolJson(await client.callTool({
         name: "write_file",
         arguments: { path: "résumé.txt", content: "second", append: true },
@@ -349,6 +349,7 @@ describe("Gemination MCP tools", () => {
       }));
 
       expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([third.receipt, second.receipt]);
+      expect<unknown>(readRecentFileReceipts(configDir, 1, ({ path }) => path.endsWith("first.txt"))).toEqual([first.receipt]);
       if (process.platform !== "win32") expect(statSync(ledgerPath).mode & 0o777).toBe(0o600);
     } finally {
       await close();
