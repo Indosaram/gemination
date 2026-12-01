@@ -143,28 +143,28 @@ func isInteger(number json.Number) bool {
 // power of ten does not fit in an int64; such a number matches nothing.
 func decimalParts(number json.Number) (negative bool, digits string, exponent int64, ok bool) {
 	text, negative := strings.CutPrefix(string(number), "-")
+	power := ""
 	if at := strings.IndexAny(text, "eE"); at >= 0 {
-		var err error
-		if exponent, err = strconv.ParseInt(text[at+1:], 10, 64); err != nil {
-			return false, "", 0, false
-		}
-		text = text[:at]
+		text, power = text[:at], text[at+1:]
 	}
 	whole, fraction, _ := strings.Cut(text, ".")
-	if exponent < math.MinInt64+int64(len(fraction)) {
-		return false, "", 0, false
-	}
-	exponent -= int64(len(fraction))
 	digits = strings.TrimLeft(whole+fraction, "0")
 	significant := strings.TrimRight(digits, "0")
 	if significant == "" {
 		return false, "", 0, true
 	}
-	zeros := int64(len(digits) - len(significant))
-	if exponent > math.MaxInt64-zeros {
+	if power != "" {
+		var err error
+		if exponent, err = strconv.ParseInt(power, 10, 64); err != nil {
+			return false, "", 0, false
+		}
+	}
+	// Trailing zeros raise the power of ten; fraction digits lower it.
+	shift := int64(len(digits)-len(significant)) - int64(len(fraction))
+	if (shift > 0 && exponent > math.MaxInt64-shift) || (shift < 0 && exponent < math.MinInt64-shift) {
 		return false, "", 0, false
 	}
-	return negative, significant, exponent + zeros, true
+	return negative, significant, exponent + shift, true
 }
 
 func sameJSON(left, right any) bool {
