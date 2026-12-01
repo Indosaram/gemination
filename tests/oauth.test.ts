@@ -233,6 +233,22 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     }
   });
 
+  test("keeps an endpoint's denial after other endpoints fill the event history", async () => {
+    const consent = new URLSearchParams({
+      response_type: "code",
+      client_id: oauth.getStaticClientId()!,
+      redirect_uri: "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      state: "deny-history-test",
+      decision: "deny",
+    });
+    const deny = (baseUrl: string) =>
+      oauth.handleAuthorizePost(new Request(`${baseUrl}/oauth/authorize`, { method: "POST", body: consent }), baseUrl);
+    expect((await deny(BASE_URL)).status).toBe(302);
+    for (let i = 0; i < 30; i += 1) expect((await deny("https://other.example")).status).toBe(302);
+    expect(oauth.getRecentEvents().some(({ resource }) => resource?.startsWith(BASE_URL))).toBe(false);
+    expect(oauth.getSummary({ publicBaseUrl: BASE_URL, pinIssued: true })).toMatchObject({ connectionState: "denied" });
+  });
+
   test("long state (>4KB), PKCE S256, single-use code, refresh rotation, and revoke", async () => {
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemination-check";
     const regRes = await oauth.handleRegister(

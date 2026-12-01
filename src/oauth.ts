@@ -218,6 +218,11 @@ export class OAuthServer {
   private globalPinFailures: number[] = [];
   private dcrTimestamps: number[] = [];
   private readonly recentEvents: OAuthLifecycleEvent[] = [];
+  // The latest consent decision per endpoint and the latest PIN rotation, kept
+  // apart from recentEvents so other endpoints' events cannot evict them.
+  private consentSeq = 0;
+  private lastPinRotationSeq = 0;
+  private readonly lastConsentDecisions = new Map<string | undefined, { readonly kind: OAuthLifecycleKind; readonly seq: number }>();
   private onPinConsumed?: () => void;
 
   constructor(configDir: string, config: GeminationConfig) {
@@ -244,6 +249,11 @@ export class OAuthServer {
     });
     if (this.recentEvents.length > MAX_OAUTH_EVENTS) {
       this.recentEvents.length = MAX_OAUTH_EVENTS;
+    }
+    if (kind === "pin_rotated") {
+      this.lastPinRotationSeq = ++this.consentSeq;
+    } else if (kind === "approved" || kind === "denied" || kind === "cancelled") {
+      this.lastConsentDecisions.set(resource, { kind, seq: ++this.consentSeq });
     }
   }
 
@@ -417,9 +427,15 @@ export class OAuthServer {
       if (matchesEndpoint(consent.resource)) pendingConsentCount += 1;
     }
     const pendingTokenExchange = Array.from(this.authCodes.values()).some((code) => matchesEndpoint(code.resource));
-    const lastConsentActivity = this.recentEvents.find(({ kind, resource }) =>
-      (kind === "denied" || kind === "cancelled" || kind === "approved" || kind === "pin_rotated") && matchesEndpoint(resource)
-    )?.kind;
+    let lastConsentActivity: OAuthLifecycleKind | undefined;
+    let lastConsentSeq = this.lastPinRotationSeq;
+    if (lastConsentSeq > 0) lastConsentActivity = "pin_rotated";
+    for (const [resource, decision] of this.lastConsentDecisions) {
+      if (decision.seq > lastConsentSeq && matchesEndpoint(resource)) {
+        lastConsentActivity = decision.kind;
+        lastConsentSeq = decision.seq;
+      }
+    }
     let connectionState: OAuthSummary["connectionState"] = "disconnected";
     if (lastSuccessfulMcpRequest) {
       connectionState = "connected";
