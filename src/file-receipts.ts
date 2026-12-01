@@ -10,7 +10,6 @@ const FILE_RECEIPTS_FILENAME = "file-receipts.jsonl";
 const APPEND_RETRY_MS = 10 * 60 * 1000;
 const READ_CHUNK_BYTES = 64 * 1024;
 const MAX_RECEIPT_LINE_BYTES = 256 * 1024;
-const MAX_RECENT_RECEIPT_BYTES = 1024 * 1024;
 const NEWLINE = 0x0a;
 const EMPTY_LINE = Buffer.alloc(0);
 
@@ -154,7 +153,7 @@ function joinLine(prefix: Buffer, suffix: Buffer | null): Buffer | null {
   return suffix.length === 0 ? prefix : Buffer.concat([prefix, suffix]);
 }
 
-function* readRecords(configDir: string, maxBytes = Number.POSITIVE_INFINITY): Generator<FileReceiptRecord> {
+function* readRecords(configDir: string): Generator<FileReceiptRecord> {
   let fd: number;
   try {
     // A FIFO blocks a plain open until a writer appears, so open without waiting and check the type.
@@ -167,10 +166,9 @@ function* readRecords(configDir: string, maxBytes = Number.POSITIVE_INFINITY): G
     const ledger = fstatSync(fd);
     if (!ledger.isFile()) throw new Error("The file receipt ledger is not a regular file");
     let offset = ledger.size;
-    const start = Math.max(0, offset - maxBytes);
     let suffix: Buffer | null = EMPTY_LINE;
-    while (offset > start) {
-      const nextOffset = Math.max(start, offset - READ_CHUNK_BYTES);
+    while (offset > 0) {
+      const nextOffset = Math.max(0, offset - READ_CHUNK_BYTES);
       const chunk = Buffer.allocUnsafe(offset - nextOffset);
       let end = readSync(fd, chunk, 0, chunk.length, nextOffset);
       while (end > 0) {
@@ -184,14 +182,15 @@ function* readRecords(configDir: string, maxBytes = Number.POSITIVE_INFINITY): G
       suffix = joinLine(chunk.subarray(0, end), suffix);
       offset = nextOffset;
     }
-    const first = start === 0 ? parseRecord(suffix) : undefined;
+    const first = parseRecord(suffix);
     if (first) yield first;
   } finally {
     closeSync(fd);
   }
 }
 
-// include filters before the limit, so a caller showing only some paths still gets up to limit entries.
+// include filters before the limit, and the scan continues to the start of the ledger,
+// so a caller showing only some paths still gets up to limit entries.
 export function readRecentFileReceipts(
   configDir: string,
   limit: number,
@@ -199,7 +198,7 @@ export function readRecentFileReceipts(
 ): readonly FileReceipt[] {
   if (!(limit >= 1)) return [];
   const receipts: FileReceipt[] = [];
-  for (const { request: _request, pending, ...receipt } of readRecords(configDir, MAX_RECENT_RECEIPT_BYTES)) {
+  for (const { request: _request, pending, ...receipt } of readRecords(configDir)) {
     if (pending || !include(receipt)) continue;
     receipts.push(receipt);
     if (receipts.length >= Math.floor(limit)) break;

@@ -377,6 +377,28 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test("file receipt ledger finds a selected receipt behind more than a mebibyte of other paths", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      const selected = parseToolJson(await client.callTool({ name: "write_file", arguments: { path: "kept.txt", content: "kept" } }));
+      const other = JSON.stringify({
+        operationId: "other-root-operation",
+        tool: "write_file",
+        path: join(configDir, "other-root", "file.txt"),
+        beforeSha256: null,
+        afterSha256: "0".repeat(64),
+        bytes: 1,
+        changed: true,
+        at: new Date().toISOString(),
+      });
+      appendFileSync(join(configDir, "file-receipts.jsonl"), `${other}\n`.repeat(Math.ceil((1024 * 1024) / other.length) + 1));
+
+      expect<unknown>(readRecentFileReceipts(configDir, 1, ({ path }) => path.endsWith("kept.txt"))).toEqual([selected.receipt]);
+    } finally {
+      await close();
+    }
+  });
+
   test("file receipt ID and changed flag appear in the masked audit summary", async () => {
     const path = "Bearer fixture-audit-value.txt";
     const { client, close } = await connectTestClient();
