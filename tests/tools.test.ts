@@ -292,6 +292,35 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test("file receipt refuses to change a file that an unfinished append left partway", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      // Keep only the pending record and half of the appended bytes, as if the process died mid-append.
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+      writeFileSync(path, "start\nent");
+
+      const retry = await client.callTool(append);
+      const edit = await client.callTool({ name: "edit_file", arguments: { path: "log.txt", target: "ent", replacement: "x" } });
+
+      expect(retry.isError).toBe(true);
+      expect(edit.isError).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe("start\nent");
+
+      await client.callTool({ name: "write_file", arguments: { path: "log.txt", content: "start\n" } });
+      const afterOverwrite = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("start\nentry\n");
+      expect(afterOverwrite).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
   test("file receipt allows an append that matches an older append after an overwrite", async () => {
     const path = join(workspaceDir, "log.txt");
     writeFileSync(path, "");
