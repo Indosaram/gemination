@@ -40,7 +40,10 @@ test("keeps model gateway credentials and account settings out of workspace proc
       expect(child[name]).toBeUndefined();
       expect(process.env[name]).toBe(value);
     }
-    expect(child.PATH).toBe(process.env.PATH);
+    // Windows names the variable Path; look it up the way the platform does.
+    const path = (env: Record<string, string | undefined>) =>
+      env[Object.keys(env).find(name => name.toUpperCase() === "PATH")!];
+    expect(path(child)).toBe(path(process.env));
   } finally {
     for (const [index, [name]] of entries.entries()) {
       const value = previous[index];
