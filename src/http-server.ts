@@ -557,10 +557,12 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         const accounts = await getAccountsSnapshot(options.configDir);
         const studioRoots = options.config.roots.filter((root) => isAvailableStudioRoot(root, options.config, options.configDir));
         let studioState = null;
+        let selectedRoot = studioRoots[0];
         try {
           const saved = readStudioState(options.configDir, studioProfile(accounts));
           const lastRoot = saved.lastRoot && studioRoots.includes(saved.lastRoot) ? saved.lastRoot : null;
           studioState = { ...saved, lastRoot };
+          selectedRoot = lastRoot ?? selectedRoot;
         } catch {
           // A failed preference read is distinct from a profile with no saved choices.
         }
@@ -568,8 +570,9 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         try {
           const deniedPaths = getSensitiveDeniedPaths(options.configDir);
           const caseInsensitiveDenied = process.platform === "win32" || process.platform === "darwin";
-          fileReceipts = readRecentFileReceipts(options.configDir, 20, ({ path }) =>
-            studioRoots.some((root) => isPathInside(path, root))
+          // The panel shows the folder Studio has selected, as the dashboard does.
+          fileReceipts = selectedRoot === undefined ? [] : readRecentFileReceipts(options.configDir, 20, ({ path }) =>
+            isPathInside(path, selectedRoot)
               && !deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitiveDenied)))
             .map((receipt) => options.config.shieldSecrets ? { ...receipt, path: maskSecrets(receipt.path).text } : receipt);
         } catch {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig, resolveConfigDir } from "../src/config.ts";
 import { startGeminationHttpServer } from "../src/http-server.ts";
-import type { FileReceipt } from "../src/file-receipts.ts";
+import { type FileReceipt, withFileReceiptWriter } from "../src/file-receipts.ts";
 import {
   acquireInstanceLock,
   InstanceAlreadyRunningError,
@@ -713,6 +713,42 @@ describe("Studio setup and file receipts", () => {
       expect((await status()).fileReceipts).toEqual([]);
       expect((await post("/_local/revoke-all", {})).status).toBe(200);
       expect((await status()).oauthSummary.lastSuccessfulMcpRequest).toBeNull();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("lists the recent receipts of the selected folder however many other folders have newer ones", async () => {
+    const ws1 = realpathSync(makeTempDir("gemination-studio-selected-ws1-"));
+    const ws2 = realpathSync(makeTempDir("gemination-studio-selected-ws2-"));
+    const ws3 = realpathSync(makeTempDir("gemination-studio-selected-ws3-"));
+    const configDir = makeTempDir("gemination-studio-selected-");
+    const config = { ...defaultConfig(), port: 0, roots: [ws1, ws2, ws3] };
+    const record = (path: string) => withFileReceiptWriter(configDir, (recordReceipt) => recordReceipt({
+      tool: "write_file",
+      path,
+      beforeSha256: null,
+      afterSha256: createHash("sha256").update("x").digest("hex"),
+      bytes: 1,
+      changed: true,
+    }));
+    const first = record(join(ws1, "first.txt"));
+    const second = record(join(ws2, "second.txt"));
+    for (let i = 0; i < 25; i++) record(join(ws3, `other-${i}.txt`));
+    updateStudioState(configDir, "default", { lastRoot: ws2 });
+    const server = startGeminationHttpServer({
+      config,
+      configDir,
+      oauth: new OAuthServer(configDir, config),
+      audit: new AuditLogger(configDir),
+      processManager: new ProcessManager(),
+    });
+    try {
+      expect((await getStudioStatus(server.studioBaseUrl)).fileReceipts).toEqual([second]);
+
+      updateStudioState(configDir, "default", { lastRoot: null });
+      // Without a saved choice Studio selects the first approved folder.
+      expect((await getStudioStatus(server.studioBaseUrl)).fileReceipts).toEqual([first]);
     } finally {
       await server.stop();
     }
