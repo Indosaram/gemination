@@ -733,7 +733,7 @@ function pickerPage({
   checkedMode = primary, levels = { [quick.id]: quickLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
-  onPickerOpen, onPickerEscape, visiblePage,
+  onPickerOpen, onPickerEscape, onCheckedModeRead, visiblePage,
   onModeRead,
   onLevelRead,
   allowResend = true, elapsedBeforePage = 0,
@@ -749,6 +749,7 @@ function pickerPage({
   onFill?: (tab: string) => void;
   onPickerOpen?: (tab: string) => void;
   onPickerEscape?: () => void;
+  onCheckedModeRead?: () => void;
   visiblePage?: (tab: string) => { href: string; email: string };
   onModeRead?: () => void;
   onLevelRead?: () => void;
@@ -884,7 +885,9 @@ function pickerPage({
             evaluate: <T>(read: (node: unknown) => T) => {
               const selected = pickerModes.find(mode => mode.id === checked);
               if (!open || !selected) return timedOut("evaluate");
-              return read({ ...item(selected), ownerDocument: pickerDocument });
+              const observed = read({ ...item(selected), ownerDocument: pickerDocument });
+              onCheckedModeRead?.();
+              return observed;
             },
             press: (key: string, { timeout }: { timeout: number }) => {
               onPickerEscape?.();
@@ -1057,6 +1060,7 @@ type HistoryFixture = {
   readonly expectedTurns?: number;
   readonly initialTurns?: number;
   readonly loadAfterMs?: number;
+  readonly onCheckedModeRead?: () => void;
   readonly busyUntilMs?: number;
   readonly onPickerOpen?: (tab: string) => void;
   readonly onPickerEscape?: () => void;
@@ -1406,6 +1410,68 @@ test.each(["before the visibility wait", "during Escape"] as const)("preserves a
   expect(page.trace.sends).toEqual([]);
   expect(page.thinking.selected[quick.id]).toBe("Low");
   expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+});
+
+test.each([
+  { stage: "after the checked row", change: "mode", error: "web_model_mismatch" },
+  { stage: "during Escape", change: "level", error: "web_model_mismatch" },
+  { stage: "after the checked row", change: "account", error: "account_mismatch" },
+  { stage: "during Escape", change: "chat", error: "conversation_mismatch" },
+  { stage: "during Escape", change: "neither" },
+  { stage: "during Escape", change: "persistent dismissal", error: "web_model_mismatch" },
+])("revalidates the picker closed $stage when the change is $change", async ({ stage, change, error }) => {
+  let dismissals = 0;
+  let remaining = 0;
+  function userClosesMenu(at: string) {
+    if (remaining === 0 || at !== stage) return;
+    remaining--;
+    dismissals++;
+    if (change === "mode") page.changeSelection({ mode: carbon.id });
+    if (change === "level") page.changeSelection({ thinking: "Low" });
+    if (change === "account") page.view.email = "second@example.org";
+    if (change === "chat") page.view.href = savedRoot + "/other";
+    page.setPickerOpen(false);
+  }
+  const page = historyPage({
+    fresh: true, webModel: { ...quick, thinking: "High" },
+    onCheckedModeRead: () => userClosesMenu("after the checked row"),
+    onPickerEscape: () => userClosesMenu("during Escape"),
+  });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  page.view.sendEnabled = true;
+  remaining = change === "persistent dismissal" ? 2 : 1;
+  const clicks = page.trace.menuClicks;
+  if (error) {
+    await expect(api.submit(false)).rejects.toThrow(error);
+    expect(page.trace.sends).toEqual([]);
+  } else {
+    expect(await api.submit(false)).toBe(false);
+    expect(page.trace.menuClicks - clicks).toBe(2);
+    expect(await api.submit(false)).toBe(true);
+    await api.finish();
+    expect(page.trace.sends).toEqual([quick.id]);
+  }
+  expect(dismissals).toBe(change === "persistent dismissal" ? 2 : 1);
+});
+
+test.each([true, false])("keeps the user's chosen restoration baseline after an external dismissal (fresh %p)", async fresh => {
+  let changeOnClose = true;
+  const page = historyPage({
+    fresh, initialMode: primary, savedMode: quick, webModel: quick,
+    onPickerEscape() {
+      if (!changeOnClose || (!fresh && page.view.href === savedRoot)) return;
+      changeOnClose = false;
+      page.changeSelection({ mode: carbon.id });
+      page.setPickerOpen(false);
+    },
+  });
+  await runPage(page.state);
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.trace.closed.at(-1)).toBe((fresh ? "tab-1 " : "tab-2 ") + carbon.id);
 });
 
 test("preserves the reply margin when the delayed replacement picker exhausts its send deadline", async () => {

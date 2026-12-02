@@ -175,13 +175,13 @@ async function verifyAccount(freshChat, expectedHref = savedHref) {
   checkLabel(label);
 }
 
-// Read the document receiving Enter without waiting for an account locator.
-async function verifyDispatchAccount() {
+// Read the active document and account without waiting for a locator.
+async function verifyDispatchAccount(freshChat = true, expectedHref = savedHref, deadline = actionDeadline) {
   const current = await beforeDeadline(() => tab.evaluate(() => {
     const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
     return { href: location.href, label: account?.getAttribute("aria-label") };
-  }));
-  checkAddress(current.href, true);
+  }), deadline);
+  checkAddress(current.href, freshChat, expectedHref);
   checkLabel(current.label);
   return current.href;
 }
@@ -224,13 +224,15 @@ function pickerTimeout(deadline = actionDeadline) {
 async function closePicker(deadline) {
   checkGooglePage(tab.url());
   const checked = tab.locator(checkedMode);
-  if (!(await checked.isVisible())) return;
+  if (!(await checked.isVisible())) return false;
   try {
     await checked.press("Escape", { timeout: pickerTimeout(deadline) });
     await checked.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
+    return true;
   } catch (error) {
     checkGooglePage(tab.url());
     if (!isTimeout(error) || await checked.isVisible()) throw error;
+    return false;
   }
 }
 
@@ -279,9 +281,25 @@ function readMode(node) {
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
 async function readPicker(levelsOf = () => false, original, deadline) {
+  const href = tab.url();
+  const picker = await readPickerOnce(levelsOf, original, deadline);
+  if (picker) return picker;
+
+  // The menu disappeared externally. Only a new observation of the same
+  // account and chat may be used, including as a restoration baseline.
+  await verifyDispatchAccount(false, href, deadline);
+  const refreshed = await readPickerOnce(levelsOf, undefined, deadline, href);
+  if (refreshed) return refreshed;
+  remainingTime(deadline);
+  throw new Error("web_model_mismatch");
+}
+
+async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
   const checked = tab.locator(checkedMode);
   if (!(await checked.isVisible())) await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
-  const captureOwner = original || (continuation && !savedHref);
+  const captureOwner = expectedHref || original || (continuation && !savedHref);
+  const freshChat = !expectedHref && !savedHref;
+  let dismissed;
   let id;
   let levels;
   const listed = [];
@@ -295,7 +313,7 @@ async function readPicker(levelsOf = () => false, original, deadline) {
         const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
         return { id: node.getAttribute("data-mode-id"), href: page.location.href, label: account?.getAttribute("aria-label") };
       });
-      checkAddress(observed.href, !savedHref);
+      checkAddress(observed.href, freshChat, expectedHref ?? savedHref);
       checkLabel(observed.label);
       id = observed.id;
       if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
@@ -316,7 +334,7 @@ async function readPicker(levelsOf = () => false, original, deadline) {
         // The checked mode's levels stay unknown.
       }
       if (captureOwner && observed) {
-        checkAddress(observed.href, !savedHref);
+        checkAddress(observed.href, freshChat, expectedHref ?? savedHref);
         checkLabel(observed.label);
         if (observed.mode !== id) throw new Error("web_model_mismatch");
       }
@@ -333,11 +351,12 @@ async function readPicker(levelsOf = () => false, original, deadline) {
     if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
       throw new Error("web_model_mismatch");
     }
-    if (original) await verifyDispatchAccount();
+    if (original || expectedHref) await verifyDispatchAccount(!expectedHref, expectedHref ?? savedHref, deadline);
   } finally {
     const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + pickerDismissalGrace, restorationDeadline);
-    await closePicker(closeDeadline);
+    dismissed = await closePicker(closeDeadline);
   }
+  if (!dismissed) return undefined;
   const ids = new Set(listed.map(mode => mode.id));
   if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
     throw new Error("web_model_mismatch");
@@ -798,6 +817,7 @@ globalThis.gemination = {
         } catch (error) {
           checkGooglePage(tab.url());
           if (isIdentityFailure(error)) throw error;
+          remainingTime();
           throw new Error("web_model_mismatch");
         }
       } else if (request.listModels || (canResume && !continuation)) {
