@@ -277,16 +277,19 @@ describe("Gemination MCP tools", () => {
 
   test("file receipt records the pending operation before the file changes", () => {
     const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const path = join(workspaceDir, "log.txt");
+    const sha = createHash("sha256").update("A").digest("hex");
     let ledgerAtMutation = "";
     const receipt = withFileReceiptWriter(configDir, (record) => record({
       tool: "write_file",
-      path: join(workspaceDir, "log.txt"),
+      path,
       beforeSha256: null,
-      afterSha256: "0".repeat(64),
+      afterSha256: sha,
       bytes: 1,
       changed: true,
-    }, { kind: "append", contentSha256: "0".repeat(64) }, () => {
+    }, { kind: "append", contentSha256: sha }, () => {
       ledgerAtMutation = readFileSync(ledgerPath, "utf8");
+      writeFileSync(path, "A");
     }));
 
     const lines = ledgerAtMutation.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
@@ -611,6 +614,53 @@ try { withFileReceiptWriter(process.env.TEST_CONFIG_DIR, () => undefined); conso
     });
 
     expect(result.stdout.toString().trim()).toBe("The file receipt lock is not a regular file");
+  });
+
+  test("file receipt makes a second profile's write to the same file wait for the first", () => {
+    const path = join(workspaceDir, "log.txt");
+    const profileDir = join(configDir, "profiles", "second");
+    // The child is stopped at the deadline if it waits for the first write, as it should.
+    const script = `import { appendFileSync } from "node:fs";
+import { withFileReceiptWriter } from ${JSON.stringify(join(import.meta.dir, "../src/file-receipts.ts"))};
+withFileReceiptWriter(process.env.TEST_CONFIG_DIR, (record) => record({
+  tool: "write_file", path: process.env.TEST_PATH, beforeSha256: null, afterSha256: "0".repeat(64), bytes: 1, changed: true,
+}, undefined, () => appendFileSync(process.env.TEST_PATH, "B")));
+console.log("written");`;
+    let child = "";
+    const receipt = withFileReceiptWriter(configDir, (record) => record({
+      tool: "write_file",
+      path,
+      beforeSha256: null,
+      afterSha256: createHash("sha256").update("A").digest("hex"),
+      bytes: 1,
+      changed: true,
+    }, undefined, () => {
+      appendFileSync(path, "A");
+      child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+        env: { ...process.env, TEST_CONFIG_DIR: profileDir, TEST_PATH: path },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 1_500,
+      }).stdout.toString();
+    }));
+
+    expect(child).not.toContain("written");
+    expect(readFileSync(path, "utf8")).toBe("A");
+    expect(receipt.afterSha256).toBe(createHash("sha256").update("A").digest("hex"));
+  });
+
+  test("file receipt is not recorded when the file holds other bytes after the write", () => {
+    const path = join(workspaceDir, "log.txt");
+    expect(() => withFileReceiptWriter(configDir, (record) => record({
+      tool: "write_file",
+      path,
+      beforeSha256: null,
+      afterSha256: createHash("sha256").update("A").digest("hex"),
+      bytes: 1,
+      changed: true,
+    }, undefined, () => writeFileSync(path, "AB")))).toThrow(/changed while this write was in progress/);
+
+    expect(readRecentFileReceipts(configDir, 5)).toEqual([]);
   });
 
   test("run_command, background process lifecycle, and git_inspect", async () => {

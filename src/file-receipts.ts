@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, type Hash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import * as z from "zod/v4";
+import { getAccountsBaseDir } from "./accounts.ts";
 import { ensureDirSecure } from "./config.ts";
 import { SecurityError } from "./security.ts";
 
@@ -66,35 +67,42 @@ type FileWriteFingerprint = {
   readonly bytes: number;
 };
 
-export function fingerprintFileWrite(path: string, content: Uint8Array, append: boolean): FileWriteFingerprint {
-  const contentSha256 = sha256(content);
+function hashFile(path: string): { readonly hash: Hash; readonly bytes: number } | undefined {
   const existing = statSync(path, { throwIfNoEntry: false });
-  if (!existing) {
-    return { beforeSha256: null, afterSha256: contentSha256, contentSha256, bytes: content.byteLength };
-  }
+  if (!existing) return undefined;
   if (!existing.isFile()) throw new SecurityError(`Not a regular file: ${path}`);
 
   const fd = openSync(path, "r");
   try {
-    const before = createHash("sha256");
+    const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-    let bytesRead = 0;
+    let bytes = 0;
     let count = readSync(fd, buffer);
     while (count > 0) {
-      before.update(buffer.subarray(0, count));
-      bytesRead += count;
+      hash.update(buffer.subarray(0, count));
+      bytes += count;
       count = readSync(fd, buffer);
     }
-    const beforeSha256 = append ? before.copy().digest("hex") : before.digest("hex");
-    return {
-      beforeSha256,
-      afterSha256: append ? before.update(content).digest("hex") : contentSha256,
-      contentSha256,
-      bytes: append ? bytesRead + content.byteLength : content.byteLength,
-    };
+    return { hash, bytes };
   } finally {
     closeSync(fd);
   }
+}
+
+export function fingerprintFileWrite(path: string, content: Uint8Array, append: boolean): FileWriteFingerprint {
+  const contentSha256 = sha256(content);
+  const existing = hashFile(path);
+  if (!existing) {
+    return { beforeSha256: null, afterSha256: contentSha256, contentSha256, bytes: content.byteLength };
+  }
+  const { hash: before, bytes } = existing;
+  const beforeSha256 = append ? before.copy().digest("hex") : before.digest("hex");
+  return {
+    beforeSha256,
+    afterSha256: append ? before.update(content).digest("hex") : contentSha256,
+    contentSha256,
+    bytes: append ? bytes + content.byteLength : content.byteLength,
+  };
 }
 
 type FileReceiptEffect = Omit<FileReceipt, "operationId" | "at" | "duplicateOf">;
@@ -107,7 +115,10 @@ type FileReceiptRecorder = (
 
 export function withFileReceiptWriter<T>(configDir: string, operation: (record: FileReceiptRecorder) => T): T {
   ensureDirSecure(configDir);
-  const lockPath = join(configDir, `${FILE_RECEIPTS_FILENAME}.lock`);
+  // Profiles of one config folder can approve the same files, so they share one lock in its base folder.
+  const lockDir = getAccountsBaseDir(configDir);
+  ensureDirSecure(lockDir);
+  const lockPath = join(lockDir, `${FILE_RECEIPTS_FILENAME}.lock`);
   // A FIFO blocks a plain open until a writer appears, so create and open it without waiting and check the type.
   const lockFd = openSync(lockPath, constants.O_RDONLY | constants.O_CREAT | (constants.O_NONBLOCK ?? 0), 0o600);
   try {
@@ -115,7 +126,7 @@ export function withFileReceiptWriter<T>(configDir: string, operation: (record: 
   } finally {
     closeSync(lockFd);
   }
-  // Keep lookup, mutation, and receipt recording together across stdio and HTTP servers.
+  // Keep lookup, mutation, and receipt recording together across stdio and HTTP servers and profiles.
   using lock = new Database(lockPath);
   lock.exec("PRAGMA busy_timeout = 5000");
   return lock.transaction(() => {
@@ -149,6 +160,12 @@ function recordFileReceipt(
   if (mutate) {
     appendRecord(fd, { ...withRequest({ ...recorded, operationId, at: new Date().toISOString() }), pending: true });
     mutate();
+    // Another writer outside this lock may have changed the file meanwhile; then the pending record stays.
+    if (hashFile(effect.path)?.hash.digest("hex") !== effect.afterSha256) {
+      throw new Error(
+        `${effect.path} changed while this write was in progress; check the file and overwrite it with write_file before changing it again`,
+      );
+    }
   }
   const receipt = { ...recorded, operationId, at: new Date().toISOString() };
   appendRecord(fd, withRequest(receipt));
