@@ -1,7 +1,7 @@
 // Runs in a local Aside REPL session that the driver owns. The driver supplies
 // request as JSON data with this program, which checks the account and defines
-// gemination.prepare, gemination.submit and gemination.finish. The driver reads
-// the shared cooldown between preparing a chat and pressing Enter. Gemini does
+// gemination.prepare, gemination.submit and gemination.finish. Preparation
+// finishes the picker checks before the driver reads the shared cooldown. Gemini does
 // not start answering while the REPL call that sent the prompt is still running,
 // so submit returns as soon as the prompt is sent and leaves the tabs open.
 //
@@ -19,8 +19,8 @@
 //
 // The model picker belongs to the account, so all its tabs show the same
 // checked mode. request.webModel names a listed mode by its data-mode-id and
-// label. Submit checks that mode before filling the prompt and verifies it
-// again immediately before sending. A picker mismatch stops the send with
+// label. Preparation checks that mode before filling the prompt and verifies
+// it again after filling. A picker mismatch stops the send with
 // web_model_mismatch. When the request ends, the tab
 // puts the account's previous mode back unless the tab no longer shows this
 // account or the user checked another mode meanwhile. A plain request uses the
@@ -468,6 +468,10 @@ globalThis.gemination = {
       }
       await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
       await verifyAccount(true);
+      if (request.webModel) {
+        await verifyDispatchAccount();
+        await verifyWebModel();
+      }
       return true;
     } catch (error) {
       return failSubmit(error, true);
@@ -477,14 +481,10 @@ globalThis.gemination = {
   async submit(cooldown) {
     try {
       if (!cooldown) await verifyDispatchAccount();
-      if (stalled && await resumeFirstChat()) return false;
+      if (stalled && await resumeFirstChat(true)) return false;
       if (cooldown) throw new Error("google_sorry_cooldown");
-      if (request.webModel) {
-        await verifyWebModel();
-        if (stalled && await resumeFirstChat()) return false;
-      }
-      // The picker and the first-chat progress check can outlive the first snapshot.
-      if (stalled || request.webModel) await verifyDispatchAccount();
+      // Checking the first chat can outlive the replacement's account snapshot.
+      if (stalled) await verifyDispatchAccount();
       if (stalled && Date.now() < sentAt + resendDecisionDelay) throw new Error("browser_timeout");
       sentHref = tab.url();
       checkAddress(sentHref, true);

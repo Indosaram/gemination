@@ -1083,14 +1083,19 @@ test.each([
   { scenario: "another mode is checked", change: { mode: carbon.id }, final: carbon.id },
   { scenario: "the checked mode is renamed", change: { label: "Neon Pro" }, final: neon.id },
   { scenario: "another thinking level is checked", change: { thinking: "Medium" }, final: neon.id },
-])("rejects a stale picker at dispatch when $scenario", async ({ change, final }) => {
-  const fixture = pickerPage({ webModel: { ...neon, thinking: "High" }, checkedMode: neon, level: "High" });
-  await pageScript.runInNewContext(fixture.state);
-  const page = fixture.state.gemination!;
-  expect(await page.prepare()).toBe(true);
-  fixture.changeSelection(change);
+])("rejects a stale picker after prompt preparation when $scenario", async ({ change, final }) => {
+  let filled = false;
+  const fixture = pickerPage({
+    webModel: { ...neon, thinking: "High" }, checkedMode: neon, level: "High",
+    onFill() { filled = true; },
+    onPickerOpen() {
+      if (!filled) return;
+      filled = false;
+      fixture.changeSelection(change);
+    },
+  });
 
-  await expect(page.submit(false)).rejects.toThrow("web_model_mismatch");
+  await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
   expect({ sends: fixture.trace.sends, closed: fixture.trace.closed }).toEqual({ sends: [], closed: ["tab-1 " + final] });
 });
 
@@ -1390,10 +1395,12 @@ async function runDriver(aside: string, prompt: string, allowResend = true, opti
 }
 
 test.each([
-  { stage: "first chat", target: "tab-1", navigations: 1, lateReply: false },
-  { stage: "replacement chat", target: "tab-2", navigations: 2, lateReply: false },
-  { stage: "replacement chat while the first reply starts", target: "tab-2", navigations: 2, lateReply: true },
-])("checks machine cooldown before Enter when it starts while filling the $stage", async ({ target, navigations, lateReply }) => {
+  { scenario: "filling the first chat", target: "tab-1", navigations: 1, lateReply: false },
+  { scenario: "filling the replacement chat", target: "tab-2", navigations: 2, lateReply: false },
+  { scenario: "filling the replacement chat as the first reply starts", target: "tab-2", navigations: 2, lateReply: true },
+  { scenario: "verifying the first chat's picker after fill", target: "tab-1", navigations: 1, lateReply: false, duringPicker: true },
+  { scenario: "verifying the replacement chat's picker after fill", target: "tab-2", navigations: 2, lateReply: false, duringPicker: true },
+])("checks machine cooldown before Enter when it starts while $scenario", async ({ target, navigations, lateReply, duringPicker }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   const cooldownPath = join(dir, "network");
   const tracePath = join(dir, "page-trace.json");
@@ -1408,13 +1415,20 @@ test.each([
       const neonLevels = ${JSON.stringify(neonLevels)};
       const evaluateInPage = ${evaluateInPage.toString()};
       const pickerPage = ${pickerPage.toString()};
+      let cooldownOnModeRead = false;
+      const startCooldown = () => {
+        cooldownOnModeRead = false;
+        writeFileSync(${JSON.stringify(cooldownPath)}, '{"until":"2099-12-31T23:59:59Z","code":"google_sorry"}');
+        if (${lateReply}) page.startFirst("first chat");
+      };
       const page = pickerPage({
         webModel: { ...neon, thinking: "High" }, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},
         onFill(tab) {
           if (tab !== ${JSON.stringify(target)}) return;
-          writeFileSync(${JSON.stringify(cooldownPath)}, '{"until":"2099-12-31T23:59:59Z","code":"google_sorry"}');
-          if (${lateReply}) page.startFirst("first chat");
+          if (${Boolean(duringPicker)}) cooldownOnModeRead = true;
+          else startCooldown();
         },
+        onModeRead() { if (cooldownOnModeRead) startCooldown(); },
       });
       const context = createContext(page.state);
       return async code => {
