@@ -370,14 +370,24 @@ async function putBack() {
 }
 
 async function resumeFirstChat() {
-  if (!stalled || !(await chatStarted(stalled.tab))) return false;
-  await closeTab(tab);
+  if (sentAt === undefined || !(await chatStarted(stalled?.tab ?? tab))) return false;
+  if (!stalled) return true;
+  const replacement = tab;
   ({ tab, models } = stalled);
   stalled = undefined;
+  try {
+    await closeTab(replacement);
+  } catch {
+    // Aside also closes its tabs when the driver disconnects.
+  }
   return true;
 }
 
-async function failSubmit(error) {
+function isIdentityFailure(error) {
+  return error instanceof Error && (error.message === "account_mismatch" || error.message === "google_sorry");
+}
+
+async function failSubmit(error, recoverFirst = false) {
   let failure = error;
   const owned = [tab, stalled?.tab];
   // A redirect during a DOM wait can look like a locator failure.
@@ -387,6 +397,16 @@ async function failSubmit(error) {
       checkGooglePage(chat.url());
     } catch (pageError) {
       if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
+    }
+  }
+  // Preparation cannot send a second prompt. Recover the original reply if
+  // the replacement failed locally after the original began answering.
+  if (recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
+    try {
+      if (stalled) checkAddress(tab.url(), true);
+      if (await resumeFirstChat()) return false;
+    } catch (recoveryError) {
+      if (isIdentityFailure(recoveryError)) failure = recoveryError;
     }
   }
   tab = stalled?.tab ?? tab;
@@ -408,7 +428,7 @@ globalThis.gemination = {
   // Keep the first chat open during replacement preparation and dispatch.
   async prepare() {
     try {
-      if (tab && await chatStarted(tab)) return false;
+      if (await resumeFirstChat()) return false;
       // The program's only navigation: a new tab at this account's chat root.
       const candidate = await openTab("https://gemini.google.com" + accountPath);
       navigations++;
@@ -429,7 +449,7 @@ globalThis.gemination = {
           await selectWebModel();
         } catch (error) {
           checkGooglePage(tab.url());
-          if (error instanceof Error && (error.message === "account_mismatch" || error.message === "google_sorry")) throw error;
+          if (isIdentityFailure(error)) throw error;
           throw new Error("web_model_mismatch");
         }
       } else if (request.listModels) {
@@ -443,7 +463,7 @@ globalThis.gemination = {
       await verifyAccount(true);
       return true;
     } catch (error) {
-      await failSubmit(error);
+      return failSubmit(error, true);
     }
   },
 

@@ -724,6 +724,7 @@ function pickerPage({
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
   allowResend = true, elapsedBeforePage = 0,
+  replacementHrefOnFill,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -737,6 +738,7 @@ function pickerPage({
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
   elapsedBeforePage?: number;
+  replacementHrefOnFill?: string;
 } = {}) {
   let now = elapsedBeforePage;
   let checked = checkedMode.id;
@@ -944,6 +946,7 @@ function pickerPage({
             if (fillError) throw new Error(fillError);
             trace.fills.push(open ? "menu open" : checked);
             if (afterFill) changeSelection(afterFill);
+            if (id === "tab-2" && replacementHrefOnFill) visibleHref = replacementHrefOnFill;
             onFill?.(id);
           },
           press: () => {
@@ -1191,6 +1194,38 @@ test.each([
   expect({ navigations: page.state.gemination!.navigations, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
     navigations, closed: navigations === 1 ? ["tab-1 " + hydrogen.id] : ["tab-2 " + hydrogen.id, "tab-1 " + hydrogen.id],
     sends: [neon.id], level: "Low",
+  });
+});
+
+test.each([
+  { scenario: "the replacement editor fails" },
+  { scenario: "Google blocks the replacement", replacementHrefOnFill: sorryPage, error: "google_sorry" },
+  { scenario: "the replacement shows another account", replacementHrefOnFill: "https://gemini.google.com/u/2/app", error: "account_mismatch" },
+])("handles a late first reply when $scenario during the fill", async ({ replacementHrefOnFill, error }) => {
+  const page = pickerPage({
+    webModel: { ...neon, thinking: "High" }, answers: [undefined],
+    replacementHrefOnFill,
+    onFill: tab => {
+      if (tab !== "tab-2") return;
+      page.startFirst("the first reply arrived");
+      throw new Error("replacement editor did not accept fill");
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+
+  if (error) {
+    await expect(submitPage(page.state)).rejects.toThrow(error);
+    expect({ frames: page.trace.frames, sends: page.trace.sends }).toEqual({ frames: ["GEMINATION_RESEND/1"], sends: [neon.id] });
+    return;
+  }
+
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+  expect({ frames: page.trace.frames, sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[neon.id] }).toEqual({
+    frames: ["GEMINATION_RESEND/1", listedReply("the first reply arrived", neon, neonLevels)],
+    sends: [neon.id], closed: ["tab-2 " + neon.id, "tab-1 " + hydrogen.id], level: "Low",
   });
 });
 
