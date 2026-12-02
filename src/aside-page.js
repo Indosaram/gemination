@@ -181,6 +181,13 @@ async function openLevels() {
   return { items, levels };
 }
 
+function readMode(node) {
+  return {
+    id: node.getAttribute("data-mode-id"),
+    label: (node.querySelector(".mode-title")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+  };
+}
+
 // Opens the picker, reads the checked mode ID and the listed modes in menu
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
@@ -195,10 +202,7 @@ async function readPicker(levelsOf = () => false) {
     id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout() });
     const items = tab.locator(modeItems);
     for (let i = 0, count = await items.count(); i < count; i++) {
-      listed.push(await items.nth(i).evaluate(node => ({
-        id: node.getAttribute("data-mode-id"),
-        label: (node.querySelector(".mode-title")?.textContent ?? "").replace(/\s+/g, " ").trim(),
-      })));
+      listed.push(await items.nth(i).evaluate(readMode));
     }
     if (levelsOf(id)) {
       try {
@@ -206,6 +210,10 @@ async function readPicker(levelsOf = () => false) {
       } catch {
         // The checked mode's levels stay unknown.
       }
+    }
+    const current = await checked.evaluate(readMode);
+    if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
+      throw new Error("web_model_mismatch");
     }
   } finally {
     await closePicker();

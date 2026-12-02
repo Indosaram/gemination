@@ -724,6 +724,7 @@ function pickerPage({
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
   onPickerOpen,
+  onModeRead,
   allowResend = true, elapsedBeforePage = 0,
   replacementHrefOnFill,
 }: {
@@ -736,6 +737,7 @@ function pickerPage({
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
   onPickerOpen?: (tab: string) => void;
+  onModeRead?: () => void;
   pickerChange?: PickerChange;
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
@@ -854,6 +856,11 @@ function pickerPage({
               if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
               return checked;
             },
+            evaluate: <T>(read: (node: unknown) => T) => {
+              const selected = pickerModes.find(mode => mode.id === checked);
+              if (!open || !selected) return timedOut("evaluate");
+              return read(item(selected));
+            },
             press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); closeMenu(); },
           };
         }
@@ -862,7 +869,10 @@ function pickerPage({
             count: () => open ? pickerModes.length : 0,
             nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => {
               const result = read(item(pickerModes[i]));
-              if (i === pickerModes.length - 1) changePicker("mode read");
+              if (i === pickerModes.length - 1) {
+                changePicker("mode read");
+                onModeRead?.();
+              }
               return result;
             } }),
           };
@@ -1043,6 +1053,22 @@ test.each([
 
   await expect(page.submit(false)).rejects.toThrow("web_model_mismatch");
   expect({ sends: fixture.trace.sends, closed: fixture.trace.closed }).toEqual({ sends: [], closed: ["tab-1 " + final] });
+});
+
+test.each([
+  { scenario: "the checked model changes", change: { mode: carbon.id }, final: carbon.id },
+  { scenario: "the checked model is renamed", change: { label: "Neon Pro" }, final: neon.id },
+])("sends nothing when $scenario during dispatch picker enumeration", async ({ change, final }) => {
+  let filled = false;
+  const fixture = pickerPage({
+    webModel: neon, checkedMode: neon,
+    onFill() { filled = true; },
+    onModeRead() { if (filled) fixture.changeSelection(change); },
+  });
+
+  await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
+  expect({ fills: fixture.trace.fills, sends: fixture.trace.sends, closed: fixture.trace.closed })
+    .toEqual({ fills: [neon.id], sends: [], closed: ["tab-1 " + final] });
 });
 
 test("sends nothing when the account changes during post-fill picker verification", async () => {
