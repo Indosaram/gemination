@@ -44,7 +44,8 @@ type FileReceiptRequest = Readonly<z.infer<typeof requestSchema>>;
 type FileReceiptRecord = Readonly<z.infer<typeof recordSchema>>;
 type FileReceiptLookup = {
   readonly path: string;
-  readonly afterSha256: string;
+  // null when the file is missing.
+  readonly afterSha256: string | null;
   readonly request: FileReceiptRequest;
 };
 // unfinished holds the pending record of an operation that stopped before
@@ -241,7 +242,8 @@ function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boole
 // pending record without a final record stopped before completing its
 // receipt, so a retry it explains is a duplicate however late it comes. If
 // the file holds neither its starting nor its intended bytes, the change
-// stopped partway, and the path stays refused until a later completed write.
+// stopped partway, and the path stays refused until a later completed write;
+// a missing file counts as neither when the change started from a file.
 export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceiptDuplicate | undefined {
   const now = Date.now();
   const finished = new Set<string>();

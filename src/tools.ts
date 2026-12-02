@@ -650,7 +650,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           const request = append
             ? { kind: "append", contentSha256: fingerprint.contentSha256 } as const
             : undefined;
-          const duplicate = request && beforeSha256 !== null
+          const duplicate = request
             ? findDuplicateFileReceipt(ctx.configDir, { path: target, afterSha256: beforeSha256, request })
             : undefined;
           const afterSha256 = duplicate?.receipt.afterSha256 ?? fingerprint.afterSha256;

@@ -372,6 +372,52 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test("file receipt refuses to recreate a file removed after an unfinished append", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+      rmSync(path);
+
+      const retry = await client.callTool(append);
+
+      expect(retry.isError).toBe(true);
+      expect(existsSync(path)).toBe(false);
+
+      await client.callTool({ name: "write_file", arguments: { path: "log.txt", content: "start\n" } });
+      const afterOverwrite = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("start\nentry\n");
+      expect(afterOverwrite).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt retries an unfinished append to a new file that is still missing", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      // The pending record started from a missing file, and the file is missing again.
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+      rmSync(path);
+
+      const retry = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+      expect(retry).toMatchObject({ receipt: { beforeSha256: null, changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
   test("file receipt allows an append that matches an older append after an overwrite", async () => {
     const path = join(workspaceDir, "log.txt");
     writeFileSync(path, "");
