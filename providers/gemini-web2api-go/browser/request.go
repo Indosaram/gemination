@@ -55,11 +55,14 @@ type responseFormat struct {
 }
 
 type submission struct {
-	model  string
-	prompt string
-	stream bool
-	tools  toolPolicy
-	effort string
+	model   string
+	prompt  string
+	stream  bool
+	tools   toolPolicy
+	effort  string
+	history []requestMessage
+	scope   continuationKey
+	results []map[string]any
 }
 
 func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiError) {
@@ -80,7 +83,11 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if problem := request.checkOptions(); problem != nil {
 		return submission{}, problem
 	}
-	messages, problem := parseMessages(request.Messages)
+	var history []requestMessage
+	if strictJSON(request.Messages, &history) != nil {
+		return submission{}, invalidRequest("Messages must be a non-empty array of chat messages.")
+	}
+	messages, problem := formatMessages(history)
 	if problem != nil {
 		return submission{}, problem
 	}
@@ -93,10 +100,20 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if strings.TrimSpace(prompt) == "" {
 		return submission{}, invalidRequest("Messages must contain text or tool calls.")
 	}
-	if len(prompt) > maxPromptBytes {
-		return submission{}, &apiError{http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "Formatted prompt exceeds the 96 KiB byte limit."}
+	s := submission{model: request.Model, prompt: prompt, stream: request.Stream, tools: tools, effort: request.ReasoningEffort}
+	if len(tools.allowed) > 0 {
+		if scope, ok := continuationScope(data); ok {
+			s.scope, s.history = scope, history
+			if start := completedToolResults(history); start > 0 {
+				s.results = messages[start:]
+			}
+		}
 	}
-	return submission{model: request.Model, prompt: prompt, stream: request.Stream, tools: tools, effort: request.ReasoningEffort}, nil
+	// Only a complete batch could replace the full prompt with a shorter one.
+	if len(s.results) == 0 && len(prompt) > maxPromptBytes {
+		return submission{}, promptTooLong
+	}
+	return s, nil
 }
 
 func (r chatRequest) checkOptions() *apiError {

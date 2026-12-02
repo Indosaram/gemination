@@ -44,6 +44,7 @@ export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
       case "GEMINATION_PROVIDER_ADMIN_TOKEN":
       case "GEMINATION_ASIDE_PROFILE":
       case "GEMINATION_GOOGLE_ACCOUNT":
+      case "GEMINATION_ASIDE_MODE_ID":
         delete env[name];
     }
   }

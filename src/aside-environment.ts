@@ -5,6 +5,7 @@ export const asideBinding = z.object({
   GEMINATION_ASIDE_BIN: z.string().refine(isAbsolute),
   GEMINATION_ASIDE_PROFILE: z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
   GEMINATION_GOOGLE_ACCOUNT: z.email().transform((email) => email.toLowerCase()),
+  GEMINATION_ASIDE_MODE_ID: z.string().regex(/^[a-f0-9]{16}$/).optional(),
 });
 
 const browserOsEnv = [

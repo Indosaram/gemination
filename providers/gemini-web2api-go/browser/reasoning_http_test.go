@@ -10,8 +10,8 @@ import (
 // thinkingModes list thinking levels as the picker labels them in English, in
 // Korean, in its older labels and not at all.
 var thinkingModes = []webMode{
-	{ID: "1111111111111111", Label: "Hydrogen", Thinking: []string{"낮음", "중간", "높음"}},
-	{ID: "2222222222222222", Label: "4 Neon", Thinking: []string{"Low", "Medium", "High"}},
+	{ID: "1111111111111111", Label: "Primary", Thinking: []string{"낮음", "중간", "높음"}},
+	{ID: "2222222222222222", Label: "4 Quick", Thinking: []string{"Low", "Medium", "High"}},
 	{ID: "3333333333333333", Label: "Carbon", Thinking: []string{" STANDARD ", "Extended"}},
 	{ID: "4444444444444444", Label: "Argon", Thinking: []string{}},
 	{ID: "5555555555555555", Label: "Krypton", Thinking: []string{"Extended"}},
@@ -51,12 +51,12 @@ func TestReasoningEffortSelectsAThinkingLevelTheModeShows(t *testing.T) {
 	g := startTestGateway(t, driverPlan{Reply: "Answer.", Models: thinkingModes})
 	response, body := g.chat(t, validChat)
 	readCompletion(t, response, body)
-	if ids := g.reasoningModels(t); ids != "gemini-web-hydrogen gemini-web-4-neon gemini-web-carbon" {
+	if ids := g.reasoningModels(t); ids != "gemini-web-primary gemini-web-4-quick gemini-web-carbon" {
 		t.Fatalf("reasoning models = %q", ids)
 	}
 	for _, request := range []struct{ model, effort string }{
-		{"gemini-web-4-neon", "high"}, {"gemini-web-4-neon", "low"}, {"gemini-web-hydrogen", "medium"},
-		{"gemini-web-hydrogen", "high"}, {"gemini-web-carbon", "medium"}, {"gemini-web-4-neon", "none"},
+		{"gemini-web-4-quick", "high"}, {"gemini-web-4-quick", "low"}, {"gemini-web-primary", "medium"},
+		{"gemini-web-primary", "high"}, {"gemini-web-carbon", "medium"}, {"gemini-web-4-quick", "none"},
 		{"gemini-web", "none"}, {"gemini-web-argon", ""}, {"gemini-web-xenon", "none"},
 	} {
 		response, body := g.chat(t, chatWithEffort(request.model, request.effort))
@@ -65,12 +65,12 @@ func TestReasoningEffortSelectsAThinkingLevelTheModeShows(t *testing.T) {
 		}
 	}
 	want := `{"listModels":true,"webModel":null}
-{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Neon","thinking":"High"}}
-{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Neon","thinking":"Low"}}
-{"listModels":false,"webModel":{"id":"1111111111111111","label":"Hydrogen","thinking":"중간"}}
-{"listModels":false,"webModel":{"id":"1111111111111111","label":"Hydrogen","thinking":"높음"}}
+{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Quick","thinking":"High"}}
+{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Quick","thinking":"Low"}}
+{"listModels":false,"webModel":{"id":"1111111111111111","label":"Primary","thinking":"중간"}}
+{"listModels":false,"webModel":{"id":"1111111111111111","label":"Primary","thinking":"높음"}}
 {"listModels":false,"webModel":{"id":"3333333333333333","label":"Carbon","thinking":" STANDARD "}}
-{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Neon"}}
+{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Quick"}}
 {"listModels":false,"webModel":null}
 {"listModels":false,"webModel":{"id":"4444444444444444","label":"Argon"}}
 {"listModels":false,"webModel":{"id":"6666666666666666","label":"Xenon"}}
@@ -90,9 +90,9 @@ func TestReasoningEffortsTheModeDoesNotShowAreRefusedBeforeSending(t *testing.T)
 		{chatWithEffort("gemini-web-argon", "low"), unavailable},
 		{chatWithEffort("gemini-web-krypton", "high"), unavailable},
 		{chatWithEffort("gemini-web-xenon", "medium"), unavailable},
-		{strings.TrimSuffix(chatWith("gemini-web-4-neon", false), "}") + `,"enable_thinking":true}`, unavailable},
-		{chatWithEffort("gemini-web-4-neon", "xhigh"), `reasoning_effort "xhigh" is not supported for this model; supported values are "low", "medium", "high".`},
-		{chatWithEffort("gemini-web-hydrogen", "minimal"), `reasoning_effort "minimal" is not supported for this model; supported values are "low", "medium", "high".`},
+		{strings.TrimSuffix(chatWith("gemini-web-4-quick", false), "}") + `,"enable_thinking":true}`, unavailable},
+		{chatWithEffort("gemini-web-4-quick", "xhigh"), `reasoning_effort "xhigh" is not supported for this model; supported values are "low", "medium", "high".`},
+		{chatWithEffort("gemini-web-primary", "minimal"), `reasoning_effort "minimal" is not supported for this model; supported values are "low", "medium", "high".`},
 		{chatWithEffort("gemini-web-carbon", "high"), `reasoning_effort "high" is not supported for this model; supported values are "medium".`},
 	} {
 		response, body := g.chat(t, test.body)
@@ -113,39 +113,39 @@ func TestReasoningEffortsTheModeDoesNotShowAreRefusedBeforeSending(t *testing.T)
 }
 
 func TestThinkingLevelsAreKeptUntilAReplyReadsThemAgain(t *testing.T) {
-	neon := webMode{ID: "2222222222222222", Label: "Neon", Thinking: []string{"Low", "High"}}
-	hydrogen := webMode{ID: "1111111111111111", Label: "Hydrogen"}
+	quick := webMode{ID: "2222222222222222", Label: "Quick", Thinking: []string{"Low", "High"}}
+	primary := webMode{ID: "1111111111111111", Label: "Primary"}
 	helium := webMode{ID: "3333333333333333", Label: "Helium", Thinking: []string{"Medium"}}
-	g := startTestGateway(t, driverPlan{Reply: "Answer.", Models: []webMode{hydrogen, neon, helium}})
+	g := startTestGateway(t, driverPlan{Reply: "Answer.", Models: []webMode{primary, quick, helium}})
 	response, body := g.chat(t, validChat)
 	readCompletion(t, response, body)
-	if ids := g.reasoningModels(t); ids != "gemini-web-neon gemini-web-helium" {
+	if ids := g.reasoningModels(t); ids != "gemini-web-quick gemini-web-helium" {
 		t.Fatalf("reasoning models = %q", ids)
 	}
 
-	// A reply that read only Hydrogen's levels keeps the other modes' levels.
+	// A reply that read only Primary's levels keeps the other modes' levels.
 	g.replan(t, driverPlan{Reply: "Answer.", Models: []webMode{
-		{ID: hydrogen.ID, Label: hydrogen.Label, Thinking: []string{"Low"}},
-		{ID: neon.ID, Label: neon.Label},
+		{ID: primary.ID, Label: primary.Label, Thinking: []string{"Low"}},
+		{ID: quick.ID, Label: quick.Label},
 		{ID: helium.ID, Label: helium.Label},
 	}})
 	response, body = g.chat(t, validChat)
 	readCompletion(t, response, body)
-	if ids := g.reasoningModels(t); ids != "gemini-web-hydrogen gemini-web-neon gemini-web-helium" {
+	if ids := g.reasoningModels(t); ids != "gemini-web-primary gemini-web-quick gemini-web-helium" {
 		t.Fatalf("reasoning models after a partial read = %q", ids)
 	}
-	response, body = g.chat(t, chatWithEffort("gemini-web-neon", "high"))
+	response, body = g.chat(t, chatWithEffort("gemini-web-quick", "high"))
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("kept levels = %d %s", response.StatusCode, body)
 	}
-	if runs := g.webModelRuns(t); !strings.HasSuffix(runs, `{"id":"2222222222222222","label":"Neon","thinking":"High"}}`+"\n") {
+	if runs := g.webModelRuns(t); !strings.HasSuffix(runs, `{"id":"2222222222222222","label":"Quick","thinking":"High"}}`+"\n") {
 		t.Fatalf("driver web model options = %q", runs)
 	}
 
 	// An empty reading, a changed label and a changed ID each clear levels.
 	g.replan(t, driverPlan{Reply: "Answer.", Models: []webMode{
-		{ID: hydrogen.ID, Label: hydrogen.Label, Thinking: []string{}},
-		{ID: neon.ID, Label: "Neon!"},
+		{ID: primary.ID, Label: primary.Label, Thinking: []string{}},
+		{ID: quick.ID, Label: "Quick!"},
 		{ID: "4444444444444444", Label: helium.Label},
 	}})
 	response, body = g.chat(t, validChat)
@@ -155,13 +155,13 @@ func TestThinkingLevelsAreKeptUntilAReplyReadsThemAgain(t *testing.T) {
 	}
 
 	// A mismatch forgets every level with the modes.
-	g.replan(t, driverPlan{Reply: "Answer.", Models: []webMode{neon}})
+	g.replan(t, driverPlan{Reply: "Answer.", Models: []webMode{quick}})
 	response, body = g.chat(t, validChat)
 	readCompletion(t, response, body)
 	g.replan(t, driverPlan{ExitCode: driverModelMismatchExit})
-	response, body = g.chat(t, chatWith("gemini-web-neon", false))
+	response, body = g.chat(t, chatWith("gemini-web-quick", false))
 	assertAPIError(t, response, body, http.StatusUnprocessableEntity, "web_model_mismatch")
-	g.replan(t, driverPlan{Reply: "Answer.", Models: []webMode{{ID: neon.ID, Label: neon.Label}}})
+	g.replan(t, driverPlan{Reply: "Answer.", Models: []webMode{{ID: quick.ID, Label: quick.Label}}})
 	response, body = g.chat(t, validChat)
 	readCompletion(t, response, body)
 	if ids := g.reasoningModels(t); ids != "" {

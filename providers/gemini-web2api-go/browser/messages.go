@@ -16,15 +16,14 @@ type requestMessage struct {
 	ToolCallID string         `json:"tool_call_id"`
 }
 
-func parseMessages(raw json.RawMessage) ([]map[string]any, *apiError) {
-	var messages []requestMessage
-	if strictJSON(raw, &messages) != nil || len(messages) == 0 {
+func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
+	if len(messages) == 0 {
 		return nil, invalidRequest("Messages must be a non-empty array of chat messages.")
 	}
 	formatted := make([]map[string]any, 0, len(messages))
 	pending := make(map[string]string)
 	hasInput := false
-	for _, message := range messages {
+	for i, message := range messages {
 		text, ok := textContent(message.Content)
 		if !ok || (message.Content == nil && (message.Role != "assistant" || len(message.ToolCalls) == 0)) {
 			return nil, invalidRequest("Message content must be text or text parts. Tool-calling assistants may omit it.")
@@ -62,6 +61,8 @@ func parseMessages(raw json.RawMessage) ([]map[string]any, *apiError) {
 		if message.Name != "" && message.Role != "tool" {
 			entry["content"] = message.Name + ": " + text
 		}
+		// Keep the client role, name and IDs for receipt identity, before the formatter folds them.
+		messages[i].Content = text
 		formatted = append(formatted, entry)
 	}
 	if !hasInput {

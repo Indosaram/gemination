@@ -44,7 +44,9 @@ type driverPlan struct {
 	// LastSendAgeMS is measured from the most recent send to the driver's reply.
 	LastSendAgeMS int64
 	// Models are the web modes the driver reports its picker listed.
-	Models []webMode
+	Models            []webMode
+	Conversation      *browserConversation
+	UntilParentCloses bool
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([^"]+)"`)
@@ -83,11 +85,13 @@ func runDriverFixture() int {
 		return 1
 	}
 	var input struct {
-		Prompt       string         `json:"prompt"`
-		AllowResend  *bool          `json:"allowResend"`
-		CooldownPath string         `json:"cooldownPath"`
-		WebModel     *webModeChoice `json:"webModel"`
-		ListModels   bool           `json:"listModels"`
+		Prompt              string               `json:"prompt"`
+		AllowResend         *bool                `json:"allowResend"`
+		CooldownPath        string               `json:"cooldownPath"`
+		WebModel            *webModeChoice       `json:"webModel"`
+		ListModels          bool                 `json:"listModels"`
+		IncludeConversation bool                 `json:"includeConversation"`
+		Continuation        *browserContinuation `json:"continuation"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil || strings.TrimSpace(input.Prompt) == "" || input.AllowResend == nil {
 		return 1
@@ -105,6 +109,10 @@ func runDriverFixture() int {
 	if err := os.WriteFile(scriptPath+".prompt", []byte(input.Prompt), 0o600); err != nil {
 		return 1
 	}
+	continuation, err := json.Marshal(input.Continuation)
+	if err != nil || os.WriteFile(scriptPath+".continuation", continuation, 0o600) != nil {
+		return 1
+	}
 	webModels, err := os.OpenFile(scriptPath+".web-model", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return 1
@@ -119,6 +127,15 @@ func runDriverFixture() int {
 	var plan driverPlan
 	if json.Unmarshal(data, &plan) != nil {
 		return 1
+	}
+	if plan.UntilParentCloses {
+		if os.WriteFile(scriptPath+".waiting-cancel", nil, 0o600) != nil {
+			return 1
+		}
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil || os.WriteFile(scriptPath+".cancel-cleaned", nil, 0o600) != nil {
+			return 1
+		}
+		return 0
 	}
 	if plan.GateURL != "" {
 		client := &http.Client{Timeout: 5 * time.Second}
@@ -147,6 +164,9 @@ func runDriverFixture() int {
 	reply := map[string]any{"text": plan.Reply, "sends": max(plan.Sends, 1), "lastSendAgeMs": plan.LastSendAgeMS}
 	if plan.Models != nil {
 		reply["models"] = plan.Models
+	}
+	if input.IncludeConversation && plan.Conversation != nil {
+		reply["conversation"] = plan.Conversation
 	}
 	if json.NewEncoder(os.Stdout).Encode(reply) != nil {
 		return 1

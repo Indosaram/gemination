@@ -13,6 +13,14 @@ func FormatPrompt(messages, tools []map[string]any, toolChoice any, nonce string
 	return buildPrompt(messages, tools, toolChoice, nonce)
 }
 
+// FormatContinuationPrompt sends only the verified call's results. The preceding
+// turn in the same browser conversation already supplied the tool definitions.
+func FormatContinuationPrompt(messages []map[string]any, toolChoice any, nonce string) string {
+	mode, forced := parseToolChoice(toolChoice)
+	results := buildPrompt(messages, nil, nil, "")
+	return results + "\n\n" + toolCallInstructions(mode, forced, nonce)
+}
+
 // ParseToolCalls returns the reply text without the tool calls bound to nonce.
 func ParseToolCalls(text, nonce string) (string, []ToolCall) {
 	return parseToolCalls(text, nonce)

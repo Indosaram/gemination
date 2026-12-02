@@ -23,10 +23,9 @@
 // it again after filling. A picker mismatch stops the send with
 // web_model_mismatch. When the request ends, the tab
 // puts the account's previous mode back unless the tab no longer shows this
-// account or the user checked another mode meanwhile. A plain request uses the
-// mode on screen and reads the picker only for request.listModels; a picker it
-// cannot read never stops it. The reply frame lists the modes the picker
-// showed in that submit.
+// account or the user checked another mode meanwhile. A configured default ID
+// is resolved to its picker label before using the same selection checks.
+// Continuations also preserve the preference from before opening the saved chat.
 //
 // A mode that offers thinking levels shows a thinking level row in the picker;
 // clicking it opens a submenu of levels with one selected. The reply frame
@@ -51,16 +50,42 @@ if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || match
   throw new Error("account_unavailable");
 }
 const accountPath = "/u/" + matches[0].accountId + "/app";
+const chatRoot = "https://gemini.google.com" + accountPath;
+const continuation = request.continuation;
+if (continuation && (!/^[A-Za-z0-9_-]{1,128}$/.test(continuation.id) ||
+    typeof continuation.id !== "string" || !Number.isInteger(continuation.turns) ||
+    continuation.turns < 1 || continuation.turns > 128 || !/^[a-f0-9]{64}$/.test(continuation.replyHash))) {
+  throw new Error("conversation_mismatch");
+}
+let savedHref;
+let preparedContinuation = false;
+let wanted = request.webModel;
+let cancelled = false;
+let cleanup;
+const closedTabs = new Set();
 let tab;
 let stalled;
 let navigations = 0;
 // The address the tab showed and the time when the latest prompt was sent.
 let sentHref;
 let sentAt;
-let canResend = request.allowResend === true;
+let canResend = !continuation && request.allowResend === true;
 // The modes listed for the current chat, and the mode and level to put back.
 let models;
 let restore;
+let changingPreference;
+let restoring;
+let savedPreference;
+
+function active() {
+  if (cancelled) throw new Error("browser_cancelled");
+}
+
+async function closeOwned(chat) {
+  if (!chat || closedTabs.has(chat)) return;
+  closedTabs.add(chat);
+  await closeTab(chat);
+}
 
 // Google answers unusual traffic from a network with its /sorry/ page instead
 // of Gemini. The program never interacts with that page: it throws
@@ -77,8 +102,9 @@ function checkAddress(href, freshChat) {
   checkGooglePage(href);
   const url = new URL(href);
   const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
-  const correctPath = url.pathname === chatRoot || (!freshChat && url.pathname.startsWith(chatRoot + "/"));
+  const correctPath = url.pathname === chatRoot || ((!freshChat || savedHref) && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
+  if (savedHref && href !== savedHref) throw new Error("conversation_mismatch");
 }
 
 async function chatStarted(chat) {
@@ -109,6 +135,7 @@ async function verifyDispatchAccount() {
   }));
   checkAddress(current.href, true);
   checkLabel(current.label);
+  return current.href;
 }
 
 function isTimeout(error) {
@@ -249,13 +276,14 @@ async function clickPickerOption(option, restoring, levelTarget) {
   checkAddress(current.href, !restoring);
   checkLabel(current.account);
   checkAddress(tab.url(), !restoring);
-  const expectedMode = restoring?.mode ?? (levelTarget === undefined ? undefined : request.webModel.id);
+  const expectedMode = restoring?.mode ?? (levelTarget === undefined ? undefined : wanted.id);
   if ((expectedMode !== undefined && current.mode !== expectedMode) ||
       (levelTarget !== undefined && current.target !== levelTarget) ||
       (restoring?.level && current.level !== restoring.level.selected)) {
     if (restoring) return false;
     throw new Error("web_model_mismatch");
   }
+  if (!restoring) active();
   await option.click({ timeout: pickerTimeout() });
   return true;
 }
@@ -308,7 +336,6 @@ function listsMode(picker, wanted) {
 }
 
 async function verifyWebModel() {
-  const wanted = request.webModel;
   let picker;
   try {
     picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined);
@@ -324,25 +351,37 @@ async function verifyWebModel() {
 // Returns only when the picker shows request.webModel checked under its label,
 // at its thinking level when it names one.
 async function selectWebModel() {
-  const wanted = request.webModel;
-  const levelsOf = id => id === wanted.id;
+  const id = wanted?.id ?? request.defaultModeId;
+  const levelsOf = checked => checked === id;
   let picker = await readPicker(levelsOf);
-  if (!listsMode(picker, wanted)) throw new Error("web_model_mismatch");
+  wanted ??= picker.listed.find(mode => mode.id === id);
+  if (!wanted || !listsMode(picker, wanted)) throw new Error("web_model_mismatch");
   if (picker.id !== wanted.id) {
     restore = { mode: { original: picker.id, selected: wanted.id } };
     await chooseMode(wanted.id);
     picker = await readPicker(levelsOf);
     if (picker.id !== wanted.id || !listsMode(picker, wanted)) throw new Error("web_model_mismatch");
+    restore.mode.applied = true;
+    if (savedPreference?.mode) {
+      if (restore.mode.original === savedPreference.mode.selected) restore.mode.original = savedPreference.mode.original;
+      savedPreference = undefined;
+    }
   }
   if (wanted.thinking !== undefined) {
     if (!picker.levels?.some(level => level.label === wanted.thinking)) throw new Error("web_model_mismatch");
     const original = selectedLevel(picker);
     if (original !== wanted.thinking) {
-      restore = { ...restore, level: { original, selected: wanted.thinking } };
+      restore = { ...restore, level: { mode: wanted.id, original, selected: wanted.thinking } };
       await chooseLevel(wanted.thinking);
       picker = await readPicker(levelsOf);
       if (picker.id !== wanted.id || !listsMode(picker, wanted) || selectedLevel(picker) !== wanted.thinking) {
         throw new Error("web_model_mismatch");
+      }
+      // Coalesce both changes to this one setting. A user can legitimately
+      // choose the intermediate saved-chat level while the request is running.
+      if (savedPreference?.level?.mode === wanted.id) {
+        if (original === savedPreference.level.selected) restore.level.original = savedPreference.level.original;
+        savedPreference = undefined;
       }
     }
   }
@@ -353,26 +392,170 @@ async function selectWebModel() {
 // once, in this tab. It touches the picker only while the tab shows this
 // account and the request's choice is still in place, and it never replaces
 // the request's own outcome.
-async function putBack() {
-  const pending = restore;
-  restore = undefined;
-  if (!pending) return;
-  actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
+function putBack() {
+  return restoring ??= restorePreferences();
+}
+
+async function restorePreferences() {
+  if (!cancelled) actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
   try {
-    await verifyAccount(false);
-    let picker = await readPicker(id => Boolean(pending.level) && id === request.webModel.id);
-    if (pending.level && picker.id === request.webModel.id && selectedLevel(picker) === pending.level.selected) {
-      await chooseLevel(pending.level.original, { mode: request.webModel.id, level: pending.level });
-      if (!pending.mode) return;
+    for (const pending of [restore, savedPreference]) {
+      if (!pending) continue;
       await verifyAccount(false);
-      picker = await readPicker();
-    }
-    if (pending.mode && picker.id === pending.mode.selected) {
-      await chooseMode(pending.mode.original, { mode: pending.mode.selected });
+      let picker = await readPicker(id => pending.level?.mode === id);
+      if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
+        await chooseLevel(pending.level.original, { mode: picker.id, level: pending.level });
+        if (!pending.mode) continue;
+        await verifyAccount(false);
+        picker = await readPicker();
+      }
+      if (pending.mode) {
+        if (picker.id === pending.mode.selected) {
+          if (picker.id !== pending.mode.original) await chooseMode(pending.mode.original, { mode: picker.id });
+        } else if (pending.mode.applied || picker.id !== pending.mode.original) break;
+      }
     }
   } catch {
-    // The request's outcome stands; the account keeps the request's choice.
+    // The request's outcome stands if the picker or account is no longer available.
   }
+}
+
+// Runs inside the tab. Legacy single blocks, history checks, and appended replies
+// all use precisely the same Markdown renderer.
+function inspectTurn(root, spec) {
+  // Recover fenced code as well as prose. Gemini renders fences as HTML and
+  // drops their labels. The gateway runs only a column-0 fence carrying the
+  // request nonce, so quoted and listed content keeps its markdown prefix.
+  // A list item continues at four spaces, so no fence inside it can open
+  // or close a top-level fence. Only a rendered code block may write a
+  // fence line: its lines carry a private marker while rendering, and any
+  // other line that would open or close a fence, such as backticks or
+  // tildes written in a paragraph, is escaped with a backslash.
+  const own = String.fromCharCode(1);
+  function prefixLines(text, first, rest) {
+    return text.split("\n").map((line, index) => (index ? rest : first) + line).join("\n");
+  }
+  function render(node) {
+    if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
+    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
+    if (node.matches("code-block,pre")) {
+      const pre = node.matches("pre") ? node : node.querySelector("pre");
+      if (pre) {
+        const code = pre.querySelector("code") || pre;
+        const content = (code.textContent || "").replaceAll(own, "");
+        const tag = [code, pre, node].flatMap(el => [el.getAttribute("data-language"),
+          ...Array.from(el.classList).filter(c => c.startsWith("language-")).map(c => c.slice(9))])
+          .find(value => value && /^[\w+#.-]{1,40}$/.test(value));
+        const fenceLength = Array.from(content.matchAll(/\x60+/g)).reduce((size, run) => Math.max(size, run[0].length + 1), 3);
+        const fence = String.fromCharCode(96).repeat(fenceLength);
+        return "\n\n" + prefixLines(fence + (tag || "") + "\n" + content.trimEnd() + "\n" + fence, own, own) + "\n\n";
+      }
+    }
+    const children = Array.from(node.childNodes, render).join("");
+    if (node.matches("br")) return "\n";
+    if (node.matches("li")) return "\n" + prefixLines(children.trim(), "- ", "    ");
+    if (node.matches("blockquote")) return "\n\n" + prefixLines(children.trim(), "> ", "> ") + "\n\n";
+    if (node.matches("td,th")) return children.trim() + "\t";
+    if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
+    if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href").replaceAll(own, "") + ")";
+    if (node.matches("p,div,section,tr,ul,ol,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
+    return children;
+  }
+
+  function renderBlock(root) {
+    return Array.from(root.childNodes, render).join("").trim().split("\n")
+      .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(\x60{3}|~{3})/, "$1\\$2"))
+      .join("\n").replaceAll(own, "");
+  }
+  const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  const identity = { href: location.href, label: account?.getAttribute("aria-label") };
+  if (!spec) return { ...identity, text: renderBlock(root) };
+  const email = identity.label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+  if (email?.toLowerCase() !== spec.email) return { ...identity, error: "account_mismatch" };
+  if (root.ownerDocument !== document || !root.isConnected || document.defaultView?.document !== document ||
+      (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
+  const responses = document.querySelectorAll("model-response");
+  const turns = responses.length;
+  if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
+  const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
+  const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
+  // This tab belongs to one request. Keep the authenticated text and editor in
+  // their own document so navigation or locator re-resolution loses the binding.
+  const binding = Symbol.for("gemination.verifiedTurn");
+  if (spec.action === "history") {
+    if (!previous) return { ...identity, error: "conversation_mismatch" };
+    return crypto.subtle.digest("SHA-256", new TextEncoder().encode(previous)).then(buffer => {
+      const hash = Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");
+      if (hash !== spec.replyHash) return { ...identity, error: "conversation_mismatch" };
+      document[binding] = { editor: root, previous, sent: false };
+      return identity;
+    });
+  }
+  const bound = document[binding];
+  if (spec.turns && (!bound || previous !== bound.previous || bound.sent !== (spec.action === "reply"))) {
+    return { ...identity, error: "conversation_mismatch" };
+  }
+  if (spec.action === "send") {
+    if (bound.editor !== root) return { ...identity, error: "conversation_mismatch" };
+    const buttons = document.querySelectorAll('[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])');
+    const button = buttons.length === 1 ? buttons[0] : undefined;
+    if (!button?.isConnected || button.ownerDocument !== document || button.closest('[aria-hidden="true"], [inert]') ||
+        !button.getClientRects().length || getComputedStyle(button).visibility !== "visible" ||
+        (root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n")) {
+      return { ...identity, error: "conversation_mismatch" };
+    }
+    // No await or live locator between this document's checks and its UI action.
+    if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
+    bound.sent = true;
+    button.click();
+    return identity;
+  }
+  return { ...identity, turns, text: read(responses[spec.turns]) };
+}
+
+async function inspectChat(action) {
+  const root = action === "reply" ? tab.locator("body") : tab.getByRole("textbox", { name: /Gemini/i });
+  const result = await beforeDeadline(() => root.evaluate(inspectTurn, {
+    action, href: savedHref ?? tab.url(), email: request.email, turns: continuation?.turns ?? 0,
+    replyHash: continuation?.replyHash, prompt: action === "send" ? request.prompt : undefined, deadline: replyDeadline,
+  }));
+  checkAddress(result.href, false);
+  checkLabel(result.label);
+  if (result.error) throw new Error(result.error);
+  return result;
+}
+
+// Loading a saved conversation can change the account's default even without a
+// model override. Observe both sides before checking history or filling the editor.
+async function openSavedChat() {
+  const original = await readPicker(() => true);
+  if (!original.levels) throw new Error("web_model_mismatch");
+  const root = new URL(await verifyDispatchAccount());
+  await closeOwned(tab);
+  active();
+  savedHref = root.origin + root.pathname + "/" + continuation.id;
+  tab = await openTab(savedHref);
+  navigations++;
+  await verifyAccount(false);
+  const opened = await readPicker(() => true);
+  if (opened.id !== original.id) {
+    savedPreference = { mode: { original: original.id, selected: opened.id, applied: true } };
+  } else if (selectedLevel(original) !== selectedLevel(opened)) {
+    if (!selectedLevel(opened) || !selectedLevel(original)) throw new Error("web_model_mismatch");
+    savedPreference = { level: { mode: opened.id, original: selectedLevel(original), selected: selectedLevel(opened) } };
+  }
+}
+
+async function cancelAndClose() {
+  try {
+    await changingPreference;
+  } catch {
+    // A failed picker change can still require restoration.
+  }
+  const chats = [tab, stalled?.tab];
+  tab = stalled?.tab ?? tab;
+  await putBack();
+  await Promise.allSettled(chats.map(closeOwned));
 }
 
 async function resumeFirstChat(verifyReplacement = false) {
@@ -383,7 +566,7 @@ async function resumeFirstChat(verifyReplacement = false) {
   ({ tab, models } = stalled);
   stalled = undefined;
   try {
-    await closeTab(replacement);
+    await closeOwned(replacement);
   } catch {
     // Aside also closes its tabs when the driver disconnects.
   }
@@ -408,7 +591,7 @@ async function failSubmit(error, recoverFirst = false) {
   }
   // Preparation cannot send a second prompt. Recover the original reply if
   // the replacement failed locally after the original began answering.
-  if (recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
+  if (!cancelled && !continuation && recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
     try {
       if (stalled) checkAddress(tab.url(), true);
       if (await resumeFirstChat(true)) return false;
@@ -421,7 +604,7 @@ async function failSubmit(error, recoverFirst = false) {
   for (const chat of owned) {
     if (!chat) continue;
     try {
-      await closeTab(chat);
+      await closeOwned(chat);
     } catch {
       // Preserve the submit failure if either tab is already gone.
     }
@@ -431,29 +614,50 @@ async function failSubmit(error, recoverFirst = false) {
 
 globalThis.gemination = {
   get navigations() { return navigations; },
+  cancel() {
+    cancelled = true;
+    if (!cleanup) {
+      actionDeadline = Date.now() + restorationBudget;
+      let timer;
+      cleanup = Promise.race([cancelAndClose(), new Promise(resolve => { timer = setTimeout(resolve, restorationBudget); })])
+        .finally(() => clearTimeout(timer));
+    }
+    return cleanup;
+  },
 
   // Keep the first chat open during replacement preparation and dispatch.
   async prepare() {
     try {
+      active();
+      if (continuation && navigations) throw new Error("conversation_mismatch");
       if (await resumeFirstChat()) return false;
-      // The program's only navigation: a new tab at this account's chat root.
-      const candidate = await openTab("https://gemini.google.com" + accountPath);
+      const candidate = await openTab(chatRoot);
       navigations++;
       if (tab) stalled = { tab, models };
       tab = candidate;
+      active();
       if (stalled) {
         checkGooglePage(tab.url());
         if (await resumeFirstChat()) return false;
       }
       await snapshot(tab, { interactive: true });
       await verifyAccount(true);
+      if (continuation) {
+        await (changingPreference = openSavedChat());
+        active();
+      }
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
       await beforeDeadline(timeout => editor.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
-      if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+      if (continuation) {
+        const previous = tab.locator("model-response").nth(continuation.turns - 1);
+        await beforeDeadline(timeout => previous.locator("message-actions copy-button button").waitFor({ state: "visible", timeout }));
+        await inspectChat("history");
+      } else if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
       models = undefined;
-      if (request.webModel) {
+      if (wanted || request.defaultModeId) {
         try {
-          await selectWebModel();
+          active();
+          await (changingPreference = selectWebModel());
         } catch (error) {
           checkGooglePage(tab.url());
           if (isIdentityFailure(error)) throw error;
@@ -466,12 +670,14 @@ globalThis.gemination = {
           // A plain request sends with the mode on screen and lists no modes.
         }
       }
+      active();
       await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
       await verifyAccount(true);
-      if (request.webModel) {
+      if (wanted) {
         await verifyDispatchAccount();
         await verifyWebModel();
       }
+      if (continuation) preparedContinuation = true;
       return true;
     } catch (error) {
       return failSubmit(error, true);
@@ -480,6 +686,9 @@ globalThis.gemination = {
 
   async submit(cooldown) {
     try {
+      active();
+      if (continuation && !preparedContinuation) throw new Error("conversation_mismatch");
+      preparedContinuation = false;
       if (!cooldown) await verifyDispatchAccount();
       if (stalled && await resumeFirstChat(true)) return false;
       if (cooldown) throw new Error("google_sorry_cooldown");
@@ -495,7 +704,9 @@ globalThis.gemination = {
     try {
       // On a resend, Enter must leave the full reply margin even if the editor waits.
       const sendDeadline = stalled ? replyDeadline - resendSendMargin : replyDeadline;
-      await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
+      active();
+      if (continuation) await inspectChat("send");
+      else await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
       sentAt = Date.now();
       return true;
     } catch (error) {
@@ -509,13 +720,15 @@ globalThis.gemination = {
     let resend = false;
     let failed = false;
     try {
+      active();
       if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
       if (stalled) {
-        await closeTab(stalled.tab);
+        await closeOwned(stalled.tab);
         stalled = undefined;
       }
       // Use the response toolbar and the composer's generation state before reading the answer.
-      const completed = tab.locator("model-response message-actions copy-button button");
+      const toolbar = "message-actions copy-button button";
+      const completed = continuation ? tab.locator("model-response").nth(continuation.turns).locator(toolbar) : tab.locator("model-response " + toolbar);
       const decideAt = sentAt + resendDecisionDelay;
       if (canResend && replyDeadline - decideAt >= resendDecisionMargin) {
         let started = true;
@@ -538,6 +751,18 @@ globalThis.gemination = {
       const stop = tab.getByRole("button", { name: stopButton });
       await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }));
       await verifyAccount(false);
+      active();
+      if (continuation || request.includeConversation) {
+        const result = await inspectChat("reply");
+        if (!result.text) throw new Error("empty_response");
+        const url = new URL(result.href);
+        const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
+        const suffix = url.pathname.slice(root.length + 1);
+        const id = !url.search && !url.hash && url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
+        const conversation = request.includeConversation && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
+        console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation }));
+        return;
+      }
       const responses = tab.locator("model-response");
       if (await responses.count() !== 1) throw new Error("ambiguous_response");
       const answer = tab.locator("model-response message-content .markdown");
@@ -547,52 +772,7 @@ globalThis.gemination = {
         // Each block is read with the address and the account link of the same
         // document, so a navigation after verifyAccount cannot hand over
         // another account's reply.
-        const block = await answer.nth(i).evaluate(root => {
-          // Recover fenced code as well as prose. Gemini renders fences as HTML and
-          // drops their labels. The gateway runs only a column-0 fence carrying the
-          // request nonce, so quoted and listed content keeps its markdown prefix.
-          // A list item continues at four spaces, so no fence inside it can open
-          // or close a top-level fence. Only a rendered code block may write a
-          // fence line: its lines carry a private marker while rendering, and any
-          // other line that would open or close a fence, such as backticks or
-          // tildes written in a paragraph, is escaped with a backslash.
-          const own = String.fromCharCode(1);
-          function prefixLines(text, first, rest) {
-            return text.split("\n").map((line, index) => (index ? rest : first) + line).join("\n");
-          }
-          function render(node) {
-            if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
-            if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
-            if (node.matches("code-block,pre")) {
-              const pre = node.matches("pre") ? node : node.querySelector("pre");
-              if (pre) {
-                const code = pre.querySelector("code") || pre;
-                const content = (code.textContent || "").replaceAll(own, "");
-                const tag = [code, pre, node].flatMap(el => [el.getAttribute("data-language"),
-                  ...Array.from(el.classList).filter(c => c.startsWith("language-")).map(c => c.slice(9))])
-                  .find(value => value && /^[\w+#.-]{1,40}$/.test(value));
-                const fenceLength = Array.from(content.matchAll(/\x60+/g)).reduce((size, run) => Math.max(size, run[0].length + 1), 3);
-                const fence = String.fromCharCode(96).repeat(fenceLength);
-                return "\n\n" + prefixLines(fence + (tag || "") + "\n" + content.trimEnd() + "\n" + fence, own, own) + "\n\n";
-              }
-            }
-            const children = Array.from(node.childNodes, render).join("");
-            if (node.matches("br")) return "\n";
-            if (node.matches("li")) return "\n" + prefixLines(children.trim(), "- ", "    ");
-            if (node.matches("blockquote")) return "\n\n" + prefixLines(children.trim(), "> ", "> ") + "\n\n";
-            if (node.matches("td,th")) return children.trim() + "\t";
-            if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
-            if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href").replaceAll(own, "") + ")";
-            if (node.matches("p,div,section,tr,ul,ol,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
-            return children;
-          }
-          const text = Array.from(root.childNodes, render).join("").trim().split("\n")
-            .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(\x60{3}|~{3})/, "$1\\$2"))
-            .join("\n").replaceAll(own, "");
-          // The function runs in the page, so it repeats verifyAccount's selector.
-          const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-          return { href: location.href, label: account?.getAttribute("aria-label"), text };
-        });
+        const block = await answer.nth(i).evaluate(inspectTurn);
         checkAddress(block.href, false);
         checkLabel(block.label);
         if (block.text) parts.push(block.text);
@@ -606,7 +786,7 @@ globalThis.gemination = {
       if (!resend) {
         await putBack();
         try {
-          await closeTab(tab);
+          await closeOwned(tab);
         } catch (error) {
           if (!failed) throw error;
         }

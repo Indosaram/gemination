@@ -8,8 +8,8 @@ import (
 )
 
 var pickerModes = []webMode{
-	{ID: "1111111111111111", Label: "Hydrogen"},
-	{ID: "2222222222222222", Label: "4 Neon"},
+	{ID: "1111111111111111", Label: "Primary"},
+	{ID: "2222222222222222", Label: "4 Quick"},
 	{ID: "3333333333333333", Label: "Carbon (preview)"},
 }
 
@@ -45,22 +45,22 @@ func TestWebModelsAreListedAfterTheFirstReplyAndSelectedByID(t *testing.T) {
 	if ids := g.modelIDs(t); ids != "gemini-web" {
 		t.Fatalf("models before any reply = %q", ids)
 	}
-	response, body := g.chat(t, chatWith("gemini-web-hydrogen", false))
+	response, body := g.chat(t, chatWith("gemini-web-primary", false))
 	assertAPIError(t, response, body, http.StatusNotFound, "model_not_found")
 	g.assertNoDriver(t)
 
 	response, body = g.chat(t, validChat)
 	readCompletion(t, response, body)
-	if ids := g.modelIDs(t); ids != "gemini-web gemini-web-hydrogen gemini-web-4-neon gemini-web-carbon-preview" {
+	if ids := g.modelIDs(t); ids != "gemini-web gemini-web-primary gemini-web-4-quick gemini-web-carbon-preview" {
 		t.Fatalf("models after a reply = %q", ids)
 	}
 
-	response, body = g.chat(t, chatWith("gemini-web-4-neon", false))
+	response, body = g.chat(t, chatWith("gemini-web-4-quick", false))
 	var completion struct {
 		Model   string           `json:"model"`
 		Choices []responseChoice `json:"choices"`
 	}
-	if err := json.Unmarshal(body, &completion); err != nil || response.StatusCode != http.StatusOK || completion.Model != "gemini-web-4-neon" ||
+	if err := json.Unmarshal(body, &completion); err != nil || response.StatusCode != http.StatusOK || completion.Model != "gemini-web-4-quick" ||
 		len(completion.Choices) != 1 || completion.Choices[0].Message.Content == nil || *completion.Choices[0].Message.Content != "Answer." {
 		t.Fatalf("completion = %d %s, error = %v", response.StatusCode, body, err)
 	}
@@ -78,7 +78,7 @@ func TestWebModelsAreListedAfterTheFirstReplyAndSelectedByID(t *testing.T) {
 	}
 
 	want := `{"listModels":true,"webModel":null}
-{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Neon"}}
+{"listModels":false,"webModel":{"id":"2222222222222222","label":"4 Quick"}}
 {"listModels":false,"webModel":{"id":"3333333333333333","label":"Carbon (preview)"}}
 `
 	if runs := g.webModelRuns(t); runs != want {
@@ -88,8 +88,8 @@ func TestWebModelsAreListedAfterTheFirstReplyAndSelectedByID(t *testing.T) {
 
 func TestWebModelLabelsWithoutAUniqueIDAreNotListed(t *testing.T) {
 	g := startTestGateway(t, driverPlan{Reply: "Answer.", Models: []webMode{
-		{ID: "1111111111111111", Label: "Neon"},
-		{ID: "2222222222222222", Label: "neon!"},
+		{ID: "1111111111111111", Label: "Quick"},
+		{ID: "2222222222222222", Label: "quick!"},
 		{ID: "3333333333333333", Label: "Carbon"},
 		{ID: "4444444444444444", Label: "—"},
 	}})
@@ -98,7 +98,7 @@ func TestWebModelLabelsWithoutAUniqueIDAreNotListed(t *testing.T) {
 	if ids := g.modelIDs(t); ids != "gemini-web gemini-web-carbon" {
 		t.Fatalf("models = %q", ids)
 	}
-	response, body = g.chat(t, chatWith("gemini-web-neon", false))
+	response, body = g.chat(t, chatWith("gemini-web-quick", false))
 	assertAPIError(t, response, body, http.StatusNotFound, "model_not_found")
 	if runs := g.runs(t); runs != 1 {
 		t.Fatalf("driver runs = %d", runs)
@@ -111,7 +111,7 @@ func TestWebModelMismatchRefusesRetryAndListsModesAgain(t *testing.T) {
 	readCompletion(t, response, body)
 
 	g.replan(t, driverPlan{ExitCode: driverModelMismatchExit})
-	response, body = g.chat(t, chatWith("gemini-web-hydrogen", false))
+	response, body = g.chat(t, chatWith("gemini-web-primary", false))
 	assertAPIError(t, response, body, http.StatusUnprocessableEntity, "web_model_mismatch")
 	assertRetryHeaders(t, response, "", "false")
 	// The listed modes may be stale, so none is offered until a reply lists them again.
@@ -122,7 +122,7 @@ func TestWebModelMismatchRefusesRetryAndListsModesAgain(t *testing.T) {
 	g.replan(t, driverPlan{Reply: "Answer.", Models: pickerModes[:1]})
 	response, body = g.chat(t, validChat)
 	readCompletion(t, response, body)
-	if ids := g.modelIDs(t); ids != "gemini-web gemini-web-hydrogen" {
+	if ids := g.modelIDs(t); ids != "gemini-web gemini-web-primary" {
 		t.Fatalf("models after listing again = %q", ids)
 	}
 	if runs := g.webModelRuns(t); !strings.HasSuffix(runs, "\n"+`{"listModels":true,"webModel":null}`+"\n") {

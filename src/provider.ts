@@ -21,6 +21,7 @@ const gatewaySettingsEnv = [
 type BrowserBinding = {
   readonly GEMINATION_ASIDE_PROFILE: string;
   readonly GEMINATION_GOOGLE_ACCOUNT: string;
+  readonly GEMINATION_ASIDE_MODE_ID?: string;
 };
 
 interface ProviderOptions {
@@ -55,7 +56,13 @@ function readBrowserBinding(): BrowserBinding | undefined {
   if (!profileResult.success) throw new ProviderError("GEMINATION_ASIDE_PROFILE must be a valid Aside profile ID.");
   const accountResult = asideBinding.shape.GEMINATION_GOOGLE_ACCOUNT.safeParse(account);
   if (!accountResult.success) throw new ProviderError("GEMINATION_GOOGLE_ACCOUNT must be the account email address.");
-  return { GEMINATION_ASIDE_PROFILE: profileResult.data, GEMINATION_GOOGLE_ACCOUNT: accountResult.data };
+  const mode = asideBinding.shape.GEMINATION_ASIDE_MODE_ID.safeParse(process.env.GEMINATION_ASIDE_MODE_ID);
+  if (!mode.success) throw new ProviderError("GEMINATION_ASIDE_MODE_ID must be a Gemini menu mode ID.");
+  return {
+    GEMINATION_ASIDE_PROFILE: profileResult.data,
+    GEMINATION_GOOGLE_ACCOUNT: accountResult.data,
+    ...(mode.data === undefined ? {} : { GEMINATION_ASIDE_MODE_ID: mode.data }),
+  };
 }
 
 function browserGatewayIsExecutable(path: string): boolean {

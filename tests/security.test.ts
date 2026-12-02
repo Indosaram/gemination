@@ -30,6 +30,7 @@ test("keeps model gateway credentials and account settings out of workspace proc
     GEMINATION_PROVIDER_ADMIN_TOKEN: "gateway-test-admin",
     GEMINATION_ASIDE_PROFILE: "fixture-profile",
     GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
+    GEMINATION_ASIDE_MODE_ID: "1111111111111111",
   } as const;
   const entries = Object.entries(settings);
   const previous = entries.map(([name]) => process.env[name]);

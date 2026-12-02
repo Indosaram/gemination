@@ -76,28 +76,7 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		}
 		if len(defs) > 0 {
 			defsJSON, _ := json.MarshalIndent(defs, "", "  ")
-			rule := "Only call tools when needed."
-			switch {
-			case forced != "":
-				rule = fmt.Sprintf(
-					"You MUST call the tool %q. Reply with the tool call block and nothing "+
-						"else — do not answer the question yourself, even if you know the answer.",
-					forced)
-			case mode == "required":
-				rule = "You MUST call one of the tools above. Reply with the tool call block " +
-					"and nothing else — do not answer the question yourself, even if you " +
-					"know the answer."
-			}
-			parts = append(parts, fmt.Sprintf(
-				"[System instruction]: You have access to tools. To call a tool, reply with a fenced "+
-					"code block that starts at the beginning of a line and whose whole body is one JSON "+
-					"object with exactly the keys nonce, name and arguments:\n"+
-					"```tool_call\n{\"nonce\": %q, \"name\": \"<tool name>\", \"arguments\": {...}}\n```\n"+
-					"The nonce %q marks a real call in this turn. A block without it, a block inside a "+
-					"quote or list, and arguments that do not match the tool's parameters never run.\n"+
-					"%s\n\n"+
-					"Available tools:\n%s", nonce, nonce, rule, string(defsJSON),
-			))
+			parts = append(parts, toolCallInstructions(mode, forced, nonce)+"\n\nAvailable tools:\n"+string(defsJSON))
 			toolsInjected = true
 		}
 	}
@@ -172,6 +151,22 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		}
 	}
 	return strings.Join(nonEmpty, "\n\n")
+}
+
+func toolCallInstructions(mode, forced, nonce string) string {
+	rule := "Only call tools when needed."
+	switch {
+	case forced != "":
+		rule = fmt.Sprintf("You MUST call the tool %q. Reply with the tool call block and nothing else — do not answer the question yourself, even if you know the answer.", forced)
+	case mode == "required":
+		rule = "You MUST call one of the available tools. Reply with the tool call block and nothing else — do not answer the question yourself, even if you know the answer."
+	}
+	return fmt.Sprintf("[System instruction]: You have access to tools. To call a tool, reply with a fenced "+
+		"code block that starts at the beginning of a line and whose whole body is one JSON "+
+		"object with exactly the keys nonce, name and arguments:\n"+
+		"```tool_call\n{\"nonce\": %q, \"name\": \"<tool name>\", \"arguments\": {...}}\n```\n"+
+		"The nonce %q marks a real call in this turn. A block without it, a block inside a "+
+		"quote or list, and arguments that do not match the tool's parameters never run.\n%s", nonce, nonce, rule)
 }
 
 func contentToString(content interface{}) string {
@@ -358,7 +353,7 @@ func nonceCall(body, nonce string) *ToolCall {
 		return nil
 	}
 	return &ToolCall{
-		ID:       "call_" + randHex(8),
+		ID:       "call_" + randHex(32),
 		Type:     "function",
 		Function: ToolCallFunction{Name: name, Arguments: args},
 	}

@@ -27,6 +27,15 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Test browser gateway
+        working-directory: providers/gemini-web2api-go/browser
+        run: go test ./...
+
       - name: Build rotation sidecar
         run: cargo build --locked --release --manifest-path crates/rotation-core/Cargo.toml --bin rotation-core
 

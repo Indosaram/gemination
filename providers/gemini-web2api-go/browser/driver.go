@@ -10,17 +10,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
 
 const (
-	browserTimeout    = 2 * time.Minute
-	driverGracePeriod = 5 * time.Second
-	maxDriverOutput   = 1 << 20
+	browserTimeout       = 2 * time.Minute
+	driverGracePeriod    = 10 * time.Second
+	maxConversationTurns = 128
+	maxDriverOutput      = 1 << 20
 	// driverTimeoutExit is the driver's exit status when Gemini did not finish
 	// replying within the driver's own deadline.
 	driverTimeoutExit = 124
@@ -31,7 +30,8 @@ const (
 	driverNetworkCooldownExit = 76
 	// driverModelMismatchExit is the driver's exit status when the page could
 	// not check the requested web mode and sent nothing.
-	driverModelMismatchExit = 65
+	driverModelMismatchExit        = 65
+	driverConversationMismatchExit = 66
 )
 
 var inheritedDriverEnv = [...]string{
@@ -43,9 +43,10 @@ var inheritedDriverEnv = [...]string{
 }
 
 type browserDriver struct {
-	bunPath    string
-	scriptPath string
-	env        []string
+	bunPath     string
+	accountLock string
+	scriptPath  string
+	env         []string
 }
 
 func driverFromEnv() (browserDriver, error) {
@@ -72,22 +73,35 @@ func driverFromEnv() (browserDriver, error) {
 		"GEMINATION_ASIDE_BIN=" + asidePath,
 		"GEMINATION_ASIDE_PROFILE=" + profile,
 		"GEMINATION_GOOGLE_ACCOUNT=" + account,
+		"GEMINATION_DRIVER_CONTROL=stdin",
+	}
+	if mode := os.Getenv("GEMINATION_ASIDE_MODE_ID"); mode != "" {
+		if !webModeID.MatchString(mode) {
+			return browserDriver{}, errors.New("invalid GEMINATION_ASIDE_MODE_ID")
+		}
+		env = append(env, "GEMINATION_ASIDE_MODE_ID="+mode)
 	}
 	for _, key := range inheritedDriverEnv {
 		if value, exists := os.LookupEnv(key); exists {
 			env = append(env, key+"="+value)
 		}
 	}
-	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env}, nil
+	lock, err := browserAccountLockPath(account)
+	if err != nil {
+		return browserDriver{}, err
+	}
+	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env, accountLock: lock}, nil
 }
 
 var (
-	errDriverOutputLimit     = errors.New("browser driver output exceeded its limit")
-	errDriverReply           = errors.New("invalid browser driver reply")
-	errDriverTimeout         = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
-	errDriverNetworkCooldown = errors.New("browser resend blocked by network cooldown")
-	errDriverSorry           = errors.New("google showed its unusual-traffic page")
-	errDriverModelMismatch   = errors.New("the browser could not check the requested web model")
+	errDriverOutputLimit          = errors.New("browser driver output exceeded its limit")
+	errDriverReply                = errors.New("invalid browser driver reply")
+	errDriverTimeout              = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
+	errDriverNetworkCooldown      = errors.New("browser resend blocked by network cooldown")
+	errDriverSorry                = errors.New("google showed its unusual-traffic page")
+	errDriverModelMismatch        = errors.New("the browser could not check the requested web model")
+	errDriverConversationMismatch = errors.New("the saved browser conversation changed")
+	errDriverBusy                 = errors.New("the account is processing another request")
 )
 
 // webMode is a Gemini web mode as the account's model picker lists it. Thinking
@@ -108,6 +122,17 @@ type webModeChoice struct {
 }
 
 var webModeID = regexp.MustCompile(`^[a-f0-9]{16}$`)
+var savedConversationID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+type browserConversation struct {
+	ID    string `json:"id"`
+	Turns int    `json:"turns"`
+}
+
+type browserContinuation struct {
+	browserConversation
+	ReplyHash string `json:"replyHash"`
+}
 
 type driverOutput struct {
 	buffer   bytes.Buffer
@@ -128,10 +153,11 @@ func (out *driverOutput) Write(data []byte) (int, error) {
 // the prompt to Gemini: 2 when it resent the prompt in a new chat. models are
 // the modes the picker listed, when the page read it.
 type driverReply struct {
-	text        string
-	sends       int
-	lastSendAge time.Duration
-	models      []webMode
+	text         string
+	sends        int
+	lastSendAge  time.Duration
+	models       []webMode
+	conversation *browserConversation
 }
 
 // driverInput is one browser request. AllowResend lets the driver send the
@@ -139,12 +165,14 @@ type driverReply struct {
 // WebModel is the mode to check before sending; without it the page sends with
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
-	Prompt            string         `json:"prompt"`
-	AllowResend       bool           `json:"allowResend"`
-	MinSendIntervalMS int64          `json:"minSendIntervalMs"`
-	CooldownPath      string         `json:"cooldownPath"`
-	WebModel          *webModeChoice `json:"webModel,omitempty"`
-	ListModels        bool           `json:"listModels,omitempty"`
+	Prompt              string               `json:"prompt"`
+	AllowResend         bool                 `json:"allowResend"`
+	MinSendIntervalMS   int64                `json:"minSendIntervalMs"`
+	CooldownPath        string               `json:"cooldownPath"`
+	WebModel            *webModeChoice       `json:"webModel,omitempty"`
+	ListModels          bool                 `json:"listModels,omitempty"`
+	IncludeConversation bool                 `json:"includeConversation,omitempty"`
+	Continuation        *browserContinuation `json:"continuation,omitempty"`
 }
 
 // run sends one request through the browser driver.
@@ -159,14 +187,26 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 	output := driverOutput{cancel: cancel}
 	cmd := exec.CommandContext(childCtx, d.bunPath, "run", "--no-env-file", d.scriptPath)
 	cmd.Env = d.env
-	cmd.Stdin = bytes.NewReader(input)
 	cmd.Stdout = &output
 	// Leave stderr connected to the null device. The driver may print browser data.
 	cmd.WaitDelay = driverGracePeriod
-	if runtime.GOOS != "windows" {
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	// One JSON line carries the request. Closing the pipe asks Bun to restore
+	// the picker and release its tab, including on Windows. WaitDelay bounds
+	// an unresponsive child after cancellation.
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return driverReply{}, err
 	}
-	err = cmd.Run()
+	defer stdin.Close()
+	cmd.Cancel = stdin.Close
+	if err := cmd.Start(); err != nil {
+		return driverReply{}, err
+	}
+	_, writeErr := stdin.Write(append(input, '\n'))
+	if writeErr != nil {
+		stdin.Close()
+	}
+	err = cmd.Wait()
 	var exit *exec.ExitError
 	switch {
 	case output.overflow:
@@ -181,21 +221,39 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 		return driverReply{}, errDriverNetworkCooldown
 	case errors.As(err, &exit) && exit.ExitCode() == driverModelMismatchExit:
 		return driverReply{}, errDriverModelMismatch
+	case errors.As(err, &exit) && exit.ExitCode() == driverConversationMismatchExit:
+		return driverReply{}, errDriverConversationMismatch
 	case err != nil:
 		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
+	case writeErr != nil:
+		return driverReply{}, writeErr
 	}
 
 	var reply struct {
-		Text          *string   `json:"text"`
-		Sends         int       `json:"sends"`
-		LastSendAgeMS *int64    `json:"lastSendAgeMs"`
-		Models        []webMode `json:"models"`
+		Text          *string              `json:"text"`
+		Sends         int                  `json:"sends"`
+		LastSendAgeMS *int64               `json:"lastSendAgeMs"`
+		Models        []webMode            `json:"models"`
+		Conversation  *browserConversation `json:"conversation"`
 	}
 	data := output.buffer.Bytes()
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
 		reply.Sends < 1 || reply.Sends > 2 || reply.LastSendAgeMS == nil || *reply.LastSendAgeMS < 0 ||
 		*reply.LastSendAgeMS > browserTimeout.Milliseconds() || (reply.Models != nil && len(reply.Models) == 0) {
 		return driverReply{}, errDriverReply
+	}
+	if c := reply.Conversation; c != nil {
+		if !request.IncludeConversation && request.Continuation == nil ||
+			!savedConversationID.MatchString(c.ID) || c.Turns < 1 || c.Turns > maxConversationTurns ||
+			(request.Continuation == nil && c.Turns != 1) {
+			return driverReply{}, errDriverReply
+		}
+	}
+	if prior := request.Continuation; prior != nil {
+		c := reply.Conversation
+		if reply.Sends != 1 || c == nil || c.ID != prior.ID || c.Turns != prior.Turns+1 {
+			return driverReply{}, errDriverConversationMismatch
+		}
 	}
 	for _, mode := range reply.Models {
 		if !webModeID.MatchString(mode.ID) || strings.TrimSpace(mode.Label) == "" {
@@ -207,5 +265,5 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 			}
 		}
 	}
-	return driverReply{text: *reply.Text, sends: reply.Sends, lastSendAge: time.Duration(*reply.LastSendAgeMS) * time.Millisecond, models: reply.Models}, nil
+	return driverReply{text: *reply.Text, sends: reply.Sends, lastSendAge: time.Duration(*reply.LastSendAgeMS) * time.Millisecond, models: reply.Models, conversation: reply.Conversation}, nil
 }

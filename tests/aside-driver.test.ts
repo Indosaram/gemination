@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Script } from "node:vm";
@@ -13,7 +14,7 @@ const pageScript = new Script(`(async () => {
 })()`);
 
 type PageState = Record<string, unknown> & {
-  gemination?: { readonly navigations: number; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void> };
+  gemination?: { readonly navigations: number; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
 function evaluateInPage<T>(read: () => T, href: string, label: string | null = "Google Account: Example (" + email + ")"): T {
@@ -697,12 +698,12 @@ test("can send again when the keypress leaves exactly 30 seconds for the reply",
 // submenu is false; each such mode starts at level, a sticky level keeps its
 // selection, and userLevel is a level the user picks while Gemini replies.
 const pickerModes = [
-  { id: "1111111111111111", label: "Hydrogen" },
-  { id: "2222222222222222", label: "Neon" },
+  { id: "1111111111111111", label: "Primary" },
+  { id: "2222222222222222", label: "Quick" },
   { id: "3333333333333333", label: "Carbon" },
 ];
-const [hydrogen, neon, carbon] = pickerModes;
-const neonLevels = ["Low", "Medium", "High"];
+const [primary, quick, carbon] = pickerModes;
+const quickLevels = ["Low", "Medium", "High"];
 // The reply frame lists the thinking levels of the mode that was checked.
 const listedReply = (text: string, checkedMode?: { id: string }, thinking?: string[]) => "GEMINATION_REPLY/1 " + JSON.stringify({
   text, models: pickerModes.map(mode => mode === checkedMode && thinking ? { ...mode, thinking } : mode),
@@ -720,7 +721,7 @@ type PickerSelectionChange = { readonly mode?: string; readonly label?: string; 
 
 function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
-  checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
+  checkedMode = primary, levels = { [quick.id]: quickLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
   onPickerOpen,
@@ -792,7 +793,7 @@ function pickerPage({
     querySelector: (selector: string) => selector === ".label, .gds-title-m, .gds-label-l" ? { textContent: " " + label + " " } : null,
   });
   const closeMenu = () => { open = false; submenuOpen = false; };
-  const state: PageState = {
+  const browser = {
     URL,
     Date: { now: () => now },
     request: { email, prompt: "fixture", allowResend, webModel, listModels, driverDeadline: 115_000 },
@@ -1003,90 +1004,272 @@ function pickerPage({
       if (closeFails && tab.id === "tab-1") throw new Error("the session already closed the tab");
     },
   };
-  return { state, trace, thinking, changeSelection, elapsed: () => now, startFirst: (answer: string) => { lateFirstReply = answer; } };
+  const state: PageState = browser;
+  return { state, openTab: browser.openTab, trace, thinking, changeSelection, elapsed: () => now, startFirst: (answer: string) => { lateFirstReply = answer; } };
 }
+
+const savedId = "fixture_saved-1";
+const savedRoot = "https://gemini.google.com/u/1/app";
+const oldCall = '{"nonce":"fixture-old","arguments":{"name":"original"}}';
+const quotedReply = "> " + ["```", oldCall, "```"].join("\n> ");
+const replyHash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+type HistoryFixture = {
+  readonly hash?: string;
+  readonly initialMode?: typeof quick;
+  readonly savedMode?: typeof quick;
+  readonly savedLevel?: string;
+  readonly webModel?: { id: string; label: string; thinking?: string };
+  readonly userChoice?: string;
+  readonly fresh?: boolean;
+};
+
+type HistoryState = {
+  readonly view: { href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendVisible: boolean };
+  readonly transcript: FakeElement[];
+};
+
+function historyPage(options: HistoryFixture = {}) {
+  const page = pickerPage({ checkedMode: options.initialMode, webModel: options.webModel, userChoice: options.userChoice });
+  const state: PageState = { ...page.state, setTimeout, clearTimeout, request: {
+    email, prompt: "fixture", allowResend: true, includeConversation: true, webModel: options.webModel,
+    continuation: options.fresh ? undefined : { id: savedId, turns: 1, replyHash: options.hash ?? replyHash(quotedReply) },
+  } };
+  const transcript = options.fresh ? [] : [element("div", element("blockquote", codeBlock(oldCall)))];
+  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendVisible: true };
+  state.openTab = (url: string) => {
+    const tab = page.openTab(url);
+    if (!options.fresh && url === savedRoot) return tab;
+    view.href = url;
+    if (!options.fresh) page.changeSelection({ mode: (options.savedMode ?? quick).id, thinking: options.savedLevel });
+    const role = tab.getByRole();
+    const send = () => {
+      role.press();
+      if (options.fresh) view.href = savedRoot + "/" + savedId;
+      if (view.answered) transcript.push(element("div", "new answer"));
+    };
+    const doc = {
+      get defaultView(): { document: object } { return { document: doc }; },
+      querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector),
+      querySelectorAll(selector: string): object[] {
+        if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block] }));
+        if (selector.includes("send-button-container") && view.sendVisible) return [{
+          ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{}], click: send,
+        }];
+        return [];
+      },
+    };
+    const editor = { ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } };
+    const evaluate = (read: (node: object, spec: object) => unknown, spec: object) => new Script(`(${read.toString()})(root, spec)`).runInNewContext({
+      root: view.replaced ? { ...editor } : editor, spec, Date: { now: page.elapsed },
+      document: doc, location: { href: view.href }, Node: { TEXT_NODE: 3 }, Element: FakeElement,
+      crypto, TextEncoder, getComputedStyle: () => ({ visibility: "visible" }),
+    });
+    return { ...tab,
+      url: () => view.href,
+      locator(selector: string) {
+        if (selector === "body") return { evaluate };
+        if (selector === "model-response") return {
+          count: () => transcript.length,
+          nth: (index: number) => ({ locator: () => ({ waitFor: () => {
+            if (!transcript[index]) throw new Error("timed out waiting for toolbar");
+          } }) }),
+        };
+        return tab.locator(selector);
+      },
+      getByRole: () => ({ ...role, evaluate,
+        fill(value: string) { view.prompt = value; role.fill(value); },
+        press() { if (!options.fresh) throw new Error("unbound keypress"); send(); },
+      }),
+    };
+  };
+  return { ...page, state, transcript, view };
+}
+
+test.each([true, false])("emits only the new turn with its verified chat id (fresh %p)", async fresh => {
+  const page = historyPage({ fresh });
+  await runPage(page.state);
+  expect(page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)))).toEqual([
+    { text: "new answer", conversation: { id: savedId, turns: fresh ? 1 : 2 } },
+  ]);
+  expect(page.trace.sends).toEqual([fresh ? primary.id : quick.id]);
+  expect(page.trace.closed.at(-1)).toBe((fresh ? "tab-1 " : "tab-2 ") + primary.id);
+});
+
+const dispatchChanges: { scenario: string; change: (page: HistoryState) => void; error?: string }[] = [
+  { scenario: "the clicked button's document changes chat", change: page => { page.view.href += "-other"; } },
+  { scenario: "the button's document changes account", change: page => { page.view.email = "second@example.org"; }, error: "account_mismatch" },
+  { scenario: "a regenerated answer retains the nonce", change: page => { page.transcript[0] = element("div", element("blockquote", codeBlock(oldCall.replace("original", "regenerated")))); } },
+  { scenario: "the quoted call becomes top-level", change: page => { page.transcript[0] = element("div", codeBlock(oldCall)); } },
+  { scenario: "a parallel turn is appended", change: page => { page.transcript.push(element("div", "parallel reply")); } },
+  { scenario: "the editor is detached", change: page => { page.view.attached = false; } },
+  { scenario: "the editor draft is replaced", change: page => { page.view.prompt = "another draft"; } },
+  { scenario: "the enabled send control disappears", change: page => { page.view.sendVisible = false; } },
+  { scenario: "a replacement editor contains the same draft", change: page => { page.view.replaced = true; } },
+];
+
+test.each(dispatchChanges)("refuses continuation dispatch when $scenario", async ({ change, error }) => {
+  const page = historyPage();
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  change(page);
+  await expect(api.submit(false)).rejects.toThrow(error ?? "conversation_mismatch");
+  expect(page.trace.sends).toEqual([]);
+  expect(page.trace.frames).toEqual([]);
+});
+
+test.each([
+  { scenario: "another chat opens", edit: { href: savedRoot + "/other" }, error: "conversation_mismatch" },
+  { scenario: "the document displays another account", edit: { email: "second@example.org" }, error: "account_mismatch" },
+  { scenario: "the verified previous reply is regenerated", edit: {}, regenerate: true, error: "conversation_mismatch" },
+])("withholds a completed follow-up if $scenario", async ({ edit, regenerate, error }) => {
+  const page = historyPage();
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  Object.assign(page.view, edit);
+  if (regenerate) page.transcript[0] = element("div", "regenerated");
+  await expect(page.state.gemination!.finish()).rejects.toThrow(error);
+  expect(page.trace.frames).toEqual([]);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test("a stale history digest restores the fresh picker without filling the follow-up", async () => {
+  const page = historyPage({ hash: replyHash(quotedReply + " changed") });
+  await expect(runPage(page.state)).rejects.toThrow("conversation_mismatch");
+  expect({ fills: page.trace.fills, choices: page.trace.choices }).toEqual({ fills: [], choices: [primary.id] });
+});
+
+test("a stalled continuation times out without another send or chat", async () => {
+  const page = historyPage();
+  page.view.answered = false;
+  await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
+  expect({ sends: page.trace.sends, frames: page.trace.frames, tabs: page.trace.opened }).toEqual({ sends: [quick.id], frames: [], tabs: ["tab-1", "tab-2"] });
+});
+
+test.each([false, true])("restores the fresh-chat mode after a saved-chat override (user reselected saved mode %p)", async userChanged => {
+  const page = historyPage({ savedMode: carbon, webModel: { ...quick, thinking: "High" } });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  if (userChanged) page.changeSelection({ mode: carbon.id });
+  await page.state.gemination!.finish();
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.trace.choices).toEqual(userChanged ? [quick.id] : [quick.id, primary.id]);
+  expect(page.trace.closed.at(-1)).toBe("tab-2 " + (userChanged ? carbon.id : primary.id));
+  expect(page.thinking.selected[quick.id]).toBe(userChanged ? "High" : "Low");
+});
+
+test.each([
+  { scenario: "the request still owns the picker", user: {}, mode: quick.id, level: "Low" },
+  { scenario: "the user selected another mode", user: { mode: carbon.id }, mode: carbon.id, level: "High" },
+  { scenario: "the user reselected the saved chat's level", user: { thinking: "Medium" }, mode: quick.id, level: "Medium" },
+])("cancels a saved-chat mode and level override once when $scenario", async ({ user, mode, level }) => {
+  const page = historyPage({ initialMode: quick, savedMode: quick, savedLevel: "Medium", webModel: { ...quick, thinking: "High" } });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.changeSelection(user);
+  await Promise.all([api.cancel(), api.cancel()]);
+  await expect(api.submit(false)).rejects.toThrow("browser_cancelled");
+  expect(page.trace.sends).toEqual([]);
+  expect(page.trace.closed).toEqual(["tab-1 " + quick.id, "tab-2 " + mode]);
+  expect(page.thinking.selected[quick.id]).toBe(level);
+});
+
+test.each([
+  { defaultModeId: quick.id, selected: quick.id },
+  { defaultModeId: "ffffffffffffffff", error: "web_model_mismatch" },
+  { defaultModeId: quick.id, webModel: carbon, selected: carbon.id },
+])("resolves configured mode $defaultModeId against the picker unless explicitly overridden", async ({ defaultModeId, webModel, selected, error }) => {
+  const page = pickerPage({ webModel });
+  page.state.request = { email, prompt: "fixture", webModel, defaultModeId };
+  if (error) await expect(runPage(page.state)).rejects.toThrow(error);
+  else await runPage(page.state);
+  expect(page.trace.sends).toEqual(selected ? [selected] : []);
+  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+});
 
 // Only the requested mode's thinking levels are read: once after checking it.
 test.each([
-  { scenario: "Gemini answers", options: {}, frames: [listedReply("answer", neon, neonLevels)], choices: [neon.id, hydrogen.id], final: hydrogen.id },
-  { scenario: "the reply is empty", options: { answers: [""] }, error: "empty_response", choices: [neon.id, hydrogen.id], final: hydrogen.id },
+  { scenario: "Gemini answers", options: {}, frames: [listedReply("answer", quick, quickLevels)], choices: [quick.id, primary.id], final: primary.id },
+  { scenario: "the reply is empty", options: { answers: [""] }, error: "empty_response", choices: [quick.id, primary.id], final: primary.id },
   // The user's own choice wins over the one this request replaced.
-  { scenario: "the user checks another model while Gemini replies", options: { userChoice: carbon.id }, frames: [listedReply("answer", neon, neonLevels)], choices: [neon.id], final: carbon.id },
+  { scenario: "the user checks another model while Gemini replies", options: { userChoice: carbon.id }, frames: [listedReply("answer", quick, quickLevels)], choices: [quick.id], final: carbon.id },
   // Another account's picker is never touched.
-  { scenario: "another account shows when the reply is read", options: { otherAccountAfterSend: true }, error: "account_mismatch", choices: [neon.id], final: neon.id },
+  { scenario: "another account shows when the reply is read", options: { otherAccountAfterSend: true }, error: "account_mismatch", choices: [quick.id], final: quick.id },
 ])("checks the requested web model in the request's tab before filling and puts the account's choice back when $scenario", async ({ options, error, frames = [], choices, final }) => {
-  const page = pickerPage({ webModel: neon, ...options });
+  const page = pickerPage({ webModel: quick, ...options });
   if (error) await expect(runPage(page.state)).rejects.toThrow(error);
   else await runPage(page.state);
   expect({ ...page.trace, menuClicks: undefined, opens: page.thinking.opens }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined, opens: 1,
+    opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [quick.id], sends: [quick.id], choices: [...choices], menuClicks: undefined, opens: 1,
   });
 });
 
 test.each([true, false])("restores the model and level within the driver deadline on reply timeout (level closes picker: %p)", async levelClickCloses => {
   const page = pickerPage({
-    webModel: { ...neon, thinking: "High" }, answers: [undefined], allowResend: false,
+    webModel: { ...quick, thinking: "High" }, answers: [undefined], allowResend: false,
     elapsedBeforePage: 8_000, levelClickCloses,
   });
 
   await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
-  expect({ closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
-    closed: ["tab-1 " + hydrogen.id], sends: [neon.id], level: "Low",
+  expect({ closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[quick.id] }).toEqual({
+    closed: ["tab-1 " + primary.id], sends: [quick.id], level: "Low",
   });
   expect(page.elapsed()).toBeLessThan(115_000);
 });
 
 test.each(["fill", "account visibility", "account label"] as const)("restores the picker before the driver expires when preparation stalls at %s", async slowPreparation => {
   const page = pickerPage({
-    webModel: { ...neon, thinking: "High" }, elapsedBeforePage: 105_000, slowPreparation,
+    webModel: { ...quick, thinking: "High" }, elapsedBeforePage: 105_000, slowPreparation,
   });
 
   const [outcome] = await Promise.allSettled([runPage(page.state)]);
-  expect({ outcome, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toMatchObject({
+  expect({ outcome, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[quick.id] }).toMatchObject({
     outcome: { status: "rejected", reason: { message: "browser_timeout" } },
-    closed: ["tab-1 " + hydrogen.id], sends: [], level: "Low",
+    closed: ["tab-1 " + primary.id], sends: [], level: "Low",
   });
   expect(page.elapsed()).toBeLessThan(115_000);
 });
 
 test.each([
-  { scenario: "an unknown mode ID", webModel: { id: "4444444444444444", label: "Neon" }, choices: [] },
-  { scenario: "another label for the mode ID", webModel: { id: neon.id, label: "Neon Pro" }, choices: [] },
-  { scenario: "a picker that keeps its choice", webModel: neon, sticky: true, choices: [neon.id] },
-  { scenario: "no model picker", webModel: neon, picker: false, choices: [] },
+  { scenario: "an unknown mode ID", webModel: { id: "4444444444444444", label: "Quick" }, choices: [] },
+  { scenario: "another label for the mode ID", webModel: { id: quick.id, label: "Quick Pro" }, choices: [] },
+  { scenario: "a picker that keeps its choice", webModel: quick, sticky: true, choices: [quick.id] },
+  { scenario: "no model picker", webModel: quick, picker: false, choices: [] },
 ])("fails closed with web_model_mismatch and sends nothing for $scenario", async ({ webModel, sticky, picker, choices }) => {
   const page = pickerPage({ webModel, sticky, picker });
   await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
   expect({ opened: page.trace.opened, closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, choices: page.trace.choices })
-    .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + hydrogen.id], fills: [], sends: [], choices: [...choices] });
+    .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + primary.id], fills: [], sends: [], choices: [...choices] });
 });
 
 test("puts the account's choice back when filling the prompt fails after the requested model was checked", async () => {
-  const page = pickerPage({ webModel: neon, fillError: "locator.fill: Target page, context or browser has been closed" });
+  const page = pickerPage({ webModel: quick, fillError: "locator.fill: Target page, context or browser has been closed" });
   await expect(runPage(page.state)).rejects.toThrow("locator.fill");
   expect({ closed: page.trace.closed, sends: page.trace.sends, choices: page.trace.choices })
-    .toEqual({ closed: ["tab-1 " + hydrogen.id], sends: [], choices: [neon.id, hydrogen.id] });
+    .toEqual({ closed: ["tab-1 " + primary.id], sends: [], choices: [quick.id, primary.id] });
 });
 
 test.each([
   { scenario: "the checked model changes", afterFill: { mode: carbon.id }, final: carbon.id },
-  { scenario: "the checked model gets a new label", thinking: "High", afterFill: { label: "Neon Pro" }, final: neon.id },
-  { scenario: "the checked thinking level changes", thinking: "High", afterFill: { thinking: "Medium" }, final: neon.id },
+  { scenario: "the checked model gets a new label", thinking: "High", afterFill: { label: "Quick Pro" }, final: quick.id },
+  { scenario: "the checked thinking level changes", thinking: "High", afterFill: { thinking: "Medium" }, final: quick.id },
 ])("refuses to send when $scenario during prompt fill", async ({ afterFill, final, thinking }) => {
-  const page = pickerPage({ webModel: { ...neon, thinking }, checkedMode: neon, level: "High", afterFill });
+  const page = pickerPage({ webModel: { ...quick, thinking }, checkedMode: quick, level: "High", afterFill });
   await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
   expect({ closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, frames: page.trace.frames })
-    .toEqual({ closed: ["tab-1 " + final], fills: [neon.id], sends: [], frames: [] });
+    .toEqual({ closed: ["tab-1 " + final], fills: [quick.id], sends: [], frames: [] });
 });
 
 test.each([
   { scenario: "another mode is checked", change: { mode: carbon.id }, final: carbon.id },
-  { scenario: "the checked mode is renamed", change: { label: "Neon Pro" }, final: neon.id },
-  { scenario: "another thinking level is checked", change: { thinking: "Medium" }, final: neon.id },
+  { scenario: "the checked mode is renamed", change: { label: "Quick Pro" }, final: quick.id },
+  { scenario: "another thinking level is checked", change: { thinking: "Medium" }, final: quick.id },
 ])("rejects a stale picker after prompt preparation when $scenario", async ({ change, final }) => {
   let filled = false;
   const fixture = pickerPage({
-    webModel: { ...neon, thinking: "High" }, checkedMode: neon, level: "High",
+    webModel: { ...quick, thinking: "High" }, checkedMode: quick, level: "High",
     onFill() { filled = true; },
     onPickerOpen() {
       if (!filled) return;
@@ -1101,31 +1284,31 @@ test.each([
 
 test.each([
   { scenario: "the checked model changes", change: { mode: carbon.id }, final: carbon.id },
-  { scenario: "the checked model is renamed", change: { label: "Neon Pro" }, final: neon.id },
+  { scenario: "the checked model is renamed", change: { label: "Quick Pro" }, final: quick.id },
 ])("sends nothing when $scenario during dispatch picker enumeration", async ({ change, final }) => {
   let filled = false;
   const fixture = pickerPage({
-    webModel: neon, checkedMode: neon,
+    webModel: quick, checkedMode: quick,
     onFill() { filled = true; },
     onModeRead() { if (filled) fixture.changeSelection(change); },
   });
 
   await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
   expect({ fills: fixture.trace.fills, sends: fixture.trace.sends, closed: fixture.trace.closed })
-    .toEqual({ fills: [neon.id], sends: [], closed: ["tab-1 " + final] });
+    .toEqual({ fills: [quick.id], sends: [], closed: ["tab-1 " + final] });
 });
 
 test("sends nothing when the account changes during post-fill picker verification", async () => {
-  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, afterFill: { account: "other@example.org" } });
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" }, afterFill: { account: "other@example.org" } });
   await expect(runPage(page.state)).rejects.toThrow("account_mismatch");
   expect({ fills: page.trace.fills, sends: page.trace.sends, choices: page.trace.choices, closed: page.trace.closed }).toEqual({
-    fills: [neon.id], sends: [], choices: [neon.id], closed: ["tab-1 " + neon.id],
+    fills: [quick.id], sends: [], choices: [quick.id], closed: ["tab-1 " + quick.id],
   });
 });
 
 test.each([
-  { scenario: "mode", webModel: neon, checkedMode: hydrogen },
-  { scenario: "thinking level", webModel: { ...neon, thinking: "High" }, checkedMode: neon },
+  { scenario: "mode", webModel: quick, checkedMode: primary },
+  { scenario: "thinking level", webModel: { ...quick, thinking: "High" }, checkedMode: quick },
 ])("leaves the other account's picker alone if it switches before the requested $scenario click", async ({ webModel, checkedMode }) => {
   const fixture = pickerPage({ webModel, checkedMode, accountChangesBeforeChoice: true });
   await expect(runPage(fixture.state)).rejects.toThrow("account_mismatch");
@@ -1135,56 +1318,56 @@ test.each([
 
 test.each([
   { scenario: "the user selects another model", switchMode: true, final: carbon.id },
-  { scenario: "the options are reordered", switchMode: false, final: neon.id },
+  { scenario: "the options are reordered", switchMode: false, final: quick.id },
 ])("leaves thinking preferences untouched when $scenario before the forward click", async ({ switchMode, final }) => {
-  const available = [...neonLevels];
+  const available = [...quickLevels];
   let openings = 0;
   const fixture = pickerPage({
-    webModel: { ...neon, thinking: "High" }, checkedMode: neon,
-    levels: { [neon.id]: available, [carbon.id]: neonLevels },
+    webModel: { ...quick, thinking: "High" }, checkedMode: quick,
+    levels: { [quick.id]: available, [carbon.id]: quickLevels },
     onPickerOpen() { if (++openings === 2 && switchMode) fixture.changeSelection({ mode: carbon.id }); },
     onLevelRead() { if (openings === 2 && !switchMode && available[0] === "Low") available.reverse(); },
   });
 
   await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
   expect({ sends: fixture.trace.sends, closed: fixture.trace.closed, changes: fixture.thinking.choices, selected: fixture.thinking.selected })
-    .toEqual({ sends: [], closed: ["tab-1 " + final], changes: [], selected: { [neon.id]: "Low", [carbon.id]: "Low" } });
+    .toEqual({ sends: [], closed: ["tab-1 " + final], changes: [], selected: { [quick.id]: "Low", [carbon.id]: "Low" } });
 });
 
 test.each([
   { scenario: "not asked to list models", options: {}, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
-  { scenario: "asked to list models", options: { listModels: true }, menuClicks: 1, frame: listedReply("answer", hydrogen, []) },
+  { scenario: "asked to list models", options: { listModels: true }, menuClicks: 1, frame: listedReply("answer", primary, []) },
   // A plain request does not depend on the picker.
   { scenario: "asked to list models without a picker", options: { listModels: true, picker: false }, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
 ])("sends a plain request with the model on screen when $scenario", async ({ options, menuClicks, frame }) => {
   const page = pickerPage(options);
   await runPage(page.state);
   expect(page.trace).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + hydrogen.id], frames: [frame], fills: [hydrogen.id], sends: [hydrogen.id], choices: [], menuClicks,
+    opened: ["tab-1"], closed: ["tab-1 " + primary.id], frames: [frame], fills: [primary.id], sends: [primary.id], choices: [], menuClicks,
   });
 });
 
 test("keeps the requested model through a resend and puts the account's choice back once", async () => {
-  const page = pickerPage({ webModel: neon, answers: [undefined, "second chat"] });
+  const page = pickerPage({ webModel: quick, answers: [undefined, "second chat"] });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ ...page.trace, menuClicks: undefined }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id],
-    frames: ["GEMINATION_RESEND/1", listedReply("second chat", neon, neonLevels)], fills: [neon.id, neon.id], sends: [neon.id, neon.id],
-    choices: [neon.id, hydrogen.id], menuClicks: undefined,
+    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + primary.id],
+    frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels)], fills: [quick.id, quick.id], sends: [quick.id, quick.id],
+    choices: [quick.id, primary.id], menuClicks: undefined,
   });
 });
 
 test.each([
-  { scenario: "a mode with thinking levels", options: { checkedMode: neon }, frame: listedReply("answer", neon, neonLevels), sent: ["Low"] },
+  { scenario: "a mode with thinking levels", options: { checkedMode: quick }, frame: listedReply("answer", quick, quickLevels), sent: ["Low"] },
   // The mode's levels stay unknown, and the request still lists the modes.
-  { scenario: "a level submenu that does not open", options: { checkedMode: neon, submenu: false }, frame: listedReply("answer"), sent: ["Low"] },
-  { scenario: "a level submenu without a selected level", options: { checkedMode: neon, level: "None" }, frame: listedReply("answer"), sent: ["None"] },
-  { scenario: "a level submenu repeating a label", options: { checkedMode: neon, levels: { [neon.id]: ["Low", "High", "High"] } }, frame: listedReply("answer"), sent: ["Low"] },
-  { scenario: "a level submenu with a blank label", options: { checkedMode: neon, levels: { [neon.id]: ["Low", " "] } }, frame: listedReply("answer"), sent: ["Low"] },
+  { scenario: "a level submenu that does not open", options: { checkedMode: quick, submenu: false }, frame: listedReply("answer"), sent: ["Low"] },
+  { scenario: "a level submenu without a selected level", options: { checkedMode: quick, level: "None" }, frame: listedReply("answer"), sent: ["None"] },
+  { scenario: "a level submenu repeating a label", options: { checkedMode: quick, levels: { [quick.id]: ["Low", "High", "High"] } }, frame: listedReply("answer"), sent: ["Low"] },
+  { scenario: "a level submenu with a blank label", options: { checkedMode: quick, levels: { [quick.id]: ["Low", " "] } }, frame: listedReply("answer"), sent: ["Low"] },
 ])("lists the checked mode's thinking levels without changing them for $scenario", async ({ options, frame, sent }) => {
   const page = pickerPage({ listModels: true, ...options });
   await runPage(page.state);
@@ -1193,80 +1376,80 @@ test.each([
 });
 
 test.each([
-  { scenario: "another mode is checked", options: {}, choices: [neon.id, hydrogen.id], levels: ["High", "Low"], final: "Low" },
-  { scenario: "another mode with thinking levels is checked", options: { checkedMode: carbon, levels: { [neon.id]: neonLevels, [carbon.id]: neonLevels } }, choices: [neon.id, carbon.id], levels: ["High", "Low"], final: "Low" },
-  { scenario: "the mode is checked at another level", options: { checkedMode: neon }, choices: [], levels: ["High", "Low"], final: "Low" },
-  { scenario: "the level is already selected", options: { checkedMode: neon, level: "High" }, choices: [], levels: [], final: "High" },
+  { scenario: "another mode is checked", options: {}, choices: [quick.id, primary.id], levels: ["High", "Low"], final: "Low" },
+  { scenario: "another mode with thinking levels is checked", options: { checkedMode: carbon, levels: { [quick.id]: quickLevels, [carbon.id]: quickLevels } }, choices: [quick.id, carbon.id], levels: ["High", "Low"], final: "Low" },
+  { scenario: "the mode is checked at another level", options: { checkedMode: quick }, choices: [], levels: ["High", "Low"], final: "Low" },
+  { scenario: "the level is already selected", options: { checkedMode: quick, level: "High" }, choices: [], levels: [], final: "High" },
   // The user's own level wins; the mode is still put back.
-  { scenario: "the user picks another level while Gemini replies", options: { userLevel: "Medium" }, choices: [neon.id, hydrogen.id], levels: ["High"], final: "Medium" },
-  { scenario: "a level click leaves the picker open", options: { levelClickCloses: false }, choices: [neon.id, hydrogen.id], levels: ["High", "Low"], final: "Low" },
-  { scenario: "the submenu marks its level with aria-checked", options: { ariaLevels: true }, choices: [neon.id, hydrogen.id], levels: ["High", "Low"], final: "Low" },
+  { scenario: "the user picks another level while Gemini replies", options: { userLevel: "Medium" }, choices: [quick.id, primary.id], levels: ["High"], final: "Medium" },
+  { scenario: "a level click leaves the picker open", options: { levelClickCloses: false }, choices: [quick.id, primary.id], levels: ["High", "Low"], final: "Low" },
+  { scenario: "the submenu marks its level with aria-checked", options: { ariaLevels: true }, choices: [quick.id, primary.id], levels: ["High", "Low"], final: "Low" },
 ])("selects the requested thinking level after the mode, sends with it and puts the account's level back when $scenario", async ({ options, choices, levels, final }) => {
-  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, ...options });
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" }, ...options });
   await runPage(page.state);
-  expect({ ...page.trace, menuClicks: undefined, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[neon.id] }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + (options.checkedMode ?? hydrogen).id], frames: [listedReply("answer", neon, neonLevels)],
-    fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined, levels: [...levels], sent: ["High"], final,
+  expect({ ...page.trace, menuClicks: undefined, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[quick.id] }).toEqual({
+    opened: ["tab-1"], closed: ["tab-1 " + (options.checkedMode ?? primary).id], frames: [listedReply("answer", quick, quickLevels)],
+    fills: [quick.id], sends: [quick.id], choices: [...choices], menuClicks: undefined, levels: [...levels], sent: ["High"], final,
   });
 });
 
 test.each([
   { scenario: "the user chooses another mode", afterLevelRestore: { mode: carbon.id }, final: carbon.id },
-  { scenario: "the tab changes account", afterLevelRestore: { account: "other@example.org" }, final: neon.id },
+  { scenario: "the tab changes account", afterLevelRestore: { account: "other@example.org" }, final: quick.id },
 ])("keeps the current mode when $scenario during level restoration", async ({ afterLevelRestore, final }) => {
-  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, afterLevelRestore });
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" }, afterLevelRestore });
   await runPage(page.state);
   expect({ closed: page.trace.closed, choices: page.trace.choices, frames: page.trace.frames, levels: page.thinking.choices })
-    .toEqual({ closed: ["tab-1 " + final], choices: [neon.id], frames: [listedReply("answer", neon, neonLevels)], levels: ["High", "Low"] });
+    .toEqual({ closed: ["tab-1 " + final], choices: [quick.id], frames: [listedReply("answer", quick, quickLevels)], levels: ["High", "Low"] });
 });
 
 test.each([
-  { scenario: "the account changes during the mode read", pickerChange: { during: "mode read", account: "other@example.org" }, thinking: false, finalMode: neon.id, finalLevel: "Low" },
-  { scenario: "the address changes while reopening the mode picker", pickerChange: { during: "mode reopen", href: "https://gemini.google.com/u/2/app" }, thinking: false, finalMode: neon.id, finalLevel: "Low" },
+  { scenario: "the account changes during the mode read", pickerChange: { during: "mode read", account: "other@example.org" }, thinking: false, finalMode: quick.id, finalLevel: "Low" },
+  { scenario: "the address changes while reopening the mode picker", pickerChange: { during: "mode reopen", href: "https://gemini.google.com/u/2/app" }, thinking: false, finalMode: quick.id, finalLevel: "Low" },
   { scenario: "the user changes mode while reopening the mode picker", pickerChange: { during: "mode reopen", mode: carbon.id }, thinking: false, finalMode: carbon.id, finalLevel: "Low" },
-  { scenario: "the account changes during the reopened level read", pickerChange: { during: "reopened level read", account: "other@example.org" }, thinking: true, finalMode: neon.id, finalLevel: "High" },
-  { scenario: "the address changes during the reopened level read", pickerChange: { during: "reopened level read", href: "https://gemini.google.com/u/2/app" }, thinking: true, finalMode: neon.id, finalLevel: "High" },
+  { scenario: "the account changes during the reopened level read", pickerChange: { during: "reopened level read", account: "other@example.org" }, thinking: true, finalMode: quick.id, finalLevel: "High" },
+  { scenario: "the address changes during the reopened level read", pickerChange: { during: "reopened level read", href: "https://gemini.google.com/u/2/app" }, thinking: true, finalMode: quick.id, finalLevel: "High" },
   { scenario: "the user changes mode during the reopened level read", pickerChange: { during: "reopened level read", mode: carbon.id }, thinking: true, finalMode: carbon.id, finalLevel: "High" },
-  { scenario: "the user changes level during the reopened level read", pickerChange: { during: "reopened level read", level: "Medium" }, thinking: true, finalMode: hydrogen.id, finalLevel: "Medium" },
+  { scenario: "the user changes level during the reopened level read", pickerChange: { during: "reopened level read", level: "Medium" }, thinking: true, finalMode: primary.id, finalLevel: "Medium" },
 ] as const)("avoids stale restoration when $scenario", async ({ pickerChange, thinking, finalMode, finalLevel }) => {
   const page = pickerPage({
-    webModel: thinking ? { ...neon, thinking: "High" } : neon, pickerChange,
-    levels: { [neon.id]: neonLevels, [carbon.id]: neonLevels },
+    webModel: thinking ? { ...quick, thinking: "High" } : quick, pickerChange,
+    levels: { [quick.id]: quickLevels, [carbon.id]: quickLevels },
   });
   await runPage(page.state);
   expect({
     opened: page.trace.opened, closed: page.trace.closed, sends: page.trace.sends, frames: page.trace.frames,
-    choices: page.trace.choices, levels: page.thinking.choices, finalLevel: page.thinking.selected[neon.id],
+    choices: page.trace.choices, levels: page.thinking.choices, finalLevel: page.thinking.selected[quick.id],
   }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + finalMode], sends: [neon.id], frames: [listedReply("answer", neon, neonLevels)],
-    choices: finalMode === hydrogen.id ? [neon.id, hydrogen.id] : [neon.id], levels: thinking ? ["High"] : [], finalLevel,
+    opened: ["tab-1"], closed: ["tab-1 " + finalMode], sends: [quick.id], frames: [listedReply("answer", quick, quickLevels)],
+    choices: finalMode === primary.id ? [quick.id, primary.id] : [quick.id], levels: thinking ? ["High"] : [], finalLevel,
   });
 });
 
 // Each picker read, mode choice and level choice opens the picker once.
 test.each([
-  { scenario: "a level the mode does not show", webModel: { ...neon, thinking: "Extended" }, options: {}, choices: [neon.id, hydrogen.id], levels: [], menuClicks: 5 },
-  { scenario: "a mode without thinking levels", webModel: { ...hydrogen, thinking: "Low" }, options: {}, choices: [], levels: [], menuClicks: 1 },
-  { scenario: "a level submenu that does not open", webModel: { ...neon, thinking: "High" }, options: { submenu: false }, choices: [neon.id, hydrogen.id], levels: [], menuClicks: 5 },
-  { scenario: "a level that does not stay selected", webModel: { ...neon, thinking: "High" }, options: { stickyLevel: true }, choices: [neon.id, hydrogen.id], levels: ["High"], menuClicks: 7 },
-  { scenario: "a level row naming its submenu by a quoted ID", webModel: { ...neon, thinking: "High" }, options: { menuId: 'menu"]' }, choices: [neon.id, hydrogen.id], levels: [], menuClicks: 5 },
+  { scenario: "a level the mode does not show", webModel: { ...quick, thinking: "Extended" }, options: {}, choices: [quick.id, primary.id], levels: [], menuClicks: 5 },
+  { scenario: "a mode without thinking levels", webModel: { ...primary, thinking: "Low" }, options: {}, choices: [], levels: [], menuClicks: 1 },
+  { scenario: "a level submenu that does not open", webModel: { ...quick, thinking: "High" }, options: { submenu: false }, choices: [quick.id, primary.id], levels: [], menuClicks: 5 },
+  { scenario: "a level that does not stay selected", webModel: { ...quick, thinking: "High" }, options: { stickyLevel: true }, choices: [quick.id, primary.id], levels: ["High"], menuClicks: 7 },
+  { scenario: "a level row naming its submenu by a quoted ID", webModel: { ...quick, thinking: "High" }, options: { menuId: 'menu"]' }, choices: [quick.id, primary.id], levels: [], menuClicks: 5 },
 ])("fails closed with web_model_mismatch and sends nothing for $scenario", async ({ webModel, options, choices, levels, menuClicks }) => {
   const page = pickerPage({ webModel, ...options });
   await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
-  expect({ opened: page.trace.opened, closed: page.trace.closed, sends: page.trace.sends, choices: page.trace.choices, menuClicks: page.trace.menuClicks, levels: page.thinking.choices, final: page.thinking.selected[neon.id] })
-    .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + hydrogen.id], sends: [], choices: [...choices], menuClicks, levels: [...levels], final: "Low" });
+  expect({ opened: page.trace.opened, closed: page.trace.closed, sends: page.trace.sends, choices: page.trace.choices, menuClicks: page.trace.menuClicks, levels: page.thinking.choices, final: page.thinking.selected[quick.id] })
+    .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + primary.id], sends: [], choices: [...choices], menuClicks, levels: [...levels], final: "Low" });
 });
 
 test("keeps the requested thinking level through a resend and puts the account's level back once", async () => {
-  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined, "second chat"] });
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined, "second chat"] });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
   await submitPage(page.state);
   await page.state.gemination!.finish();
-  expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[neon.id] }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id], frames: ["GEMINATION_RESEND/1", listedReply("second chat", neon, neonLevels)],
-    choices: [neon.id, hydrogen.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
+  expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[quick.id] }).toEqual({
+    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + primary.id], frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels)],
+    choices: [quick.id, primary.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
   });
 });
 
@@ -1275,16 +1458,16 @@ test.each([
   { replacementFails: "openTab", navigations: 1, error: "replacement did not open" },
   { replacementFails: "second progress check", navigations: 2, error: "stalled progress is unavailable" },
 ] as const)("restores the stalled tab and preserves the replacement failure at $replacementFails", async ({ replacementFails, navigations, error }) => {
-  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined], replacementFails, closeFails: true });
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined], replacementFails, closeFails: true });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
 
   await expect(submitPage(page.state)).rejects.toThrow(error);
-  expect({ navigations: page.state.gemination!.navigations, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
-    navigations, closed: navigations === 1 ? ["tab-1 " + hydrogen.id] : ["tab-2 " + hydrogen.id, "tab-1 " + hydrogen.id],
-    sends: [neon.id], level: "Low",
+  expect({ navigations: page.state.gemination!.navigations, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[quick.id] }).toEqual({
+    navigations, closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + primary.id, "tab-1 " + primary.id],
+    sends: [quick.id], level: "Low",
   });
 });
 
@@ -1295,7 +1478,7 @@ test.each([
   { scenario: "the replacement account label changes at the same URL", replacementAccountOnFill: "other@example.org", error: "account_mismatch" },
 ])("handles a late first reply when $scenario during the fill", async ({ replacementHrefOnFill, replacementAccountOnFill, error }) => {
   const page = pickerPage({
-    webModel: { ...neon, thinking: "High" }, answers: [undefined],
+    webModel: { ...quick, thinking: "High" }, answers: [undefined],
     replacementHrefOnFill,
     replacementAccountOnFill,
     onFill: tab => {
@@ -1310,22 +1493,22 @@ test.each([
 
   if (error) {
     await expect(submitPage(page.state)).rejects.toThrow(error);
-    expect({ frames: page.trace.frames, sends: page.trace.sends }).toEqual({ frames: ["GEMINATION_RESEND/1"], sends: [neon.id] });
+    expect({ frames: page.trace.frames, sends: page.trace.sends }).toEqual({ frames: ["GEMINATION_RESEND/1"], sends: [quick.id] });
     return;
   }
 
   await submitPage(page.state);
   await page.state.gemination!.finish();
-  expect({ frames: page.trace.frames, sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[neon.id] }).toEqual({
-    frames: ["GEMINATION_RESEND/1", listedReply("the first reply arrived", neon, neonLevels)],
-    sends: [neon.id], closed: ["tab-2 " + neon.id, "tab-1 " + hydrogen.id], level: "Low",
+  expect({ frames: page.trace.frames, sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
+    frames: ["GEMINATION_RESEND/1", listedReply("the first reply arrived", quick, quickLevels)],
+    sends: [quick.id], closed: ["tab-2 " + quick.id, "tab-1 " + primary.id], level: "Low",
   });
 });
 
 test.each([false, true])("keeps a first reply that starts during replacement picker verification (picker fails %p)", async pickerFails => {
   let replacementFilled = false;
   const page = pickerPage({
-    webModel: neon, answers: [undefined, "replacement reply"],
+    webModel: quick, answers: [undefined, "replacement reply"],
     onFill(tab) { replacementFilled = tab === "tab-2"; },
     onPickerOpen(tab) {
       if (tab !== "tab-2" || !replacementFilled) return;
@@ -1342,21 +1525,21 @@ test.each([false, true])("keeps a first reply that starts during replacement pic
   expect(result).toEqual({ status: "fulfilled", value: undefined });
   await page.state.gemination!.finish();
   expect({ sends: page.trace.sends, frames: page.trace.frames, closed: page.trace.closed }).toEqual({
-    sends: [neon.id], frames: ["GEMINATION_RESEND/1", listedReply("original reply", neon, neonLevels)],
-    closed: pickerFails ? ["tab-2 " + carbon.id, "tab-1 " + carbon.id] : ["tab-2 " + neon.id, "tab-1 " + hydrogen.id],
+    sends: [quick.id], frames: ["GEMINATION_RESEND/1", listedReply("original reply", quick, quickLevels)],
+    closed: pickerFails ? ["tab-2 " + carbon.id, "tab-1 " + carbon.id] : ["tab-2 " + quick.id, "tab-1 " + primary.id],
   });
 });
 
 test("restores the requested picker changes before closing a stalled chat during a cooldown", async () => {
-  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined] });
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined] });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
 
   await expect(page.state.gemination!.finish(true)).rejects.toThrow("google_sorry_cooldown");
-  expect({ sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[neon.id] }).toEqual({
-    sends: [neon.id], closed: ["tab-1 " + hydrogen.id], level: "Low",
+  expect({ sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
+    sends: [quick.id], closed: ["tab-1 " + primary.id], level: "Low",
   });
 });
 
@@ -1394,6 +1577,58 @@ async function runDriver(aside: string, prompt: string, allowResend = true, opti
   return { raw, error: error.trim(), code };
 }
 
+test.each([true, false])("closes the page on parent pipe EOF and finishes normally with an open pipe (disconnect %p)", async disconnect => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-control-"));
+  const ready = Promise.withResolvers<void>();
+  const watcher = watch(dir, (_event, name) => { if (name === "waiting") ready.resolve(); });
+  const cancelled = join(dir, "cancelled");
+  try {
+    const aside = await makeMockAside(dir, `async code => {
+      const result = text => ({ content: [{ type: "text", text }] });
+      if (code === "await globalThis.gemination?.cancel();") {
+        require("node:fs").appendFileSync(${JSON.stringify(cancelled)}, "cancelled");
+        return result("");
+      }
+      if (code === "await gemination.finish();") {
+        require("node:fs").writeFileSync(${JSON.stringify(join(dir, "waiting"))}, "");
+        if (${disconnect}) return new Promise(() => {});
+        return result('GEMINATION_REPLY/1 {"text":"finished"}');
+      }
+      return result("GEMINATION_SUBMIT/1 1");
+    }`);
+    const driver = Bun.spawn([process.execPath, join(import.meta.dir, "../src/aside-driver.ts")], {
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, GEMINATION_DRIVER_CONTROL: "stdin", GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email },
+    });
+    // The file event synchronizes the disconnect. Bound a broken child that never exits.
+    const timer = setTimeout(() => driver.kill(), 8_000);
+    try {
+      driver.stdin.write(JSON.stringify({ prompt: "fixture", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "network") }) + "\n");
+      await driver.stdin.flush();
+      if (disconnect) {
+        await Promise.race([ready.promise, driver.exited.then(code => { throw new Error("driver exited before entering finish: " + code); })]);
+        await driver.stdin.end();
+      }
+      const [code, stdout] = await Promise.all([driver.exited, new Response(driver.stdout).text()]);
+      expect(code).toBe(disconnect ? 1 : 0);
+      if (disconnect) {
+        expect(stdout).toBe("");
+        expect(readFileSync(cancelled, "utf8")).toBe("cancelled");
+      } else {
+        expect(JSON.parse(stdout).text).toBe("finished");
+        expect(existsSync(cancelled)).toBe(false);
+      }
+    } finally {
+      clearTimeout(timer);
+      driver.kill();
+      await driver.exited;
+    }
+  } finally {
+    watcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 12_000);
+
 test.each([
   { scenario: "filling the first chat", target: "tab-1", navigations: 1, lateReply: false },
   { scenario: "filling the replacement chat", target: "tab-2", navigations: 2, lateReply: false },
@@ -1411,8 +1646,8 @@ test.each([
       const { writeFileSync } = require("node:fs");
       const email = ${JSON.stringify(email)};
       const pickerModes = ${JSON.stringify(pickerModes)};
-      const [hydrogen, neon] = pickerModes;
-      const neonLevels = ${JSON.stringify(neonLevels)};
+      const [primary, quick] = pickerModes;
+      const quickLevels = ${JSON.stringify(quickLevels)};
       const evaluateInPage = ${evaluateInPage.toString()};
       const pickerPage = ${pickerPage.toString()};
       let cooldownOnModeRead = false;
@@ -1422,7 +1657,7 @@ test.each([
         if (${lateReply}) page.startFirst("first chat");
       };
       const page = pickerPage({
-        webModel: { ...neon, thinking: "High" }, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},
+        webModel: { ...quick, thinking: "High" }, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},
         onFill(tab) {
           if (tab !== ${JSON.stringify(target)}) return;
           if (${Boolean(duringPicker)}) cooldownOnModeRead = true;
@@ -1441,22 +1676,22 @@ test.each([
           return { content: text("Error: " + error), isError: true };
         } finally {
           const { fills, sends, closed } = page.trace;
-          writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ fills, sends, closed, level: page.thinking.selected[neon.id] }));
+          writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ fills, sends, closed, level: page.thinking.selected[quick.id] }));
         }
       };
     })()`);
-    const result = await runDriver(aside, "fixture", true, { cooldownPath, webModel: { ...neon, thinking: "High" } });
+    const result = await runDriver(aside, "fixture", true, { cooldownPath, webModel: { ...quick, thinking: "High" } });
     if (lateReply) {
       expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
-        raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number), models: [hydrogen, { ...neon, thinking: neonLevels }, carbon] },
+        raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number), models: [primary, { ...quick, thinking: quickLevels }, carbon] },
         error: "navigations=2", code: 0,
       });
     } else {
       expect(result).toEqual({ raw: "", error: `navigations=${navigations}\ngoogle_sorry_cooldown`, code: 76 });
     }
     expect(JSON.parse(readFileSync(tracePath, "utf8"))).toEqual({
-      fills: navigations === 1 ? [neon.id] : [neon.id, neon.id], sends: navigations === 1 ? [] : [neon.id], level: "Low",
-      closed: navigations === 1 ? ["tab-1 " + hydrogen.id] : ["tab-2 " + (lateReply ? neon.id : hydrogen.id), "tab-1 " + hydrogen.id],
+      fills: navigations === 1 ? [quick.id] : [quick.id, quick.id], sends: navigations === 1 ? [] : [quick.id], level: "Low",
+      closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply ? quick.id : primary.id), "tab-1 " + primary.id],
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1656,12 +1891,12 @@ test("passes the requested web model to the page and reports the modes its picke
           return text("GEMINATION_SUBMIT/1 1");
         }
         if (call === 1) return text("GEMINATION_SUBMIT/1 1");
-        return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: ${JSON.stringify([hydrogen, { ...neon, thinking: ["Low", "High"] }])} }));
+        return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: ${JSON.stringify([primary, { ...quick, thinking: ["Low", "High"] }])} }));
       };
     })()`);
-    const result = await runDriver(aside, "fixture", true, { webModel: { ...neon, thinking: "High" }, listModels: true });
+    const result = await runDriver(aside, "fixture", true, { webModel: { ...quick, thinking: "High" }, listModels: true });
     expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
-      raw: { text: JSON.stringify([{ ...neon, thinking: "High" }, true]), sends: 1, lastSendAgeMs: expect.any(Number), models: [hydrogen, { ...neon, thinking: ["Low", "High"] }] },
+      raw: { text: JSON.stringify([{ ...quick, thinking: "High" }, true]), sends: 1, lastSendAgeMs: expect.any(Number), models: [primary, { ...quick, thinking: ["Low", "High"] }] },
       error: "navigations=1", code: 0,
     });
   } finally {
@@ -1673,19 +1908,19 @@ test("exits 65 when the page cannot check the requested web model", async () => 
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1 web_model_mismatch" }] })`);
-    expect(await runDriver(aside, "fixture", true, { webModel: neon })).toEqual({ raw: "", error: "navigations=1\nweb_model_mismatch", code: 65 });
+    expect(await runDriver(aside, "fixture", true, { webModel: quick })).toEqual({ raw: "", error: "navigations=1\nweb_model_mismatch", code: 65 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test.each([
-  { scenario: "a web model without a mode ID", options: { webModel: { label: "Neon" } } },
-  { scenario: "a mode ID that is not one", options: { webModel: { id: "2222", label: "Neon" } } },
-  { scenario: "a web model without a label", options: { webModel: { id: neon.id, label: "" } } },
-  { scenario: "a blank thinking level", options: { webModel: { ...neon, thinking: "" } } },
-  { scenario: "a list of thinking levels", options: { webModel: { ...neon, thinking: ["High"] } } },
-  { scenario: "an unknown web model field", options: { webModel: { ...neon, level: "High" } } },
+  { scenario: "a web model without a mode ID", options: { webModel: { label: "Quick" } } },
+  { scenario: "a mode ID that is not one", options: { webModel: { id: "2222", label: "Quick" } } },
+  { scenario: "a web model without a label", options: { webModel: { id: quick.id, label: "" } } },
+  { scenario: "a blank thinking level", options: { webModel: { ...quick, thinking: "" } } },
+  { scenario: "a list of thinking levels", options: { webModel: { ...quick, thinking: ["High"] } } },
+  { scenario: "an unknown web model field", options: { webModel: { ...quick, level: "High" } } },
 ])("refuses $scenario before starting Aside", async ({ options }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
@@ -1697,10 +1932,10 @@ test.each([
 });
 
 test.each([
-  { scenario: "a mode ID that is not one", models: [{ id: "zz", label: "Neon" }] },
-  { scenario: "a blank thinking level", models: [{ ...neon, thinking: ["Low", ""] }] },
-  { scenario: "a single thinking level", models: [{ ...neon, thinking: "Low" }] },
-  { scenario: "an unknown mode field", models: [{ ...neon, selected: "Low" }] },
+  { scenario: "a mode ID that is not one", models: [{ id: "zz", label: "Quick" }] },
+  { scenario: "a blank thinking level", models: [{ ...quick, thinking: ["Low", ""] }] },
+  { scenario: "a single thinking level", models: [{ ...quick, thinking: "Low" }] },
+  { scenario: "an unknown mode field", models: [{ ...quick, selected: "Low" }] },
 ])("refuses a listed mode the reply frame does not describe for $scenario", async ({ models }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {

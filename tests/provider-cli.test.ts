@@ -69,7 +69,7 @@ test("requires the provider's own key before installing or starting the gateway"
 test("refuses a modified cached release before spawning it", () => {
   const directory = cacheDamagedStockRelease();
 
-  const result = run(["serve"], providerKey, { GEMINATION_ASIDE_BIN: root });
+  const result = run(["serve"], providerKey, { GEMINATION_ASIDE_BIN: root, GEMINATION_ASIDE_MODE_ID: "unused" });
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).toContain("SHA-256 mismatch");
   expect(existsSync(join(directory, "gateway.db"))).toBe(false);
@@ -81,6 +81,7 @@ test.each([
   ["explicit empty", { GEMINATION_ASIDE_PROFILE: "" }, "Set both GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT"],
   ["option-style profile", { ...browserBinding, GEMINATION_ASIDE_PROFILE: "--fixture-profile" }, "valid Aside profile ID"],
   ["invalid account email", { ...browserBinding, GEMINATION_GOOGLE_ACCOUNT: "missing-at-sign" }, "account email address"],
+  ["invalid mode", { ...browserBinding, GEMINATION_ASIDE_MODE_ID: "not-a-menu-id" }, "Gemini menu mode ID"],
 ] as const)("rejects %s browser binding before using the cached stock gateway", (_case, env, message) => {
   cacheDamagedStockRelease();
   const result = run(["serve"], providerKey, env);
@@ -121,6 +122,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
   const result = run(["serve", "--port", "8194"], providerKey, {
     ...browserBinding,
     PATH: [root, systemPath].join(delimiter),
+    GEMINATION_ASIDE_MODE_ID: "2222222222222222",
     TMPDIR: root,
     XDG_CONFIG_HOME: root,
     GEMINATION_PROVIDER_ADMIN_TOKEN: "unrelated-admin-token",
@@ -142,6 +144,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
     cwd: directory,
     env: {
       ...browserBinding,
+      GEMINATION_ASIDE_MODE_ID: "2222222222222222",
       API_KEY: providerKey,
       GEMINATION_ASIDE_BIN: aside,
       GEMINATION_DRIVER_BUN: process.execPath,

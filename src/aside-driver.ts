@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,6 +11,10 @@ import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 // A Gemini web mode as the account's model picker lists it. A request may name
 // one of its thinking levels; a reply lists the levels of the mode it checked.
 const webMode = { id: z.string().regex(/^[a-f0-9]{16}$/), label: z.string().min(1) };
+const conversation = z.strictObject({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  turns: z.number().int().min(1).max(128),
+});
 const requestSchema = z.object({
   prompt: z.string().min(1),
   allowResend: z.boolean(),
@@ -16,10 +22,13 @@ const requestSchema = z.object({
   cooldownPath: z.string().min(1),
   webModel: z.object({ ...webMode, thinking: z.string().min(1).optional() }).strict().optional(),
   listModels: z.boolean().optional(),
+  includeConversation: z.boolean().optional(),
+  continuation: conversation.extend({ replyHash: z.string().regex(/^[a-f0-9]{64}$/) }).optional(),
 });
 const replySchema = z.object({
   text: z.string().min(1),
   models: z.array(z.object({ ...webMode, thinking: z.array(z.string().min(1)).optional() }).strict()).min(1).optional(),
+  conversation: conversation.optional(),
 });
 const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
@@ -30,7 +39,7 @@ const resendFrame = "GEMINATION_RESEND/1";
 const continueFrame = "GEMINATION_CONTINUE/1";
 const submitPrefix = "GEMINATION_SUBMIT/1 ";
 const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
-const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|google_sorry_cooldown|web_model_mismatch)$/;
+const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|google_sorry_cooldown|web_model_mismatch|conversation_mismatch)$/;
 // Errors thrown outside submit arrive as Aside error results.
 const pageError = /^Error: Error: ([a-z_]+)(?:\n|$)/;
 
@@ -58,6 +67,7 @@ const networkCooldownExit = 76;
 const modelMismatchExit = 65;
 const exitCodes: Record<string, number> = {
   browser_timeout: timeoutExit, google_sorry: sorryExit, google_sorry_cooldown: networkCooldownExit, web_model_mismatch: modelMismatchExit,
+  conversation_mismatch: 66,
 };
 
 class BrowserDriverError extends Error {
@@ -87,10 +97,13 @@ async function sharedCooldownActive(path: string): Promise<boolean> {
   }
 }
 
-async function runDriver(): Promise<void> {
+async function runDriver(request: z.infer<typeof requestSchema>, upstream: AbortSignal): Promise<void> {
   const target = asideBinding.parse(process.env);
-  const { prompt, allowResend, minSendIntervalMs, cooldownPath, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
+  const { prompt, minSendIntervalMs, cooldownPath, webModel, listModels, continuation, includeConversation } = request;
+  const allowResend = request.allowResend && !continuation;
+  const defaultModeId = webModel ? undefined : target.GEMINATION_ASIDE_MODE_ID;
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
+  upstream.throwIfAborted();
 
   const stop = new AbortController();
   let timedOut = false;
@@ -100,8 +113,7 @@ async function runDriver(): Promise<void> {
     stop.abort();
   }, driverTimeout);
   const cancel = () => stop.abort();
-  process.on("SIGINT", cancel);
-  process.on("SIGTERM", cancel);
+  upstream.addEventListener("abort", cancel, { once: true });
   // The command arguments never contain the model prompt. It reaches Aside in
   // the JSON-RPC request on its stdin.
   const transport = new StdioClientTransport({
@@ -113,11 +125,11 @@ async function runDriver(): Promise<void> {
   const client = new Client({ name: "gemination", version });
   const options = { signal: stop.signal, timeout: driverTimeout };
 
-  async function repl(code: string): Promise<string[]> {
+  async function repl(code: string, callOptions = options): Promise<string[]> {
     const result = replResult.parse(await client.callTool({
       name: "repl",
       arguments: { title: "Gemination", code, profile_id: target.GEMINATION_ASIDE_PROFILE },
-    }, undefined, options));
+    }, undefined, callOptions));
     if (result.isError) {
       const reason = result.content[0]?.text?.match(pageError)?.[1];
       throw pageFailure(reason);
@@ -140,9 +152,15 @@ async function runDriver(): Promise<void> {
     return submitStep(`gemination.submit(${cooldown})`);
   }
 
+  let pageStarted = false;
+  let receivedReply = false;
   try {
     await client.connect(transport, options);
-    const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, minSendIntervalMs, webModel, listModels, driverDeadline });
+    const input = JSON.stringify({
+      email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, minSendIntervalMs, webModel, listModels,
+      defaultModeId, continuation, includeConversation, driverDeadline,
+    });
+    pageStarted = true;
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
     if (!(await send("const request = " + input + ";\n" + pageProgram + "\n"))) {
       throw new BrowserDriverError("missing_verified_browser_submit");
@@ -153,6 +171,7 @@ async function runDriver(): Promise<void> {
     let sends = 1;
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
     if (lines.includes(resendFrame)) {
+      if (!allowResend) throw pageFailure("conversation_mismatch");
       if (await sharedCooldownActive(cooldownPath)) {
         lines = await repl("await gemination.finish(true);");
       } else {
@@ -167,25 +186,54 @@ async function runDriver(): Promise<void> {
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
     const lastSendAgeMs = Math.floor(performance.now() - lastSend);
-    process.stdout.write(JSON.stringify({ text: reply.text, sends, lastSendAgeMs, models: reply.models }));
+    receivedReply = true;
+    process.stdout.write(JSON.stringify({ ...reply, sends, lastSendAgeMs }));
   } catch (error) {
     if (timedOut) throw new BrowserDriverError("browser_timeout", timeoutExit);
     throw error;
   } finally {
     clearTimeout(deadline);
     console.error("navigations=" + navigations);
-    // Ending aside mcp closes the tabs its session opened.
+    upstream.removeEventListener("abort", cancel);
+    if (pageStarted && !receivedReply) {
+      // A failed request may still own its picker and tabs. Cleanup has its
+      // own deadline so it can also finish after a client disconnect.
+      const cleanup = AbortSignal.timeout(6_000);
+      try {
+        await repl("await globalThis.gemination?.cancel();", { signal: cleanup, timeout: 6_000 });
+      } catch {
+        // A disconnected Aside session can no longer accept a cleanup command.
+      }
+    }
     await client.close();
-    process.off("SIGINT", cancel);
-    process.off("SIGTERM", cancel);
   }
 }
 
 if (import.meta.main) {
+  const stop = new AbortController();
+  const cancel = () => stop.abort();
+  process.on("SIGTERM", cancel);
+  process.on("SIGINT", cancel);
+  // The gateway keeps its input pipe open after the JSON line. EOF also
+  // signals cancellation when the parent exits without sending a signal.
+  const pipe = process.env.GEMINATION_DRIVER_CONTROL === "stdin"
+    ? createInterface({ input: process.stdin, crlfDelay: Infinity }) : undefined;
+  pipe?.once("close", cancel);
   try {
-    await runDriver();
+    const input = pipe
+      ? JSON.parse((await once(pipe, "line", { signal: stop.signal }))[0])
+      : await Bun.stdin.json();
+    await runDriver(requestSchema.parse(input), stop.signal);
   } catch (error) {
     console.error(error instanceof BrowserDriverError ? error.message : "browser_driver_failed");
     process.exitCode = error instanceof BrowserDriverError ? error.exitCode : 1;
+  } finally {
+    process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel);
+    if (pipe) {
+      pipe.off("close", cancel);
+      pipe.close();
+      process.stdin.pause();
+    }
   }
 }

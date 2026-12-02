@@ -21,7 +21,7 @@ func TestModelListingUsesConfiguredLimitsForEveryMode(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("GEMINATION_CONTEXT_WINDOW", test.contextEnv)
 			t.Setenv("GEMINATION_MAX_OUTPUT_TOKENS", test.outputEnv)
-			mode := webMode{ID: "2222222222222222", Label: "Neon"}
+			mode := webMode{ID: "2222222222222222", Label: "Quick"}
 			g := startTestGateway(t, driverPlan{Reply: "Answer.", Models: []webMode{mode}})
 			response, body := g.chat(t, validChat)
 			readCompletion(t, response, body)

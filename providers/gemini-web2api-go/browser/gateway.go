@@ -32,6 +32,7 @@ type gateway struct {
 	sorryPath string
 	active    chan struct{}
 	// The fields below belong to the request that holds active.
+	receipts           continuationCache
 	errorReplies       int // consecutive turns Gemini ended with an error sentence
 	lastErrorReply     time.Time
 	errorCooldownUntil time.Time
@@ -105,7 +106,12 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		defer func() { <-g.active }()
 	default:
 		refuseRetry(w, 0)
-		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."})
+		writeAPIError(w, browserBusy)
+		return
+	}
+	prompt, receipt := request.selectPrompt(g.receipts, choice, g.now())
+	if len(prompt) > maxPromptBytes {
+		writeAPIError(w, promptTooLong)
 		return
 	}
 	if g.refuseDuringCooldown(w) {
@@ -121,6 +127,26 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseAccount, err := g.driver.acquireAccount()
+	if err != nil {
+		refuseRetry(w, 0)
+		writeAPIError(w, browserError(err))
+		return
+	}
+	defer releaseAccount()
+	var continuation *browserContinuation
+	if receipt != nil {
+		if g.now().Before(receipt.expires) {
+			continuation = &receipt.browserContinuation
+		} else {
+			// The spacing wait can outlive the receipt.
+			prompt = request.prompt
+			if len(prompt) > maxPromptBytes {
+				writeAPIError(w, promptTooLong)
+				return
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
 	defer cancel()
 	// A request sent again after an error turn may not be resent in a new chat,
@@ -130,13 +156,24 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	listModels := len(g.webModels) == 0
 	g.webModelsMu.Unlock()
 	reply, err := g.driver.run(ctx, driverInput{
-		Prompt:            request.prompt,
-		AllowResend:       g.errorReplies == 0,
-		MinSendIntervalMS: (min(g.policy.minInterval, browserTimeout) + time.Millisecond - 1).Milliseconds(),
-		CooldownPath:      g.sorryPath,
-		WebModel:          choice,
-		ListModels:        listModels,
+		Prompt:              prompt,
+		IncludeConversation: len(request.history) > 0,
+		Continuation:        continuation,
+		AllowResend:         continuation == nil && g.errorReplies == 0,
+		MinSendIntervalMS:   (min(g.policy.minInterval, browserTimeout) + time.Millisecond - 1).Milliseconds(),
+		CooldownPath:        g.sorryPath,
+		WebModel:            choice,
+		ListModels:          listModels,
 	})
+	if errors.Is(err, errDriverBusy) {
+		refuseRetry(w, 0)
+		writeAPIError(w, browserBusy)
+		return
+	}
+	if continuation != nil {
+		// Even a failed send may have advanced the native conversation.
+		g.receipts.consume(receipt.key)
+	}
 	// A failed driver may have sent before losing the reply. Keep the full
 	// interval from its exit when it cannot report a verified send.
 	g.lastSendStart = g.now().Add(-reply.lastSendAge)
@@ -175,12 +212,15 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	// Gemini answered, so earlier error turns are no longer consecutive.
 	g.errorReplies = 0
+	replyHash := sha256.Sum256([]byte(reply.text))
 	text, calls, valid := request.tools.parseReply(reply.text)
 	if !valid {
 		refuseRetry(w, 0)
 		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
 		return
 	}
+	issued := requestMessage{Role: "assistant", Content: text, ToolCalls: calls}
+	request.rememberCalls(&g.receipts, choice, issued, reply.conversation, replyHash, g.now())
 	writeCompletion(w, request.stream, request.model, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})
 }
 
@@ -264,9 +304,15 @@ func invalidRequest(message string) *apiError {
 }
 
 var modelNotFound = &apiError{http.StatusNotFound, "invalid_request_error", "model_not_found", "The requested model is unavailable."}
+var browserBusy = &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."}
+var promptTooLong = &apiError{http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "Formatted prompt exceeds the 96 KiB byte limit."}
 
 func browserError(err error) *apiError {
 	switch {
+	case errors.Is(err, errDriverBusy):
+		return browserBusy
+	case errors.Is(err, errDriverConversationMismatch):
+		return &apiError{http.StatusConflict, "upstream_error", "conversation_mismatch", "The browser could not verify the previous conversation turn."}
 	case errors.Is(err, errDriverModelMismatch):
 		return &apiError{http.StatusUnprocessableEntity, "upstream_error", "web_model_mismatch", "The selected Gemini web model does not match the requested model."}
 	case errors.Is(err, context.DeadlineExceeded):
