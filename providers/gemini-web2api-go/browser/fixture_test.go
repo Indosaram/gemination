@@ -218,6 +218,9 @@ func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) test
 	if err != nil {
 		t.Fatal(err)
 	}
+	// This test double reexecutes this test binary. A race build pauses a
+	// second on exit by default; that is not a gateway send interval.
+	driver.env = append(driver.env, "GORACE=atexit_sleep_ms=0")
 	settings, err := gatewaySettingsFromEnv()
 	if err != nil {
 		t.Fatal(err)
@@ -239,6 +242,7 @@ func (g testGateway) sibling(t *testing.T, now func() time.Time, profile, accoun
 	if err != nil {
 		t.Fatal(err)
 	}
+	driver.env = append(driver.env, "GORACE=atexit_sleep_ms=0")
 	settings, err := gatewaySettingsFromEnv()
 	if err != nil {
 		t.Fatal(err)
