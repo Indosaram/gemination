@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -218,18 +217,22 @@ func decimalParts(number json.Number) (negative bool, digits string, exponent in
 	if significant == "" {
 		return false, "", 0, true
 	}
-	if power != "" {
-		var err error
-		if exponent, err = strconv.ParseInt(power, 10, 64); err != nil {
-			return false, "", 0, false
-		}
-	}
 	// Trailing zeros raise the power of ten; fraction digits lower it.
 	shift := int64(len(digits)-len(significant)) - int64(len(fraction))
-	if (shift > 0 && exponent > math.MaxInt64-shift) || (shift < 0 && exponent < math.MinInt64-shift) {
+	if power == "" {
+		return negative, significant, shift, true
+	}
+	// The written power may lie past the int64 range while the number's power
+	// of ten does not, as in 0.1e9223372036854775808, so the range is checked
+	// after the shift.
+	total, parsed := new(big.Int).SetString(power, 10)
+	if !parsed {
 		return false, "", 0, false
 	}
-	return negative, significant, exponent + shift, true
+	if total.Add(total, big.NewInt(shift)); !total.IsInt64() {
+		return false, "", 0, false
+	}
+	return negative, significant, total.Int64(), true
 }
 
 // compareNumbers orders two JSON numbers exactly. ok is false when either

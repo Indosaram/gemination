@@ -6,7 +6,7 @@ import (
 )
 
 func TestCheckArgumentsComparesNumbersAtTheExponentLimits(t *testing.T) {
-	schema := json.RawMessage(`{"type":"object","properties":{"count":{"type":"integer"},"tiny":{"enum":[1e-9223372036854775808]}}}`)
+	schema := json.RawMessage(`{"type":"object","properties":{"count":{"type":"integer"},"tiny":{"enum":[1e-9223372036854775808]},"huge":{"enum":[1e9223372036854775807]}}}`)
 	tests := []struct{ arguments, problem string }{
 		{`{"count":0.0e-9223372036854775808}`, ""},
 		{`{"count":0e99999999999999999999}`, ""},
@@ -17,6 +17,11 @@ func TestCheckArgumentsComparesNumbersAtTheExponentLimits(t *testing.T) {
 		{`{"tiny":0.001e-9223372036854775806}`, "arguments.tiny is not one of the allowed values"},
 		{`{"tiny":10e-9223372036854775808}`, "arguments.tiny is not one of the allowed values"},
 		{`{"tiny":0.1e-9223372036854775808}`, "arguments.tiny is not one of the allowed values"},
+		// The written power of ten may lie past the int64 range while the value's does not.
+		{`{"count":0.1e9223372036854775808}`, ""},
+		{`{"huge":0.1e9223372036854775808}`, ""},
+		{`{"huge":1e9223372036854775808}`, "arguments.huge is not one of the allowed values"},
+		{`{"tiny":10e-9223372036854775809}`, ""},
 	}
 	for _, test := range tests {
 		if problem := checkArguments(schema, test.arguments); problem != test.problem {
