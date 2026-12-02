@@ -32,7 +32,7 @@ let attempts = 0;
 
 // Google answers unusual traffic from a network with its /sorry/ page instead
 // of Gemini. The program never interacts with that page: it throws
-// google_sorry, and the gateway stops every request of the account for a
+// google_sorry, and the gateway stops every account on the machine for a
 // cooldown.
 function checkGooglePage(href) {
   const url = new URL(href);

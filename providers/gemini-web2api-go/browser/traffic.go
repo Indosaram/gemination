@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -30,9 +28,10 @@ type trafficPolicy struct {
 	retryDelay time.Duration // minimum wait after an error turn before the account sends again
 	limit      int           // consecutive error turns that start the cooldown
 	cooldown   time.Duration // time the account sends nothing after reaching the limit
-	// sorryCooldown is the time the account sends nothing after Google showed
-	// its unusual-traffic page. The cooldown is recorded under stateDir so
-	// every gateway of the same Aside profile and Google account stops.
+	// sorryCooldown is the time no account sends after Google showed its
+	// unusual-traffic page. Google answers a whole network that way, so the
+	// cooldown is recorded once under stateDir and stops every gateway, of any
+	// account, that uses the same state directory.
 	sorryCooldown time.Duration
 	stateDir      string
 }
@@ -87,12 +86,11 @@ func refuseRetry(w http.ResponseWriter, wait time.Duration) {
 	w.Header().Set("X-Should-Retry", "false")
 }
 
-// googleCooldownPath is the file that records the Google cooldown of one Aside
-// profile and Google account. Its name is a digest, so the directory does not
-// show the account.
-func googleCooldownPath(stateDir, profile, account string) string {
-	digest := sha256.Sum256([]byte(profile + "\n" + account))
-	return filepath.Join(stateDir, "gemination", "google-cooldown", hex.EncodeToString(digest[:]))
+// googleCooldownPath is the file that records the Google cooldown of the
+// network. It holds no account, because Google's page applies to every
+// account sent from the same network.
+func googleCooldownPath(stateDir string) string {
+	return filepath.Join(stateDir, "gemination", "google-cooldown", "network")
 }
 
 type googleCooldownRecord struct {
@@ -100,9 +98,9 @@ type googleCooldownRecord struct {
 	Code  string    `json:"code"`
 }
 
-// googleCooldown is the time left before the account may send again after
-// Google's unusual-traffic page. A record that cannot be read stops the
-// account for a whole cooldown, because the page may have been shown.
+// googleCooldown is the time left before any account may send again after
+// Google's unusual-traffic page. A record that cannot be read stops sending
+// for a whole cooldown, because the page may have been shown.
 func (g *gateway) googleCooldown() time.Duration {
 	until := g.sorryUntil
 	data, err := os.ReadFile(g.sorryPath)
@@ -121,9 +119,9 @@ func (g *gateway) googleCooldown() time.Duration {
 	return until.Sub(g.now())
 }
 
-// recordGoogleSorry starts the account's Google cooldown and returns its length.
-// The gateway keeps the cooldown in memory as well, so a record it cannot
-// write still stops this gateway.
+// recordGoogleSorry starts the network's Google cooldown and returns its
+// length. The gateway keeps the cooldown in memory as well, so a record it
+// cannot write still stops this gateway.
 func (g *gateway) recordGoogleSorry() time.Duration {
 	g.sorryUntil = g.now().Add(g.policy.sorryCooldown)
 	if err := writeGoogleCooldown(g.sorryPath, googleCooldownRecord{Until: g.sorryUntil.UTC(), Code: "google_sorry"}); err != nil {

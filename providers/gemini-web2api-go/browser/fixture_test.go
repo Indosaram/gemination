@@ -18,8 +18,14 @@ const (
 	testAPIKey  = "fixture-gateway-key"
 	testProfile = "fixture-profile"
 	testAccount = "fixture@example.invalid"
-	chatPath    = "/v1/chat/completions"
+	// otherProfile and otherAccount are a second slot on the same machine.
+	otherProfile = "other-profile"
+	otherAccount = "other@example.invalid"
+	chatPath     = "/v1/chat/completions"
 )
+
+// fixtureSlots maps each Aside profile the fixture driver accepts to its Google account.
+var fixtureSlots = map[string]string{testProfile: testAccount, otherProfile: otherAccount}
 
 var secretEnvironment = [...]string{
 	"API_KEY", "ADMIN_TOKEN", "GEMINATION_PROVIDER_API_KEY", "GEMINATION_PROVIDER_ADMIN_TOKEN", "UNRELATED_SECRET",
@@ -58,7 +64,7 @@ func runDriverFixture() int {
 	if err != nil {
 		return 1
 	}
-	if _, err := runs.WriteString("run\n"); err != nil || runs.Close() != nil {
+	if _, err := runs.WriteString("run " + os.Getenv("GEMINATION_ASIDE_PROFILE") + "\n"); err != nil || runs.Close() != nil {
 		return 1
 	}
 	for _, key := range secretEnvironment {
@@ -66,7 +72,7 @@ func runDriverFixture() int {
 			return 1
 		}
 	}
-	if os.Getenv("GEMINATION_ASIDE_PROFILE") != testProfile || os.Getenv("GEMINATION_GOOGLE_ACCOUNT") != testAccount ||
+	if account, known := fixtureSlots[os.Getenv("GEMINATION_ASIDE_PROFILE")]; !known || os.Getenv("GEMINATION_GOOGLE_ACCOUNT") != account ||
 		!filepath.IsAbs(os.Getenv("GEMINATION_ASIDE_BIN")) || os.Getenv("HOME") != filepath.Dir(scriptPath) {
 		return 1
 	}
@@ -168,10 +174,13 @@ func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) test
 	return testGateway{server: server, scriptPath: scriptPath}
 }
 
-// sibling starts a second gateway with g's driver, account and state
-// directory, as a second gateway process on the same machine would run.
-func (g testGateway) sibling(t *testing.T, now func() time.Time) testGateway {
+// sibling starts a second gateway for the slot of profile and account with
+// g's driver script and state directory, as another gateway process on the
+// same machine would run.
+func (g testGateway) sibling(t *testing.T, now func() time.Time, profile, account string) testGateway {
 	t.Helper()
+	t.Setenv("GEMINATION_ASIDE_PROFILE", profile)
+	t.Setenv("GEMINATION_GOOGLE_ACCOUNT", account)
 	driver, err := driverFromEnv()
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +189,8 @@ func (g testGateway) sibling(t *testing.T, now func() time.Time) testGateway {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GEMINATION_ASIDE_PROFILE", testProfile)
+	t.Setenv("GEMINATION_GOOGLE_ACCOUNT", testAccount)
 	server := httptest.NewServer(newGateway(testAPIKey, driver, policy, now).handler())
 	server.Client().Timeout = 10 * time.Second
 	t.Cleanup(server.Close)

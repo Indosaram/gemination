@@ -39,8 +39,6 @@ var inheritedDriverEnv = [...]string{
 type browserDriver struct {
 	bunPath    string
 	scriptPath string
-	profile    string
-	account    string
 	env        []string
 }
 
@@ -74,7 +72,7 @@ func driverFromEnv() (browserDriver, error) {
 			env = append(env, key+"="+value)
 		}
 	}
-	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, profile: profile, account: account, env: env}, nil
+	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env}, nil
 }
 
 var (

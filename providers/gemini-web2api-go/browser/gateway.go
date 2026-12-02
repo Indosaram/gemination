@@ -41,7 +41,7 @@ type gateway struct {
 func newGateway(apiKey string, driver browserDriver, policy trafficPolicy, now func() time.Time) *gateway {
 	return &gateway{
 		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: policy, now: now,
-		sorryPath: googleCooldownPath(policy.stateDir, driver.profile, driver.account),
+		sorryPath: googleCooldownPath(policy.stateDir),
 		active:    make(chan struct{}, 1),
 	}
 }
@@ -117,7 +117,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 			case <-r.Context().Done():
 				return
 			}
-			// Another gateway of the account may have met Google's page meanwhile.
+			// Another gateway on this machine may have met Google's page meanwhile.
 			if g.refuseDuringCooldown(w) {
 				return
 			}
@@ -160,10 +160,10 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	writeCompletion(w, request.stream, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})
 }
 
-var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_error", "google_sorry_cooldown", "Google reported unusual traffic from this network; the account is cooling down."}
+var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_error", "google_sorry_cooldown", "Google reported unusual traffic from this network; no account sends until the cooldown ends."}
 
-// refuseDuringCooldown answers 429 without reaching Gemini while the account
-// cools down.
+// refuseDuringCooldown answers 429 without reaching Gemini while the network
+// or the account cools down.
 func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
 	if wait := g.googleCooldown(); wait > 0 {
 		refuseRetry(w, wait)
