@@ -26,6 +26,7 @@ const replResult = z.object({
 });
 const replyPrefix = "GEMINATION_REPLY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
+const continueFrame = "GEMINATION_CONTINUE/1";
 // Aside reports an error thrown by the page program as "Error: <error>" followed by its stack.
 const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|web_model_mismatch)(?:\n|$)/;
 
@@ -97,8 +98,8 @@ async function runDriver(): Promise<void> {
     }
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
-  // Each submit opens exactly one new chat tab, the page program's only
-  // navigation, so the driver counts navigations here and reports them on stderr.
+  // A submit can open one new chat tab, the page program's only navigation.
+  // The driver reports the count on stderr.
   let navigations = 0;
   function submit(code: string): Promise<string[]> {
     navigations++;
@@ -114,8 +115,8 @@ async function runDriver(): Promise<void> {
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
     if (lines.includes(resendFrame)) {
       if (await sharedCooldownActive(cooldownPath)) throw new BrowserDriverError("google_sorry_cooldown", networkCooldownExit);
-      await submit("");
-      sends++;
+      const submitted = await submit("");
+      if (!submitted.includes(continueFrame)) sends++;
       lines = await repl("await gemination.finish();");
     }
     const replies = lines.filter(line => line.startsWith(replyPrefix));

@@ -13,10 +13,10 @@
 // starting a reply. When the first chat still has no chat ID and no response
 // 40 s after the prompt was sent, 45 s remain before the reply deadline and
 // request.allowResend is true, finish prints GEMINATION_RESEND/1 and keeps the
-// tab open, and the driver runs submit and finish once more in a new chat. The
-// resend presses Enter only with 30 s left. The page sends a prompt at most
-// twice, and a resend cannot repeat a tool's effect: the gateway receives only
-// the reply of the attempt that answered.
+// tab open. Submit checks the first chat again before opening a new tab and
+// before closing the first one. If the first chat has started, finish reads
+// that reply. Otherwise the resend presses Enter only with 30 s left. The
+// gateway receives only the reply of the attempt that answered.
 //
 // The model picker belongs to the account, so all its tabs show the same
 // checked mode. request.webModel names a listed mode by its data-mode-id and
@@ -53,6 +53,7 @@ let tab;
 // The address the tab showed and the time when the latest prompt was sent.
 let sentHref;
 let sentAt;
+let canResend = request.allowResend === true;
 // The modes the picker listed in the latest submit, and the mode and thinking
 // level to put back.
 let models;
@@ -75,6 +76,12 @@ function checkAddress(href, freshChat) {
   const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
   const correctPath = url.pathname === chatRoot || (!freshChat && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
+}
+
+async function chatStarted(chat) {
+  const href = chat.url();
+  checkAddress(href, false);
+  return href !== sentHref || (await chat.locator("model-response").count()) > 0;
 }
 
 // Throws account_mismatch unless the account link's label names this account.
@@ -307,11 +314,23 @@ globalThis.gemination = {
   // session's last tab would end the REPL session.
   async submit() {
     const stalled = tab;
+    if (stalled && await chatStarted(stalled)) {
+      console.log("GEMINATION_CONTINUE/1");
+      return;
+    }
     // The program's only navigation: a new tab at this account's chat root.
-    // Every check and read after it uses this tab's address and DOM.
     tab = await openTab("https://gemini.google.com" + accountPath);
     try {
-      if (stalled) await closeTab(stalled);
+      if (stalled) {
+        checkGooglePage(tab.url());
+        if (await chatStarted(stalled)) {
+          await closeTab(tab);
+          tab = stalled;
+          console.log("GEMINATION_CONTINUE/1");
+          return;
+        }
+        await closeTab(stalled);
+      }
       await snapshot(tab, { interactive: true });
       await verifyAccount(true);
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
@@ -365,20 +384,16 @@ globalThis.gemination = {
       // Use the response toolbar and the composer's generation state before reading the answer.
       const completed = tab.locator("model-response message-actions copy-button button");
       const decideAt = sentAt + resendDecisionDelay;
-      // A resend is sent at least 40 s after the start, so its own decision would
-      // leave less than the margin: the page resends a prompt at most once.
-      if (request.allowResend === true && replyDeadline - decideAt >= resendDecisionMargin) {
+      if (canResend && replyDeadline - decideAt >= resendDecisionMargin) {
         let started = true;
         try {
           await completed.waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
         } catch (error) {
           if (!isTimeout(error)) throw error;
-          checkGooglePage(tab.url());
-          // Gemini gives an accepted prompt a chat ID in the address and a response element.
-          started = replyDeadline - Date.now() < resendDecisionMargin || tab.url() !== sentHref ||
-            await tab.locator("model-response").count() > 0;
+          started = await chatStarted(tab) || replyDeadline - Date.now() < resendDecisionMargin;
         }
         if (!started) {
+          canResend = false;
           resend = true;
           console.log("GEMINATION_RESEND/1");
           return;

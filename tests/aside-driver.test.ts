@@ -377,11 +377,15 @@ test.each([
 // answers or never shows a reply. Time moves only when the page sends, when a
 // reply wait times out (by its timeout plus overrun) and when resendOpenAt
 // sets it as the second chat opens.
-function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt }: {
+type LateProgress = "chat ID" | "response element";
+
+function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen }: {
   allowResend?: boolean; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
+  progressOnOpen?: LateProgress;
 }) {
   let now = 0;
+  let lateProgress: LateProgress | undefined;
   const opened: string[] = [];
   const closed: string[] = [];
   const frames: string[] = [];
@@ -396,23 +400,29 @@ function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = fals
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
       const id = "tab-" + (opened.length + 1);
-      const answer = answers[opened.length];
+      let answer = answers[opened.length];
       opened.push(id);
-      if (id === "tab-2" && resendOpenAt !== undefined) now = resendOpenAt;
+      if (id === "tab-2") {
+        if (resendOpenAt !== undefined) now = resendOpenAt;
+        if (progressOnOpen) lateProgress = progressOnOpen;
+      }
+      const firstProgress = () => id === "tab-1" ? lateProgress : undefined;
       let sent = false;
       return {
         id,
-        url: () => sent && chatId ? url + "/c" + id : url,
+        url: () => sent && (chatId || firstProgress() === "chat ID") ? url + "/c" + id : url,
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
-            if (!selector.includes("copy-button") || answer !== undefined) return;
+            if (!selector.includes("copy-button")) return;
+            if (firstProgress()) answer = "answer from tab-1";
+            if (answer !== undefined) return;
             timeouts.push(timeout);
             now += timeout + overrun;
             throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
           },
           count: () => Number(sent && (answer !== undefined
             ? selector === "model-response" || selector.endsWith(".markdown")
-            : response && selector === "model-response")),
+            : (response || firstProgress() === "response element") && selector === "model-response")),
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
@@ -425,7 +435,7 @@ function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = fals
     },
     closeTab: (tab: { id: string }) => { closed.push(tab.id); },
   };
-  return { state, opened, closed, frames, presses, timeouts };
+  return { state, opened, closed, frames, presses, timeouts, startFirst: (progress: LateProgress) => { lateProgress = progress; } };
 }
 
 test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s after sending it", async () => {
@@ -442,6 +452,28 @@ test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s a
   expect(page.frames).toEqual(['GEMINATION_REPLY/1 {"text":"answer from tab-2"}']);
   expect({ opened: page.opened, closed: page.closed, presses: page.presses })
     .toEqual({ opened: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"] });
+});
+
+test.each([
+  { stage: "between calls", progress: "chat ID", extraTab: false },
+  { stage: "between calls", progress: "response element", extraTab: false },
+  { stage: "while opening the second tab", progress: "chat ID", extraTab: true },
+  { stage: "while opening the second tab", progress: "response element", extraTab: true },
+] as const)("reads the first reply when a $progress appears $stage", async ({ progress, extraTab }) => {
+  const page = resendPage({ answers: [undefined, "answer from tab-2"], progressOnOpen: extraTab ? progress : undefined });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect(page.frames).toEqual(["GEMINATION_RESEND/1"]);
+
+  if (!extraTab) page.startFirst(progress);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+
+  expect({ opened: page.opened, closed: page.closed, presses: page.presses, reply: page.frames.at(-1) }).toEqual({
+    opened: extraTab ? ["tab-1", "tab-2"] : ["tab-1"], closed: extraTab ? ["tab-2", "tab-1"] : ["tab-1"],
+    presses: ["tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
+  });
 });
 
 test.each([
@@ -873,6 +905,24 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2 });
     expect(result.error).toBe("navigations=2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reports one send when the first reply starts before replacement", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `(code, profile, call) => {
+      const text = value => ({ content: [{ type: "text", text: value }] });
+      if (call === 1) return text("GEMINATION_RESEND/1");
+      if (call === 2) return text("GEMINATION_CONTINUE/1");
+      if (call === 3) return text('GEMINATION_REPLY/1 {"text":"first chat"}');
+      return text("");
+    }`);
+    const result = await runDriver(aside, "fixture");
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.raw)).toEqual({ text: "first chat", sends: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
