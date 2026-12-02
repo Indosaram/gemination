@@ -727,7 +727,7 @@ function pickerPage({
   onModeRead,
   onLevelRead,
   allowResend = true, elapsedBeforePage = 0,
-  replacementHrefOnFill,
+  replacementHrefOnFill, slowPreparation,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -745,6 +745,7 @@ function pickerPage({
   allowResend?: boolean;
   elapsedBeforePage?: number;
   replacementHrefOnFill?: string;
+  slowPreparation?: "fill" | "account visibility" | "account label";
 } = {}) {
   let now = elapsedBeforePage;
   let checked = checkedMode.id;
@@ -752,6 +753,7 @@ function pickerPage({
   let submenuOpen = false;
   let labelAfterFill: string | undefined;
   let lateFirstReply: string | undefined;
+  let preparationDelayed = false;
   const trace = {
     opened: [] as string[], closed: [] as string[], frames: [] as string[], fills: [] as string[],
     sends: [] as string[], choices: [] as string[], menuClicks: 0,
@@ -768,6 +770,12 @@ function pickerPage({
     if (newLevel) thinking.selected[checked] = newLevel;
   };
   const timedOut = (step: string): never => { throw new Error(`locator.${step}: Timeout 4000ms exceeded.`); };
+  const delayPreparation = (step: NonNullable<typeof slowPreparation>, timeout: number | undefined) => {
+    if (step !== slowPreparation || preparationDelayed) return;
+    preparationDelayed = true;
+    now += timeout ?? 30_000;
+    timedOut(step);
+  };
   const item = (mode: { id: string; label: string }) => {
     const label = mode.id === webModel?.id ? labelAfterFill ?? mode.label : mode.label;
     return {
@@ -939,6 +947,9 @@ function pickerPage({
         }
         return {
           waitFor: ({ timeout }: { timeout: number }) => {
+            if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
+              delayPreparation("account visibility", timeout);
+            }
             if (sent && answer() === undefined && selector.includes("copy-button")) {
               now += timeout;
               timedOut("waitFor");
@@ -952,7 +963,12 @@ function pickerPage({
             return Number(sent && answer() !== undefined && (selector === "model-response" || selector.endsWith(".markdown")));
           },
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer() }) }),
-          getAttribute: accountLabel,
+          getAttribute: (_name: string, options?: { timeout: number }) => {
+            if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
+              delayPreparation("account label", options?.timeout);
+            }
+            return accountLabel();
+          },
         };
       };
       return {
@@ -960,7 +976,8 @@ function pickerPage({
         evaluate: <T>(read: () => T) => evaluateInPage(read, visibleHref, accountLabel()),
         getByRole: () => ({
           waitFor: () => {},
-          fill: () => {
+          fill: (_value: string, options?: { timeout: number }) => {
+            delayPreparation("fill", options?.timeout);
             if (fillError) throw new Error(fillError);
             trace.fills.push(open ? "menu open" : checked);
             if (afterFill) changeSelection(afterFill);
@@ -1011,6 +1028,19 @@ test.each([true, false])("restores the model and level within the driver deadlin
   await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
   expect({ closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
     closed: ["tab-1 " + hydrogen.id], sends: [neon.id], level: "Low",
+  });
+  expect(page.elapsed()).toBeLessThan(115_000);
+});
+
+test.each(["fill", "account visibility", "account label"] as const)("restores the picker before the driver expires when preparation stalls at %s", async slowPreparation => {
+  const page = pickerPage({
+    webModel: { ...neon, thinking: "High" }, elapsedBeforePage: 105_000, slowPreparation,
+  });
+
+  const [outcome] = await Promise.allSettled([runPage(page.state)]);
+  expect({ outcome, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toMatchObject({
+    outcome: { status: "rejected", reason: { message: "browser_timeout" } },
+    closed: ["tab-1 " + hydrogen.id], sends: [], level: "Low",
   });
   expect(page.elapsed()).toBeLessThan(115_000);
 });

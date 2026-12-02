@@ -96,15 +96,8 @@ function checkLabel(label) {
 async function verifyAccount(freshChat) {
   checkAddress(tab.url(), freshChat);
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  let label;
-  if (freshChat) {
-    await account.waitFor({ state: "visible", timeout: 12000 });
-    label = await account.getAttribute("aria-label");
-  } else {
-    // The final check shares the reply budget, so a late reply still ends as browser_timeout.
-    await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout }));
-    label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }));
-  }
+  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }));
+  const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }));
   checkLabel(label);
 }
 
@@ -454,7 +447,7 @@ globalThis.gemination = {
       await snapshot(tab, { interactive: true });
       await verifyAccount(true);
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
-      await editor.waitFor({ state: "visible", timeout: 12000 });
+      await beforeDeadline(timeout => editor.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
       if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
       models = undefined;
       if (request.webModel) {
@@ -472,7 +465,7 @@ globalThis.gemination = {
           // A plain request sends with the mode on screen and lists no modes.
         }
       }
-      await editor.fill(request.prompt);
+      await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
       await verifyAccount(true);
       return true;
     } catch (error) {
