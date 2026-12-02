@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"syscall"
 )
 
@@ -21,4 +22,19 @@ func tryBrowserAccountLock(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+func startWithAccountLock(cmd *exec.Cmd, lease *os.File) error {
+	process, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return err
+	}
+	var childHandle syscall.Handle
+	err = syscall.DuplicateHandle(process, syscall.Handle(lease.Fd()), process, &childHandle, 0, true, syscall.DUPLICATE_SAME_ACCESS)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(childHandle)
+	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{childHandle}}
+	return cmd.Start()
 }

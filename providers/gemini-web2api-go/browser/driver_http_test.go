@@ -78,16 +78,27 @@ func TestChatRejectsConcurrentDriverSubmission(t *testing.T) {
 }
 
 func TestDriverReceivesCancellationBeforeItExits(t *testing.T) {
-	g := startTestGateway(t, driverPlan{UntilParentCloses: true})
+	t.Run("client disconnect", func(t *testing.T) { checkCanceledDriver(t, 0, context.Canceled) })
+	t.Run("Google refusal while cleaning up", func(t *testing.T) { checkCanceledDriver(t, driverSorryExit, errDriverSorry) })
+}
+
+func checkCanceledDriver(t *testing.T, exitCode int, want error) {
+	t.Helper()
+	g := startTestGateway(t, driverPlan{UntilParentCloses: true, ExitCode: exitCode})
 	d, err := driverFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
+	lease, err := d.acquireAccount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		_, err := d.run(ctx, driverInput{Prompt: "fixture", CooldownPath: googleCooldownPath(os.Getenv("XDG_STATE_HOME"))})
+		_, err := d.run(ctx, driverInput{Prompt: "fixture", CooldownPath: googleCooldownPath(os.Getenv("XDG_STATE_HOME"))}, lease)
 		finished <- err
 	}()
 	for {
@@ -105,8 +116,8 @@ func TestDriverReceivesCancellationBeforeItExits(t *testing.T) {
 	cancel()
 	select {
 	case err := <-finished:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled request returned %v", err)
+		if !errors.Is(err, want) {
+			t.Fatalf("canceled request returned %v, want %v", err, want)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("driver did not exit after cleanup")

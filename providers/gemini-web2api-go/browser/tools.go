@@ -145,12 +145,18 @@ func validToolSchema(raw json.RawMessage) bool {
 	}
 }
 
+type parsedToolReply struct {
+	text             string
+	calls            []app.ToolCall
+	hasRejectionNote bool
+}
+
 // parseReply returns the reply text and the calls that may run. Calls that
 // name another tool or break its parameters schema are replaced by a note in
 // the text, so the client and the next turn see why nothing ran.
-func (policy toolPolicy) parseReply(text string) (string, []app.ToolCall, bool) {
+func (policy toolPolicy) parseReply(text string) (parsedToolReply, bool) {
 	if len(policy.allowed) == 0 {
-		return text, nil, true
+		return parsedToolReply{text: text}, true
 	}
 	clean, calls := app.ParseToolCalls(text, policy.nonce)
 	permitted := calls[:0]
@@ -172,7 +178,7 @@ func (policy toolPolicy) parseReply(text string) (string, []app.ToolCall, bool) 
 		clean = strings.TrimSpace(clean + "\n\n" + strings.Join(notes, "\n"))
 	}
 	if len(permitted) == 0 && (policy.requireCall || clean == "") || len(permitted) > 1 && !policy.allowParallel {
-		return "", nil, false
+		return parsedToolReply{}, false
 	}
-	return clean, permitted, true
+	return parsedToolReply{text: clean, calls: permitted, hasRejectionNote: len(notes) > 0}, true
 }

@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"syscall"
 )
 
@@ -21,4 +22,10 @@ func tryBrowserAccountLock(path string) (*os.File, error) {
 		return nil, err
 	}
 	return file, nil
+}
+
+func startWithAccountLock(cmd *exec.Cmd, lease *os.File) error {
+	// flock belongs to the open file description shared by these descriptors.
+	cmd.ExtraFiles = []*os.File{lease}
+	return cmd.Start()
 }

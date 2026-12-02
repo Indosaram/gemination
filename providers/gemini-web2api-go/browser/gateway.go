@@ -127,13 +127,13 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	releaseAccount, err := g.driver.acquireAccount()
+	lease, err := g.driver.acquireAccount()
 	if err != nil {
 		refuseRetry(w, 0)
 		writeAPIError(w, browserError(err))
 		return
 	}
-	defer releaseAccount()
+	defer lease.Close()
 	var continuation *browserContinuation
 	if receipt != nil {
 		if g.now().Before(receipt.expires) {
@@ -164,12 +164,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		CooldownPath:        g.sorryPath,
 		WebModel:            choice,
 		ListModels:          listModels,
-	})
-	if errors.Is(err, errDriverBusy) {
-		refuseRetry(w, 0)
-		writeAPIError(w, browserBusy)
-		return
-	}
+	}, lease)
 	if continuation != nil {
 		// Even a failed send may have advanced the native conversation.
 		g.receipts.consume(receipt.key)
@@ -212,16 +207,20 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	// Gemini answered, so earlier error turns are no longer consecutive.
 	g.errorReplies = 0
-	replyHash := sha256.Sum256([]byte(reply.text))
-	text, calls, valid := request.tools.parseReply(reply.text)
+	parsed, valid := request.tools.parseReply(reply.text)
 	if !valid {
 		refuseRetry(w, 0)
 		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
 		return
 	}
-	issued := requestMessage{Role: "assistant", Content: text, ToolCalls: calls}
-	request.rememberCalls(&g.receipts, choice, issued, reply.conversation, replyHash, g.now())
-	writeCompletion(w, request.stream, request.model, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})
+	// A rejection note exists only in the public transcript. Replay that transcript
+	// on the next request so Gemini sees which calls did not run.
+	if !parsed.hasRejectionNote {
+		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
+		replyHash := sha256.Sum256([]byte(reply.text))
+		request.rememberCalls(&g.receipts, choice, issued, reply.conversation, replyHash, g.now())
+	}
+	writeCompletion(w, request.stream, request.model, completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls})
 }
 
 var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_error", "google_sorry_cooldown", "Google reported unusual traffic from this network; no account sends until the cooldown ends."}

@@ -78,14 +78,24 @@ func trafficPolicyFromEnv() (trafficPolicy, error) {
 		}
 		policy.minInterval = interval
 	}
-	if state := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(state) {
-		policy.stateDir = state
-	} else if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-		policy.stateDir = filepath.Join(home, ".local", "state")
-	} else {
-		return policy, errors.New("XDG_STATE_HOME or the home directory must be an absolute path to record Google cooldowns")
+	state, err := browserStateDir()
+	if err != nil {
+		return policy, err
 	}
+	policy.stateDir = state
 	return policy, nil
+}
+
+// All gateways of this OS user share account locks and cooldowns in this
+// directory, including services configured with XDG_STATE_HOME alone.
+func browserStateDir() (string, error) {
+	if state := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(state) {
+		return state, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		return filepath.Join(home, ".local", "state"), nil
+	}
+	return "", errors.New("XDG_STATE_HOME or the home directory must be an absolute path for browser gateway state")
 }
 
 // refuseRetry tells the client not to send the request again on its own. A

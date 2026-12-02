@@ -289,7 +289,7 @@ Aside 게이트웨이는 모든 모델의 `max_model_len`과 `max_output_tokens`
 
 OMP에서 파일을 읽고 쓰려면 작업 폴더에서 `omp --model gemination/gemini-web --tools read,write`로 실행하세요. `models.yml` 등에 프로바이더를 직접 등록한 경우에는 `--no-tools --tools read,write`로 두 내장 도구만 허용할 수 있습니다. 새로 설치한 OMP 확장으로 프로바이더를 불러오는 환경에서는 `--no-tools`를 생략해야 합니다.
 
-도구 결과가 돌아오면 게이트웨이는 직전 호출과 요청 기록을 대조합니다. 저장된 대화의 계정, 답변 수, 마지막 답변 본문까지 일치해야 그 대화에 새 도구 결과를 보냅니다. 저장된 대화가 달라졌으면 결과를 보내기 전에 요청을 중단합니다. 처음 보는 요청이나 만료된 호출은 전체 기록으로 새 대화를 시작합니다.
+도구 결과가 돌아오면 게이트웨이는 직전 호출과 요청 기록을 대조합니다. 저장된 대화의 계정, 답변 수, 마지막 답변 본문까지 일치해야 그 대화에 새 결과를 보냅니다. 대화가 달라졌으면 전송 전에 중단합니다. 첫 요청에서 모드 메뉴를 확인할 수 없거나 호출 기록이 만료된 경우에는 다음 요청의 전체 기록으로 새 대화를 시작합니다. 같은 상태 폴더를 쓰는 게이트웨이는 한 계정의 웹 요청과 모드 복구가 끝날 때까지 다른 요청에 429 `browser_busy`를 반환합니다.
 
 Gemini Web이 답 대신 자체 오류 문장(`I encountered an error doing what you asked. Could you try again?` 또는 `Sorry, something went wrong. Please try your request again.`)만 보이고 함수 호출이 없으면 502 `gemini_error_reply`(type `upstream_error`)를 반환합니다. 도구는 실행되지 않았으므로 클라이언트가 같은 요청을 다시 보내면 됩니다. 게이트웨이는 스스로 다시 보내지 않습니다. 문장이 더 긴 답의 일부이거나 함수 호출과 함께 오면 평소처럼 처리합니다. 연속된 오류 문장 턴 수는 게이트웨이가 셉니다. 정상 답이 오면 0으로 돌아갑니다. 첫 오류 문장 뒤 다음 전송은 그 턴이 끝난 뒤 `GEMINATION_ERROR_REPLY_RETRY_DELAY`(기본 `15s`, 0 이상)가 지날 때까지 기다리고, 새 채팅으로 다시 보내지 않습니다. 연속 `GEMINATION_ERROR_REPLY_LIMIT`(기본 `2`, 1 이상)번째 오류 문장과, 드라이버가 이미 새 채팅으로 다시 보낸 턴의 오류 문장에는 `X-Should-Retry: false`를 붙입니다. 한도에 닿으면 그때부터 `GEMINATION_ERROR_REPLY_COOLDOWN`(기본 `15m`, 0보다 큼) 동안 모든 요청에 Gemini로 보내지 않고 바로 429 `gemini_error_cooldown`(type `rate_limit_error`)과 `Retry-After`(남은 초), `X-Should-Retry: false`를 돌려줍니다. OMP는 한 요청을 최대 6번 보내지만, 기본값에서 이 규칙으로 Gemini에 보내는 것은 최대 2번입니다. 기간은 Go 형식(`15s`, `15m`)으로 쓰고, 값이 잘못되면 게이트웨이가 시작하지 않습니다. 이 상태는 메모리에만 있어 게이트웨이를 다시 시작하면 지워집니다.
 

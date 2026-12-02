@@ -176,7 +176,7 @@ type driverInput struct {
 }
 
 // run sends one request through the browser driver.
-func (d browserDriver) run(ctx context.Context, request driverInput) (driverReply, error) {
+func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.File) (driverReply, error) {
 	input, err := json.Marshal(request)
 	if err != nil {
 		return driverReply{}, fmt.Errorf("encode driver input: %w", err)
@@ -199,7 +199,7 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 	}
 	defer stdin.Close()
 	cmd.Cancel = stdin.Close
-	if err := cmd.Start(); err != nil {
+	if err := startWithAccountLock(cmd, lease); err != nil {
 		return driverReply{}, err
 	}
 	_, writeErr := stdin.Write(append(input, '\n'))
@@ -211,12 +211,14 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 	switch {
 	case output.overflow:
 		return driverReply{}, errDriverOutputLimit
+	// A confirmed refusal from Google must still establish the shared cooldown
+	// if the outer deadline expires while the browser is restoring its picker.
+	case errors.As(err, &exit) && exit.ExitCode() == driverSorryExit:
+		return driverReply{}, errDriverSorry
 	case ctx.Err() != nil:
 		return driverReply{}, ctx.Err()
 	case errors.As(err, &exit) && exit.ExitCode() == driverTimeoutExit:
 		return driverReply{}, errDriverTimeout
-	case errors.As(err, &exit) && exit.ExitCode() == driverSorryExit:
-		return driverReply{}, errDriverSorry
 	case errors.As(err, &exit) && exit.ExitCode() == driverNetworkCooldownExit:
 		return driverReply{}, errDriverNetworkCooldown
 	case errors.As(err, &exit) && exit.ExitCode() == driverModelMismatchExit:

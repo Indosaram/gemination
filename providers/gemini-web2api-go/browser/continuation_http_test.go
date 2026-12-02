@@ -62,17 +62,18 @@ func TestContinuationChainsCanonicalOMPToolCallsBeyondFullPromptLimit(t *testing
 	const html = `{"path":"index.html","content":"<main data-title=\"A & B\">ok</main>"}`
 	const largeOffset = `{"offset":9223372036854775807}`
 	history := []requestMessage{{Role: "user", Content: "earlier task " + strings.Repeat("x", 85<<10)}}
-	firstReply := "  preparing the files\n\n" + boundCall("write", html) + "\n\n" + boundCall("seek", largeOffset) + "\n"
+	firstReply := "  preparing the files\n\n" + boundCall("write", html) + "\n\n" + boundCall("seek", largeOffset) + "\n\n" + boundCall("seek", `{"offset":0}`) + "\n"
 	g := startTestGateway(t, receiptPlan(1, firstReply))
 	response, body := g.sendChat(t, receiptChat(history))
-	issued := issuedCalls(t, response, body, 2)
+	issued := issuedCalls(t, response, body, 3)
 	firstNonce := requestNonce(t, g)
 	firstHash := sha256.Sum256([]byte(strings.ReplaceAll(firstReply, "{{NONCE}}", firstNonce)))
 	// OMP decodes arguments then serializes them again. JSON escapes and object
 	// key order may change, while the HTML string and 64-bit integer must survive.
 	issued.ToolCalls[0].Function.Arguments = `{ "content": "\u003cmain data-title=\"A \u0026 B\"\u003eok\u003c/main\u003e", "path": "index.html" }`
 	history = append(history, issued,
-		requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[1].ID, Content: "seek complete"},
+		requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[2].ID, Content: "at start"},
+		requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[1].ID, Content: "at end"},
 		requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[0].ID, Content: firstResult + strings.Repeat("y", 15<<10)},
 	)
 	partial := slices.Clone(history[:len(history)-1])
@@ -97,12 +98,23 @@ func TestContinuationChainsCanonicalOMPToolCallsBeyondFullPromptLimit(t *testing
 		t.Fatalf("wrong continuation or reused nonce: %+v", prior)
 	}
 	prompt := g.prompt(t)
-	if strings.Contains(prompt, "earlier task") || strings.Contains(prompt, "Find a fixture") || !strings.Contains(prompt, firstResult) || !strings.Contains(prompt, "seek complete") {
-		t.Fatal("first continuation did not submit just the new batch")
+	assertOrderedPromptParts(t, prompt, []string{firstResult, "at end", "at start"})
+	if strings.Contains(prompt, "earlier task") || strings.Contains(prompt, "Find a fixture") {
+		t.Fatal("first continuation replayed earlier history or tools")
+	}
+	for _, call := range issued.ToolCalls {
+		if strings.Contains(prompt, call.ID) {
+			t.Fatal("continuation exposed a public call ID to the browser")
+		}
 	}
 
 	history = append(history, second, requestMessage{Role: "tool", ToolCallID: second.ToolCalls[0].ID, Content: secondResult})
 	g.replan(t, receiptPlan(3, "All done."))
+	// The receipt for the second turn still binds the client's result chronology.
+	reordered := slices.Clone(history)
+	reordered[2], reordered[3] = reordered[3], reordered[2]
+	response, body = g.sendChat(t, receiptChat(reordered))
+	assertAPIError(t, response, body, http.StatusBadRequest, "context_length_exceeded")
 	response, body = g.sendChat(t, receiptChat(history))
 	choice := readCompletion(t, response, body)
 	secondHash := sha256.Sum256([]byte(strings.ReplaceAll(secondReply, "{{NONCE}}", secondNonce)))
@@ -171,11 +183,11 @@ func TestContinuationOnlyConsumesAnExactScopedToolTurn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		release, err := driver.acquireAccount()
+		lease, err := driver.acquireAccount()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer release()
+		defer lease.Close()
 		runs := g.runs(t)
 		response, body := g.sendChat(t, receiptChat(history))
 		assertAPIError(t, response, body, http.StatusTooManyRequests, "browser_busy")
@@ -233,4 +245,29 @@ func TestContinuationMismatchClosesTheTurnWithoutRetry(t *testing.T) {
 	if g.continuation(t) != nil || !strings.Contains(g.prompt(t), "Check the fixture") {
 		t.Fatal("failed continuation reused the stale receipt")
 	}
+}
+
+func TestContinuationPreservesMixedToolRejection(t *testing.T) {
+	const task = "Read the fixture file."
+	history := []requestMessage{{Role: "user", Content: task}}
+	reply := boundCall("read", `{"path":"index.html"}`) + "\n\n" + boundCall("write", `{"path":"secret-rejected-path"}`)
+	g := startTestGateway(t, receiptPlan(1, reply))
+	response, body := g.sendChat(t, receiptChat(history))
+	issued := issuedCalls(t, response, body, 1)
+	note := issued.Content.(*string)
+	if note == nil || !strings.Contains(*note, `did not run tool call "write"`) || issued.ToolCalls[0].Function.Name != "read" {
+		t.Fatalf("unexpected mixed completion: %s", body)
+	}
+	firstNonce := requestNonce(t, g)
+	history = append(history, issued, requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[0].ID, Content: "fixture result"})
+	g.replan(t, driverPlan{Reply: "Done."})
+	response, body = g.sendChat(t, receiptChat(history))
+	prompt := g.prompt(t)
+	assertOrderedPromptParts(t, prompt, []string{task, *note, `{"path":"index.html"}`, "fixture result"})
+	for _, private := range []string{firstNonce, fixtureChatID, issued.ToolCalls[0].ID, "secret-rejected-path"} {
+		if strings.Contains(prompt, private) {
+			t.Fatal("mixed completion replay exposed an identifier or rejected argument")
+		}
+	}
+	readCompletion(t, response, body)
 }

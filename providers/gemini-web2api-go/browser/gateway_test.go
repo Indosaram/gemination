@@ -356,9 +356,10 @@ func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
 			}
 		})
 	}
-	t.Setenv("XDG_STATE_HOME", "/state")
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
 	policy, err := trafficPolicyFromEnv()
-	want := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour, minInterval: 20 * time.Second, stateDir: "/state"}
+	want := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour, minInterval: 20 * time.Second, stateDir: state}
 	if err != nil || policy != want {
 		t.Fatalf("default policy = %+v, error = %v", policy, err)
 	}

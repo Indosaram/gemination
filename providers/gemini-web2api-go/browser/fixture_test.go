@@ -135,7 +135,7 @@ func runDriverFixture() int {
 		if _, err := io.Copy(io.Discard, os.Stdin); err != nil || os.WriteFile(scriptPath+".cancel-cleaned", nil, 0o600) != nil {
 			return 1
 		}
-		return 0
+		return plan.ExitCode
 	}
 	if plan.GateURL != "" {
 		client := &http.Client{Timeout: 5 * time.Second}

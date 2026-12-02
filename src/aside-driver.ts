@@ -153,7 +153,7 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
   }
 
   let pageStarted = false;
-  let receivedReply = false;
+  let pageSettled = false;
   try {
     await client.connect(transport, options);
     const input = JSON.stringify({
@@ -186,16 +186,22 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
     const lastSendAgeMs = Math.floor(performance.now() - lastSend);
-    receivedReply = true;
+    pageSettled = true;
     process.stdout.write(JSON.stringify({ ...reply, sends, lastSendAgeMs }));
   } catch (error) {
+    if (error instanceof BrowserDriverError && error.exitCode === sorryExit) {
+      // The page has already run its cleanup before returning this status.
+      // Preserve the confirmed network cooldown even at the driver deadline.
+      pageSettled = true;
+      throw error;
+    }
     if (timedOut) throw new BrowserDriverError("browser_timeout", timeoutExit);
     throw error;
   } finally {
     clearTimeout(deadline);
     console.error("navigations=" + navigations);
     upstream.removeEventListener("abort", cancel);
-    if (pageStarted && !receivedReply) {
+    if (pageStarted && !pageSettled) {
       // A failed request may still own its picker and tabs. Cleanup has its
       // own deadline so it can also finish after a client disconnect.
       const cleanup = AbortSignal.timeout(6_000);

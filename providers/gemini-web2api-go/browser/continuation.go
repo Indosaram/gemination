@@ -107,31 +107,34 @@ func (s submission) transcriptKey(history []requestMessage, mode *webModeChoice)
 	return continuationKey(h.Sum(nil)), true
 }
 
-// A trailing run of tool results must answer precisely the calls in the
-// preceding assistant message. formatMessages already verified names and IDs.
-func completedToolResults(history []requestMessage) int {
+// Return a complete trailing batch in the order Gemini issued its calls. The
+// rendered results carry names but no IDs, so two calls to the same function
+// depend on this ordering. Keep history in client order for transcriptKey.
+func completedToolResults(history []requestMessage, formatted []map[string]any) []map[string]any {
 	start := len(history)
 	for start > 0 && history[start-1].Role == "tool" {
 		start--
 	}
 	if start == 0 || start == len(history) {
-		return 0
+		return nil
 	}
 	assistant := history[start-1]
 	if assistant.Role != "assistant" || len(assistant.ToolCalls) != len(history)-start {
-		return 0
+		return nil
 	}
-	pending := make(map[string]bool, len(assistant.ToolCalls))
+	byID := make(map[string]map[string]any, len(assistant.ToolCalls))
+	for i := start; i < len(history); i++ {
+		byID[history[i].ToolCallID] = formatted[i]
+	}
+	ordered := make([]map[string]any, 0, len(assistant.ToolCalls))
 	for _, call := range assistant.ToolCalls {
-		pending[call.ID] = true
-	}
-	for _, result := range history[start:] {
-		if !pending[result.ToolCallID] {
-			return 0
+		result, found := byID[call.ID]
+		if !found {
+			return nil
 		}
-		delete(pending, result.ToolCallID)
+		ordered = append(ordered, result)
 	}
-	return start
+	return ordered
 }
 
 func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, now time.Time) (string, *continuationReceipt) {

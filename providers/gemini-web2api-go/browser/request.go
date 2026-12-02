@@ -104,9 +104,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if len(tools.allowed) > 0 {
 		if scope, ok := continuationScope(data); ok {
 			s.scope, s.history = scope, history
-			if start := completedToolResults(history); start > 0 {
-				s.results = messages[start:]
-			}
+			s.results = completedToolResults(history, messages)
 		}
 	}
 	// Only a complete batch could replace the full prompt with a shorter one.

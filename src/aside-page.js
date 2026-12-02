@@ -52,13 +52,14 @@ if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || match
 const accountPath = "/u/" + matches[0].accountId + "/app";
 const chatRoot = "https://gemini.google.com" + accountPath;
 const continuation = request.continuation;
+const bindEditor = Boolean(continuation || request.includeConversation || request.defaultModeId);
 if (continuation && (!/^[A-Za-z0-9_-]{1,128}$/.test(continuation.id) ||
     typeof continuation.id !== "string" || !Number.isInteger(continuation.turns) ||
     continuation.turns < 1 || continuation.turns > 128 || !/^[a-f0-9]{64}$/.test(continuation.replyHash))) {
   throw new Error("conversation_mismatch");
 }
 let savedHref;
-let preparedContinuation = false;
+let prepared = false;
 let wanted = request.webModel;
 let cancelled = false;
 let cleanup;
@@ -72,6 +73,8 @@ let sentAt;
 let canResend = !continuation && request.allowResend === true;
 // The modes listed for the current chat, and the mode and level to put back.
 let models;
+// A native receipt requires readable picker settings for this tab's run.
+let canResume = false;
 let restore;
 let changingPreference;
 let restoring;
@@ -98,18 +101,19 @@ function checkGooglePage(href) {
 
 // Throws account_mismatch unless href is this account's Gemini chat. A fresh
 // chat must be the chat root itself.
-function checkAddress(href, freshChat) {
+function checkAddress(href, freshChat, expectedHref = savedHref) {
   checkGooglePage(href);
   const url = new URL(href);
   const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
-  const correctPath = url.pathname === chatRoot || ((!freshChat || savedHref) && url.pathname.startsWith(chatRoot + "/"));
+  const correctPath = url.pathname === chatRoot || ((!freshChat || expectedHref) && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
-  if (savedHref && href !== savedHref) throw new Error("conversation_mismatch");
+  if (expectedHref && href !== expectedHref) throw new Error("conversation_mismatch");
 }
 
 async function chatStarted(chat) {
   const href = chat.url();
   checkAddress(href, false);
+  if (bindEditor && !continuation) return (await inspectChat("progress", replyDeadline, chat)).started;
   return href !== sentHref || (await chat.locator("model-response").count()) > 0;
 }
 
@@ -119,8 +123,8 @@ function checkLabel(label) {
   if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
 }
 
-async function verifyAccount(freshChat) {
-  checkAddress(tab.url(), freshChat);
+async function verifyAccount(freshChat, expectedHref = savedHref) {
+  checkAddress(tab.url(), freshChat, expectedHref);
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }));
   const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }));
@@ -211,7 +215,7 @@ function readMode(node) {
 // Opens the picker, reads the checked mode ID and the listed modes in menu
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
-async function readPicker(levelsOf = () => false) {
+async function readPicker(levelsOf = () => false, original) {
   await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
   const checked = tab.locator(checkedMode);
   let id;
@@ -219,7 +223,23 @@ async function readPicker(levelsOf = () => false) {
   const listed = [];
   try {
     await checked.waitFor({ state: "visible", timeout: pickerTimeout() });
-    id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout() });
+    if (original) {
+      // Capture the native mode change before listing more options or closing
+      // the menu. Either can fail after navigation has changed the preference.
+      const observed = await checked.evaluate(node => {
+        const page = node.ownerDocument;
+        const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+        return { id: node.getAttribute("data-mode-id"), href: page.location.href, label: account?.getAttribute("aria-label") };
+      });
+      checkAddress(observed.href, false);
+      checkLabel(observed.label);
+      id = observed.id;
+      if (id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
+        savedPreference = { mode: { original: original.id, selected: id, applied: true } };
+      }
+    } else {
+      id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout() });
+    }
     const items = tab.locator(modeItems);
     for (let i = 0, count = await items.count(); i < count; i++) {
       listed.push(await items.nth(i).evaluate(readMode));
@@ -234,6 +254,15 @@ async function readPicker(levelsOf = () => false) {
     const current = await checked.evaluate(readMode);
     if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
       throw new Error("web_model_mismatch");
+    }
+    if (original && original.id === id) {
+      const before = selectedLevel(original);
+      const selected = selectedLevel({ levels });
+      if (before !== selected) {
+        if (!before || !selected) throw new Error("web_model_mismatch");
+        await verifyDispatchAccount();
+        savedPreference = { level: { mode: id, original: before, selected } };
+      }
     }
   } finally {
     await closePicker();
@@ -273,9 +302,10 @@ async function clickPickerOption(option, restoring, levelTarget) {
     const label = item => (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim();
     return { ...state, level: selected.length === 1 ? label(selected[0]) : undefined, target: label(node) };
   });
-  checkAddress(current.href, !restoring);
+  const expectedHref = restoring ? null : savedHref;
+  checkAddress(current.href, !restoring, expectedHref);
   checkLabel(current.account);
-  checkAddress(tab.url(), !restoring);
+  checkAddress(tab.url(), !restoring, expectedHref);
   const expectedMode = restoring?.mode ?? (levelTarget === undefined ? undefined : wanted.id);
   if ((expectedMode !== undefined && current.mode !== expectedMode) ||
       (levelTarget !== undefined && current.target !== levelTarget) ||
@@ -353,7 +383,8 @@ async function verifyWebModel() {
 async function selectWebModel() {
   const id = wanted?.id ?? request.defaultModeId;
   const levelsOf = checked => checked === id;
-  let picker = await readPicker(levelsOf);
+  let picker = await readPicker(checked => canResume || levelsOf(checked));
+  canResume &&= picker.levels !== undefined;
   wanted ??= picker.listed.find(mode => mode.id === id);
   if (!wanted || !listsMode(picker, wanted)) throw new Error("web_model_mismatch");
   if (picker.id !== wanted.id) {
@@ -385,6 +416,7 @@ async function selectWebModel() {
       }
     }
   }
+  canResume &&= picker.levels !== undefined;
   models = described(picker);
 }
 
@@ -401,12 +433,12 @@ async function restorePreferences() {
   try {
     for (const pending of [restore, savedPreference]) {
       if (!pending) continue;
-      await verifyAccount(false);
+      await verifyAccount(false, null);
       let picker = await readPicker(id => pending.level?.mode === id);
       if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
         await chooseLevel(pending.level.original, { mode: picker.id, level: pending.level });
         if (!pending.mode) continue;
-        await verifyAccount(false);
+        await verifyAccount(false, null);
         picker = await readPicker();
       }
       if (pending.mode) {
@@ -476,18 +508,33 @@ function inspectTurn(root, spec) {
       (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
+  const binding = Symbol.for("gemination.verifiedTurn");
+  if (spec.action === "progress") {
+    const started = identity.href !== spec.sentHref || turns > 0;
+    if (!started && !document[binding]?.sent) return { ...identity, error: "conversation_mismatch" };
+    return { ...identity, started };
+  }
+  if (spec.action === "historyState") {
+    const complete = document.readyState === "complete" &&
+      !Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node => node.getClientRects().length) &&
+      Array.from(responses).every(response => response.querySelector("message-actions copy-button button"));
+    return { ...identity, turns, complete };
+  }
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
   const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
   // This tab belongs to one request. Keep the authenticated text and editor in
   // their own document so navigation or locator re-resolution loses the binding.
-  const binding = Symbol.for("gemination.verifiedTurn");
   if (spec.action === "history") {
+    if (!spec.turns) {
+      document[binding] = { editor: root, href: identity.href, sent: false };
+      return identity;
+    }
     if (!previous) return { ...identity, error: "conversation_mismatch" };
     return crypto.subtle.digest("SHA-256", new TextEncoder().encode(previous)).then(buffer => {
       const hash = Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");
       if (hash !== spec.replyHash) return { ...identity, error: "conversation_mismatch" };
-      document[binding] = { editor: root, previous, sent: false };
+      document[binding] = { editor: root, href: identity.href, previous, sent: false };
       return identity;
     });
   }
@@ -496,7 +543,7 @@ function inspectTurn(root, spec) {
     return { ...identity, error: "conversation_mismatch" };
   }
   if (spec.action === "send") {
-    if (bound.editor !== root) return { ...identity, error: "conversation_mismatch" };
+    if (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root) return { ...identity, error: "conversation_mismatch" };
     const buttons = document.querySelectorAll('[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])');
     const button = buttons.length === 1 ? buttons[0] : undefined;
     if (!button?.isConnected || button.ownerDocument !== document || button.closest('[aria-hidden="true"], [inert]') ||
@@ -513,16 +560,38 @@ function inspectTurn(root, spec) {
   return { ...identity, turns, text: read(responses[spec.turns]) };
 }
 
-async function inspectChat(action) {
-  const root = action === "reply" ? tab.locator("body") : tab.getByRole("textbox", { name: /Gemini/i });
+async function inspectChat(action, deadline = replyDeadline, chat = tab) {
+  const root = action === "reply" || action === "progress" ? chat.locator("body") : chat.getByRole("textbox", { name: /Gemini/i });
   const result = await beforeDeadline(() => root.evaluate(inspectTurn, {
-    action, href: savedHref ?? tab.url(), email: request.email, turns: continuation?.turns ?? 0,
-    replyHash: continuation?.replyHash, prompt: action === "send" ? request.prompt : undefined, deadline: replyDeadline,
-  }));
-  checkAddress(result.href, false);
+    action, href: savedHref ?? chat.url(), email: request.email, turns: continuation?.turns ?? 0, sentHref,
+    replyHash: continuation?.replyHash, prompt: action === "send" ? request.prompt : undefined, deadline,
+  }), deadline);
+  checkAddress(result.href, action === "history" || action === "send");
   checkLabel(result.label);
   if (result.error) throw new Error(result.error);
   return result;
+}
+
+async function verifySavedHistory() {
+  const previous = tab.locator("model-response").nth(continuation.turns - 1).locator("message-actions copy-button button");
+  let sawEmpty = false;
+  for (;;) {
+    const state = await inspectChat("historyState");
+    // A completed response distinguishes a loaded transcript from the initially
+    // empty editor. Give an empty document an interval to mount its history.
+    if (state.complete && state.turns !== continuation.turns && (state.turns || sawEmpty)) {
+      throw new Error("conversation_mismatch");
+    }
+    sawEmpty = state.complete && state.turns === 0;
+    try {
+      await previous.waitFor({ state: "visible", timeout: Math.min(1_000, remainingTime()) });
+      break;
+    } catch (error) {
+      if (!isTimeout(error)) throw error;
+      checkGooglePage(tab.url());
+    }
+  }
+  await inspectChat("history");
 }
 
 // Loading a saved conversation can change the account's default even without a
@@ -537,13 +606,8 @@ async function openSavedChat() {
   tab = await openTab(savedHref);
   navigations++;
   await verifyAccount(false);
-  const opened = await readPicker(() => true);
-  if (opened.id !== original.id) {
-    savedPreference = { mode: { original: original.id, selected: opened.id, applied: true } };
-  } else if (selectedLevel(original) !== selectedLevel(opened)) {
-    if (!selectedLevel(opened) || !selectedLevel(original)) throw new Error("web_model_mismatch");
-    savedPreference = { level: { mode: opened.id, original: selectedLevel(original), selected: selectedLevel(opened) } };
-  }
+  const opened = await readPicker(() => true, original);
+  canResume &&= opened.levels !== undefined;
 }
 
 async function cancelAndClose() {
@@ -563,7 +627,7 @@ async function resumeFirstChat(verifyReplacement = false) {
   if (!stalled) return true;
   if (verifyReplacement) await verifyDispatchAccount();
   const replacement = tab;
-  ({ tab, models } = stalled);
+  ({ tab, models, canResume } = stalled);
   stalled = undefined;
   try {
     await closeOwned(replacement);
@@ -574,7 +638,7 @@ async function resumeFirstChat(verifyReplacement = false) {
 }
 
 function isIdentityFailure(error) {
-  return error instanceof Error && (error.message === "account_mismatch" || error.message === "google_sorry");
+  return error instanceof Error && (error.message === "account_mismatch" || error.message === "conversation_mismatch" || error.message === "google_sorry");
 }
 
 async function failSubmit(error, recoverFirst = false) {
@@ -633,7 +697,8 @@ globalThis.gemination = {
       if (await resumeFirstChat()) return false;
       const candidate = await openTab(chatRoot);
       navigations++;
-      if (tab) stalled = { tab, models };
+      if (tab) stalled = { tab, models, canResume };
+      canResume = request.includeConversation === true;
       tab = candidate;
       active();
       if (stalled) {
@@ -649,8 +714,8 @@ globalThis.gemination = {
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
       await beforeDeadline(timeout => editor.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
       if (continuation) {
-        const previous = tab.locator("model-response").nth(continuation.turns - 1);
-        await beforeDeadline(timeout => previous.locator("message-actions copy-button button").waitFor({ state: "visible", timeout }));
+        await verifySavedHistory();
+      } else if (bindEditor) {
         await inspectChat("history");
       } else if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
       models = undefined;
@@ -663,21 +728,25 @@ globalThis.gemination = {
           if (isIdentityFailure(error)) throw error;
           throw new Error("web_model_mismatch");
         }
-      } else if (request.listModels) {
+      } else if (request.listModels || (canResume && !continuation)) {
         try {
-          models = described(await readPicker(() => true));
+          const picker = await readPicker(() => true);
+          canResume &&= picker.levels !== undefined;
+          if (request.listModels) models = described(picker);
         } catch {
+          canResume = false;
           // A plain request sends with the mode on screen and lists no modes.
         }
       }
       active();
+      if (bindEditor) await verifyDispatchAccount();
       await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
       await verifyAccount(true);
       if (wanted) {
         await verifyDispatchAccount();
         await verifyWebModel();
       }
-      if (continuation) preparedContinuation = true;
+      prepared = true;
       return true;
     } catch (error) {
       return failSubmit(error, true);
@@ -687,8 +756,8 @@ globalThis.gemination = {
   async submit(cooldown) {
     try {
       active();
-      if (continuation && !preparedContinuation) throw new Error("conversation_mismatch");
-      preparedContinuation = false;
+      if (bindEditor && !prepared) throw new Error("conversation_mismatch");
+      prepared = false;
       if (!cooldown) await verifyDispatchAccount();
       if (stalled && await resumeFirstChat(true)) return false;
       if (cooldown) throw new Error("google_sorry_cooldown");
@@ -705,7 +774,7 @@ globalThis.gemination = {
       // On a resend, Enter must leave the full reply margin even if the editor waits.
       const sendDeadline = stalled ? replyDeadline - resendSendMargin : replyDeadline;
       active();
-      if (continuation) await inspectChat("send");
+      if (bindEditor) await inspectChat("send", sendDeadline);
       else await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
       sentAt = Date.now();
       return true;
@@ -759,7 +828,7 @@ globalThis.gemination = {
         const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
         const suffix = url.pathname.slice(root.length + 1);
         const id = !url.search && !url.hash && url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
-        const conversation = request.includeConversation && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
+        const conversation = canResume && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
         console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation }));
         return;
       }

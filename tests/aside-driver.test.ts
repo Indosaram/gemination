@@ -724,7 +724,7 @@ function pickerPage({
   checkedMode = primary, levels = { [quick.id]: quickLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
-  onPickerOpen,
+  onPickerOpen, visiblePage,
   onModeRead,
   onLevelRead,
   allowResend = true, elapsedBeforePage = 0,
@@ -739,6 +739,7 @@ function pickerPage({
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
   onPickerOpen?: (tab: string) => void;
+  visiblePage?: () => { href: string; email: string };
   onModeRead?: () => void;
   onLevelRead?: () => void;
   pickerChange?: PickerChange;
@@ -818,9 +819,9 @@ function pickerPage({
         if (pickerChange.level) thinking.selected[checked] = pickerChange.level;
       };
       const accountLabel = () => "Google Account: Example (" +
-        (visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")";
+        (visiblePage?.().email ?? visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")";
       const pickerDocument = {
-        location: { get href() { return visibleHref; } },
+        location: { get href() { return visiblePage?.().href ?? visibleHref; } },
         querySelector(selector: string) {
           if (selector.startsWith("a.mavatar-footer-left")) return { getAttribute: accountLabel };
           if (selector === '.cdk-overlay-pane [value="thinking_level"]' && open && checked in levels) {
@@ -871,7 +872,7 @@ function pickerPage({
             evaluate: <T>(read: (node: unknown) => T) => {
               const selected = pickerModes.find(mode => mode.id === checked);
               if (!open || !selected) return timedOut("evaluate");
-              return read(item(selected));
+              return read({ ...item(selected), ownerDocument: pickerDocument });
             },
             press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); closeMenu(); },
           };
@@ -975,7 +976,7 @@ function pickerPage({
       };
       return {
         id, url: () => visibleHref, locator,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, visibleHref, accountLabel()),
+        evaluate: <T>(read: () => T) => evaluateInPage(read, visiblePage?.().href ?? visibleHref, accountLabel()),
         getByRole: () => ({
           waitFor: () => {},
           fill: (_value: string, options?: { timeout: number }) => {
@@ -1022,6 +1023,15 @@ type HistoryFixture = {
   readonly webModel?: { id: string; label: string; thinking?: string };
   readonly userChoice?: string;
   readonly fresh?: boolean;
+  readonly picker?: boolean;
+  readonly submenu?: boolean;
+  readonly listModels?: boolean;
+  readonly includeConversation?: boolean;
+  readonly defaultModeId?: string;
+  readonly expectedTurns?: number;
+  readonly loadAfterWait?: boolean;
+  readonly failOpenedModeRead?: boolean;
+  readonly answers?: readonly (string | undefined)[];
 };
 
 type HistoryState = {
@@ -1030,13 +1040,23 @@ type HistoryState = {
 };
 
 function historyPage(options: HistoryFixture = {}) {
-  const page = pickerPage({ checkedMode: options.initialMode, webModel: options.webModel, userChoice: options.userChoice });
+  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendVisible: true };
+  let nextDocumentAccount: string | undefined;
+  let failOpenedRead = options.failOpenedModeRead;
+  const page = pickerPage({ ...options, checkedMode: options.initialMode, visiblePage: () => view, onModeRead() {
+    if (failOpenedRead && view.href !== savedRoot) {
+      failOpenedRead = false;
+      throw new Error("mode list disappeared");
+    }
+  } });
   const state: PageState = { ...page.state, setTimeout, clearTimeout, request: {
-    email, prompt: "fixture", allowResend: true, includeConversation: true, webModel: options.webModel,
-    continuation: options.fresh ? undefined : { id: savedId, turns: 1, replyHash: options.hash ?? replyHash(quotedReply) },
+    email, prompt: "fixture", allowResend: true, includeConversation: options.includeConversation ?? true,
+    webModel: options.webModel, defaultModeId: options.defaultModeId, listModels: options.listModels,
+    continuation: options.fresh ? undefined : { id: savedId, turns: options.expectedTurns ?? 1, replyHash: options.hash ?? replyHash(quotedReply) },
   } };
   const transcript = options.fresh ? [] : [element("div", element("blockquote", codeBlock(oldCall)))];
-  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendVisible: true };
+  let loading = options.loadAfterWait;
+  const historyWaits: number[] = [];
   state.openTab = (url: string) => {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
@@ -1045,21 +1065,24 @@ function historyPage(options: HistoryFixture = {}) {
     const role = tab.getByRole();
     const send = () => {
       role.press();
-      if (options.fresh) view.href = savedRoot + "/" + savedId;
+      if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
       if (view.answered) transcript.push(element("div", "new answer"));
     };
-    const doc = {
+    const makeDocument = () => ({
       get defaultView(): { document: object } { return { document: doc }; },
+      get readyState() { return loading ? "loading" : "complete"; },
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector),
       querySelectorAll(selector: string): object[] {
-        if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block] }));
+        if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block], querySelector: () => ({}) }));
         if (selector.includes("send-button-container") && view.sendVisible) return [{
           ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{}], click: send,
         }];
         return [];
       },
-    };
-    const editor = { ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } };
+    });
+    let doc = makeDocument();
+    const makeEditor = () => ({ ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } });
+    let editor = makeEditor();
     const evaluate = (read: (node: object, spec: object) => unknown, spec: object) => new Script(`(${read.toString()})(root, spec)`).runInNewContext({
       root: view.replaced ? { ...editor } : editor, spec, Date: { now: page.elapsed },
       document: doc, location: { href: view.href }, Node: { TEXT_NODE: 3 }, Element: FakeElement,
@@ -1067,11 +1090,26 @@ function historyPage(options: HistoryFixture = {}) {
     });
     return { ...tab,
       url: () => view.href,
+      evaluate<T>(read: () => T) {
+        const snapshot = tab.evaluate(read);
+        if (nextDocumentAccount) {
+          view.email = nextDocumentAccount;
+          nextDocumentAccount = undefined;
+          doc = makeDocument();
+          editor = makeEditor();
+        }
+        return snapshot;
+      },
       locator(selector: string) {
         if (selector === "body") return { evaluate };
         if (selector === "model-response") return {
           count: () => transcript.length,
-          nth: (index: number) => ({ locator: () => ({ waitFor: () => {
+          nth: (index: number) => ({ locator: () => ({ waitFor: ({ timeout }: { timeout: number }) => {
+            historyWaits.push(timeout);
+            if (loading) {
+              transcript.push(element("div", element("blockquote", codeBlock(oldCall))));
+              loading = false;
+            }
             if (!transcript[index]) throw new Error("timed out waiting for toolbar");
           } }) }),
         };
@@ -1083,7 +1121,7 @@ function historyPage(options: HistoryFixture = {}) {
       }),
     };
   };
-  return { ...page, state, transcript, view };
+  return { ...page, state, transcript, view, historyWaits, navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; } };
 }
 
 test.each([true, false])("emits only the new turn with its verified chat id (fresh %p)", async fresh => {
@@ -1094,6 +1132,79 @@ test.each([true, false])("emits only the new turn with its verified chat id (fre
   ]);
   expect(page.trace.sends).toEqual([fresh ? primary.id : quick.id]);
   expect(page.trace.closed.at(-1)).toBe((fresh ? "tab-1 " : "tab-2 ") + primary.id);
+});
+
+test.each([
+  { options: { includeConversation: true }, nextAccount: email, error: "conversation_mismatch" },
+  { options: { includeConversation: false, defaultModeId: quick.id }, nextAccount: "second@example.org", error: "account_mismatch" },
+])("refuses fresh dispatch if the editor document reloads after the final account check %p", async ({ options, nextAccount, error }) => {
+  const page = historyPage({ fresh: true, ...options });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.navigateAfterAccountCheck(nextAccount);
+  await expect(api.submit(false)).rejects.toThrow(error);
+  expect(page.trace.sends).toEqual([]);
+  expect(page.trace.frames).toEqual([]);
+  expect(page.trace.opened).toEqual(["tab-1"]);
+});
+
+test("refuses a replaced draft in the prepared fresh editor", async () => {
+  const page = historyPage({ fresh: true });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.view.prompt = "different prompt";
+  await expect(api.submit(false)).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.sends).toEqual([]);
+});
+
+test.each([false, true])("checks the original account before authorizing a stalled fresh resend (account changed %p)", async changed => {
+  const page = historyPage({ fresh: true, answers: [undefined] });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  if (changed) page.view.email = "second@example.org";
+  const api = page.state.gemination!;
+  if (changed) await expect(api.finish()).rejects.toThrow("account_mismatch");
+  else await api.finish();
+  expect(page.trace.frames).toEqual(changed ? [] : ["GEMINATION_RESEND/1"]);
+  expect(page.trace.sends).toEqual([primary.id]);
+  await api.cancel();
+});
+
+test.each([
+  { picker: false, listModels: false },
+  { initialMode: quick, submenu: false, listModels: true },
+  { initialMode: quick, submenu: false, webModel: primary },
+])("returns the fresh answer without a native receipt for unreadable picker settings %p", async options => {
+  const page = historyPage({ fresh: true, ...options });
+  await runPage(page.state);
+  const frame = JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length));
+  expect(frame.text).toBe("new answer");
+  expect(frame.conversation).toBeUndefined();
+  expect(page.trace.sends).toHaveLength(1);
+});
+
+test("restores the observed saved-chat mode if enumerating its picker fails", async () => {
+  const page = historyPage({ failOpenedModeRead: true });
+  await expect(runPage(page.state)).rejects.toThrow("mode list disappeared");
+  expect({ choices: page.trace.choices, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ choices: [primary.id], fills: [], sends: [] });
+});
+
+test("rejects a completed shortened history before the reply deadline", async () => {
+  const page = historyPage({ expectedTurns: 2 });
+  await expect(runPage(page.state)).rejects.toThrow("conversation_mismatch");
+  expect(page.historyWaits).toEqual([]);
+  expect(page.trace.fills).toEqual([]);
+  expect(page.trace.sends).toEqual([]);
+});
+
+test("waits for the remaining saved responses while the document loads", async () => {
+  const page = historyPage({ expectedTurns: 2, loadAfterWait: true });
+  await runPage(page.state);
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length)).conversation.turns).toBe(3);
 });
 
 const dispatchChanges: { scenario: string; change: (page: HistoryState) => void; error?: string }[] = [
@@ -1121,17 +1232,20 @@ test.each(dispatchChanges)("refuses continuation dispatch when $scenario", async
 
 test.each([
   { scenario: "another chat opens", edit: { href: savedRoot + "/other" }, error: "conversation_mismatch" },
+  { scenario: "the user selects another mode in another chat", edit: { href: savedRoot + "/other" }, userMode: carbon.id, error: "conversation_mismatch" },
   { scenario: "the document displays another account", edit: { email: "second@example.org" }, error: "account_mismatch" },
   { scenario: "the verified previous reply is regenerated", edit: {}, regenerate: true, error: "conversation_mismatch" },
-])("withholds a completed follow-up if $scenario", async ({ edit, regenerate, error }) => {
+])("withholds a completed follow-up if $scenario", async ({ edit, regenerate, userMode, error }) => {
   const page = historyPage();
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   Object.assign(page.view, edit);
+  if (userMode) page.changeSelection({ mode: userMode });
   if (regenerate) page.transcript[0] = element("div", "regenerated");
   await expect(page.state.gemination!.finish()).rejects.toThrow(error);
   expect(page.trace.frames).toEqual([]);
   expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.trace.choices).toEqual(error === "account_mismatch" || userMode ? [] : [primary.id]);
 });
 
 test("a stale history digest restores the fresh picker without filling the follow-up", async () => {
@@ -1181,8 +1295,7 @@ test.each([
   { defaultModeId: "ffffffffffffffff", error: "web_model_mismatch" },
   { defaultModeId: quick.id, webModel: carbon, selected: carbon.id },
 ])("resolves configured mode $defaultModeId against the picker unless explicitly overridden", async ({ defaultModeId, webModel, selected, error }) => {
-  const page = pickerPage({ webModel });
-  page.state.request = { email, prompt: "fixture", webModel, defaultModeId };
+  const page = historyPage({ fresh: true, includeConversation: false, webModel, defaultModeId });
   if (error) await expect(runPage(page.state)).rejects.toThrow(error);
   else await runPage(page.state);
   expect(page.trace.sends).toEqual(selected ? [selected] : []);
