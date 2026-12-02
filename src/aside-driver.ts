@@ -36,10 +36,10 @@ const pageError = /^Error: Error: ([a-z_]+)(?:\n|$)/;
 
 // Return the tab count with terminal submit errors, too. Aside may return
 // only the exception when a REPL call throws.
-const submitCode = `{
+const submitCode = (step: string) => `{
   let failure;
   try {
-    await gemination.submit();
+    if (!await ${step}) console.log(${JSON.stringify(continueFrame)});
   } catch (error) {
     failure = ${pageReason}.test(error?.message) ? error.message : "browser_session_failed";
   }
@@ -52,7 +52,7 @@ const driverTimeout = 115_000;
 const timeoutExit = 124;
 // Exit status when Google showed its unusual-traffic page; the gateway stops the account for a cooldown.
 const sorryExit = 75;
-// Exit status when another gateway's shared cooldown blocks a resend.
+// Exit status when another gateway's shared cooldown blocks a send.
 const networkCooldownExit = 76;
 // Exit status when the page could not check the requested web model and sent nothing.
 const modelMismatchExit = 65;
@@ -71,15 +71,15 @@ function pageFailure(reason = ""): BrowserDriverError {
   return new BrowserDriverError(code, exitCodes[code] ?? 1);
 }
 
-// Go owns the record and the HTTP retry deadline. Read the record again
-// before a second chat because another gateway may have written it meanwhile.
+// Go owns the record and the HTTP retry deadline. Another gateway can write
+// the record while the browser prepares a chat.
 async function sharedCooldownActive(path: string): Promise<boolean> {
   try {
     const { until } = z.object({ until: z.iso.datetime({ offset: true }) }).parse(JSON.parse(await readFile(path, "utf8")));
     const expiry = Date.parse(until);
     return !Number.isFinite(expiry) || expiry > Date.now();
   } catch (error) {
-    // An absent record permits the resend. An unreadable record stops it.
+    // An absent record permits a send. An unreadable record stops it.
     return !(error instanceof Error && "code" in error && error.code === "ENOENT");
   }
 }
@@ -122,21 +122,28 @@ async function runDriver(): Promise<void> {
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
   let navigations = 0;
-  async function submit(code: string): Promise<string[]> {
-    const lines = await repl(code + submitCode);
+  async function submitStep(step: string, program = ""): Promise<boolean> {
+    const lines = await repl(program + submitCode(step));
     const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
     if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
     navigations = Number(status[1]);
     if (status[2]) throw pageFailure(status[2]);
-    return lines;
+    return !lines.includes(continueFrame);
+  }
+
+  async function send(program = ""): Promise<boolean> {
+    if (!(await submitStep("gemination.prepare()", program))) return false;
+    const cooldown = await sharedCooldownActive(cooldownPath);
+    return submitStep(`gemination.submit(${cooldown})`);
   }
 
   try {
     await client.connect(transport, options);
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
-    await submit("const request = " + input + ";\n" + pageProgram + "\n");
-    // A verified submit returns after pressing Enter. This monotonic clock
-    // records a conservative send time without using the page's wall clock.
+    if (!(await send("const request = " + input + ";\n" + pageProgram + "\n"))) {
+      throw new BrowserDriverError("missing_verified_browser_submit");
+    }
+    // Record a conservative send time only after the page confirms Enter.
     let lastSend = performance.now();
     let lines = await repl("await gemination.finish();");
     let sends = 1;
@@ -145,8 +152,7 @@ async function runDriver(): Promise<void> {
       if (await sharedCooldownActive(cooldownPath)) {
         lines = await repl("await gemination.finish(true);");
       } else {
-        const submitted = await submit("");
-        if (!submitted.includes(continueFrame)) {
+        if (await send()) {
           lastSend = performance.now();
           sends++;
         }

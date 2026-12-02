@@ -9,12 +9,20 @@ const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");
 const pageScript = new Script("(async () => {\n" + readFileSync(pagePath, "utf8") + "\n})()");
 
-type PageState = Record<string, unknown> & { gemination?: { readonly navigations: number; submit(): Promise<void>; finish(cooldown?: boolean): Promise<void> } };
+type PageState = Record<string, unknown> & {
+  gemination?: { readonly navigations: number; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void> };
+};
+
+async function submitPage(state: PageState): Promise<void> {
+  const page = state.gemination;
+  if (!page) throw new Error("page program did not load");
+  if (await page.prepare()) await page.submit(false);
+}
 
 // Runs the page program and its phases as the driver's REPL calls do.
 async function runPage(state: PageState): Promise<void> {
   await pageScript.runInNewContext(state);
-  await state.gemination!.submit();
+  await submitPage(state);
   await state.gemination!.finish();
 }
 
@@ -23,10 +31,10 @@ const cases = [
   { scenario: "ambiguous signed-in account", accounts: [email, email], visible: [], fills: 0, tabs: 0, error: "account_unavailable" },
   { scenario: "another account on first paint", accounts: [email], visible: ["other@example.org"], fills: 0, tabs: 1, error: "account_mismatch" },
   { scenario: "account switches after filling", accounts: [email], visible: [email, "other@example.org"], fills: 1, tabs: 1, error: "account_mismatch" },
-  { scenario: "account switches while generating", accounts: [email], visible: [email, email, "other@example.org"], fills: 1, submissions: 1, tabs: 1, error: "account_mismatch" },
+  { scenario: "account switches while generating", accounts: [email], visible: [email], afterSend: "other@example.org", fills: 1, submissions: 1, tabs: 1, error: "account_mismatch" },
 ];
 
-test.each(cases)("fails closed when $scenario", async ({ accounts, visible, fills, submissions = 0, tabs, error }) => {
+test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afterSend, fills, submissions = 0, tabs, error }) => {
   let opened = 0;
   let closed = 0;
   let checks = 0;
@@ -41,7 +49,10 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, fill
       opened++;
       return {
         url: () => url,
-        locator: () => ({ waitFor: () => {}, count: () => 0, getAttribute: () => "Google Account: Example (" + visible[checks++] + ")" }),
+        locator: () => ({
+          waitFor: () => {}, count: () => 0,
+          getAttribute: () => "Google Account: Example (" + ((sends ? afterSend : visible[checks++]) ?? email) + ")",
+        }),
         getByRole: () => ({ waitFor: () => {}, fill: () => { fillsObserved++; }, press: () => { sends++; } }),
       };
     },
@@ -224,7 +235,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
   };
 
   await pageScript.runInNewContext(browserState);
-  await browserState.gemination!.submit();
+  await submitPage(browserState);
   expect(opened).toEqual(["https://gemini.google.com/u/2/app"]);
   await browserState.gemination!.finish();
   expect({ opened, output }).toEqual({ opened: ["https://gemini.google.com/u/2/app"], output: ['GEMINATION_REPLY/1 {"text":"answer"}'] });
@@ -467,20 +478,20 @@ test.each([
 ])("reports browser_timeout without a first send when $scenario", async ({ firstFillAt, pressDelay }) => {
   const page = resendPage({ firstFillAt, pressDelay });
   await pageScript.runInNewContext(page.state);
-  await expect(page.state.gemination!.submit()).rejects.toThrow("browser_timeout");
+  await expect(submitPage(page.state)).rejects.toThrow("browser_timeout");
   expect({ sends: page.presses, closed: page.closed }).toEqual({ sends: [], closed: ["tab-1"] });
 });
 
 test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s after sending it", async () => {
   const page = resendPage({ answers: [undefined, "answer from tab-2"] });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ frames: page.frames, opened: page.opened, closed: page.closed, timeouts: page.timeouts })
     .toEqual({ frames: ["GEMINATION_RESEND/1"], opened: ["tab-1"], closed: [], timeouts: [40_000] });
 
   page.frames.length = 0;
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect(page.frames).toEqual(['GEMINATION_REPLY/1 {"text":"answer from tab-2"}']);
   expect({ opened: page.opened, closed: page.closed, presses: page.presses })
@@ -497,12 +508,12 @@ test.each([
   const { progress, extraTab } = scenario;
   const page = resendPage({ answers: [undefined, "answer from tab-2"], progressOnOpen: extraTab ? progress : undefined });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect(page.frames).toEqual(["GEMINATION_RESEND/1"]);
 
   if (!extraTab) page.startFirst(progress);
-  if (!("cooldown" in scenario)) await page.state.gemination!.submit();
+  if (!("cooldown" in scenario)) await submitPage(page.state);
   await page.state.gemination!.finish("cooldown" in scenario);
 
   expect({ opened: page.opened, closed: page.closed, presses: page.presses, reply: page.frames.at(-1) }).toEqual({
@@ -529,9 +540,9 @@ test.each([
 test("sends the prompt at most twice and reports browser_timeout when the second chat does not answer either", async () => {
   const page = resendPage({});
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
   expect({ frames: page.frames, closed: page.closed, presses: page.presses, timeouts: page.timeouts }).toEqual({
     frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"], timeouts: [40_000, 70_000],
@@ -541,9 +552,9 @@ test("sends the prompt at most twice and reports browser_timeout when the second
 test("waits for a longer minimum send interval before pressing Enter on the resend", async () => {
   const page = resendPage({ minSendIntervalMs: 60_000, answers: [undefined, "answer from tab-2"] });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ sends: page.pressTimes, reply: page.frames.at(-1) }).toEqual({
     sends: [0, 60_000], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
@@ -553,10 +564,10 @@ test("waits for a longer minimum send interval before pressing Enter on the rese
 test("does not send the prompt again when less than 30 s remain before the reply deadline", async () => {
   const page = resendPage({ resendOpenAt: 85_000 });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
-  await expect(page.state.gemination!.submit()).rejects.toThrow("browser_timeout");
-  expect({ frames: page.frames, closed: page.closed, presses: page.presses })
+  await expect(submitPage(page.state)).rejects.toThrow("browser_timeout");
+  expect({ frames: page.frames, closed: page.closed.sort(), presses: page.presses })
     .toEqual({ frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1"] });
 });
 
@@ -583,7 +594,7 @@ function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
-  replacementFails, closeFails = false,
+  replacementFails, closeFails = false, onFill,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -592,12 +603,14 @@ function pickerPage({
   afterLevelRestore?: { mode?: string; account?: string };
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
+  onFill?: (tab: string) => void;
 } = {}) {
   let now = 0;
   let checked = checkedMode.id;
   let open = false;
   let submenuOpen = false;
   let labelAfterFill: string | undefined;
+  let lateFirstReply: string | undefined;
   const trace = {
     opened: [] as string[], closed: [] as string[], frames: [] as string[], fills: [] as string[],
     sends: [] as string[], choices: [] as string[], menuClicks: 0,
@@ -634,7 +647,8 @@ function pickerPage({
     openTab: (url: string) => {
       const id = "tab-" + (trace.opened.length + 1);
       if (id === "tab-2" && replacementFails === "openTab") throw new Error("replacement did not open");
-      const answer = answers[trace.opened.length];
+      const initialAnswer = answers[trace.opened.length];
+      const answer = () => id === "tab-1" ? initialAnswer ?? lateFirstReply : initialAnswer;
       trace.opened.push(id);
       let sent = false;
       let visibleAccount = id === "tab-2" && replacementFails === "second progress check" ? "other@example.org" : undefined;
@@ -701,7 +715,7 @@ function pickerPage({
         }
         return {
           waitFor: ({ timeout }: { timeout: number }) => {
-            if (sent && answer === undefined && selector.includes("copy-button")) {
+            if (sent && answer() === undefined && selector.includes("copy-button")) {
               now += timeout;
               timedOut("waitFor");
             }
@@ -711,9 +725,9 @@ function pickerPage({
                 (replacementFails === "first progress check" || (replacementFails === "second progress check" && trace.opened.length === 2))) {
               throw new Error("stalled progress is unavailable");
             }
-            return Number(sent && answer !== undefined && (selector === "model-response" || selector.endsWith(".markdown")));
+            return Number(sent && answer() !== undefined && (selector === "model-response" || selector.endsWith(".markdown")));
           },
-          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
+          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer() }) }),
           getAttribute: () => "Google Account: Example (" +
             (visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")",
         };
@@ -728,6 +742,7 @@ function pickerPage({
             if (afterFill?.mode) checked = afterFill.mode;
             if (afterFill?.label) labelAfterFill = afterFill.label;
             if (afterFill?.thinking) thinking.selected[checked] = afterFill.thinking;
+            onFill?.(id);
           },
           press: () => {
             sent = true;
@@ -744,7 +759,7 @@ function pickerPage({
       if (closeFails && tab.id === "tab-1") throw new Error("the session already closed the tab");
     },
   };
-  return { state, trace, thinking };
+  return { state, trace, thinking, startFirst: (answer: string) => { lateFirstReply = answer; } };
 }
 
 // Only the requested mode's thinking levels are read: once after checking it.
@@ -818,9 +833,9 @@ test.each([
 test("keeps the requested model through a resend and puts the account's choice back once", async () => {
   const page = pickerPage({ webModel: neon, answers: [undefined, "second chat"] });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ ...page.trace, menuClicks: undefined }).toEqual({
     opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id],
@@ -888,9 +903,9 @@ test.each([
 test("keeps the requested thinking level through a resend and puts the account's level back once", async () => {
   const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined, "second chat"] });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[neon.id] }).toEqual({
     opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id], frames: ["GEMINATION_RESEND/1", listedReply("second chat", neon, neonLevels)],
@@ -905,11 +920,11 @@ test.each([
 ] as const)("restores the stalled tab and preserves the replacement failure at $replacementFails", async ({ replacementFails, navigations, error }) => {
   const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined], replacementFails, closeFails: true });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
 
-  await expect(page.state.gemination!.submit()).rejects.toThrow(error);
+  await expect(submitPage(page.state)).rejects.toThrow(error);
   expect({ navigations: page.state.gemination!.navigations, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
     navigations, closed: navigations === 1 ? ["tab-1 " + hydrogen.id] : ["tab-2 " + hydrogen.id, "tab-1 " + hydrogen.id],
     sends: [neon.id], level: "Low",
@@ -919,7 +934,7 @@ test.each([
 test("restores the requested picker changes before closing a stalled chat during a cooldown", async () => {
   const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined] });
   await pageScript.runInNewContext(page.state);
-  await page.state.gemination!.submit();
+  await submitPage(page.state);
   await page.state.gemination!.finish();
   expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
 
@@ -963,22 +978,82 @@ async function runDriver(aside: string, prompt: string, allowResend = true, opti
   return { raw, error: error.trim(), code };
 }
 
+test.each([
+  { stage: "first chat", target: "tab-1", navigations: 1, lateReply: false },
+  { stage: "replacement chat", target: "tab-2", navigations: 2, lateReply: false },
+  { stage: "replacement chat while the first reply starts", target: "tab-2", navigations: 2, lateReply: true },
+])("checks machine cooldown before Enter when it starts while filling the $stage", async ({ target, navigations, lateReply }) => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  const cooldownPath = join(dir, "network");
+  const tracePath = join(dir, "page-trace.json");
+  try {
+    // Execute the driver's real REPL calls against a persistent mock page.
+    const aside = await makeMockAside(dir, `(() => {
+      const { createContext, Script } = require("node:vm");
+      const { writeFileSync } = require("node:fs");
+      const email = ${JSON.stringify(email)};
+      const pickerModes = ${JSON.stringify(pickerModes)};
+      const [hydrogen, neon] = pickerModes;
+      const neonLevels = ${JSON.stringify(neonLevels)};
+      const pickerPage = ${pickerPage.toString()};
+      const page = pickerPage({
+        webModel: { ...neon, thinking: "High" }, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},
+        onFill(tab) {
+          if (tab !== ${JSON.stringify(target)}) return;
+          writeFileSync(${JSON.stringify(cooldownPath)}, '{"until":"2099-12-31T23:59:59Z","code":"google_sorry"}');
+          if (${lateReply}) page.startFirst("first chat");
+        },
+      });
+      const context = createContext(page.state);
+      return async code => {
+        const start = page.trace.frames.length;
+        const text = value => [{ type: "text", text: value }];
+        try {
+          await new Script("(async () => {\\n" + code + "\\n})()").runInContext(context);
+          return { content: text(page.trace.frames.slice(start).join("\\n")) };
+        } catch (error) {
+          return { content: text("Error: " + error), isError: true };
+        } finally {
+          const { fills, sends, closed } = page.trace;
+          writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ fills, sends, closed, level: page.thinking.selected[neon.id] }));
+        }
+      };
+    })()`);
+    const result = await runDriver(aside, "fixture", true, { cooldownPath, webModel: { ...neon, thinking: "High" } });
+    if (lateReply) {
+      expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
+        raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number), models: [hydrogen, { ...neon, thinking: neonLevels }, carbon] },
+        error: "navigations=2", code: 0,
+      });
+    } else {
+      expect(result).toEqual({ raw: "", error: `navigations=${navigations}\ngoogle_sorry_cooldown`, code: 76 });
+    }
+    expect(JSON.parse(readFileSync(tracePath, "utf8"))).toEqual({
+      fills: navigations === 1 ? [neon.id] : [neon.id, neon.id], sends: navigations === 1 ? [] : [neon.id], level: "Low",
+      closed: navigations === 1 ? ["tab-1 " + hydrogen.id] : ["tab-2 " + (lateReply ? neon.id : hydrogen.id), "tab-1 " + hydrogen.id],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.each([true, false])("writes only the verified return frame and sends quoted prompt data over stdin (allowResend %p)", async allowResend => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   const prompt = 'Here are quotes, Unicode and a newline: "안녕"\n$HOME';
   try {
-    // The first call declares the request and submits it; the second waits and reads the reply.
+    // The first call declares the request and prepares its chat.
     const aside = await makeMockAside(dir, `(() => {
       let data;
       return (code, profile, call) => {
         const text = (value) => ({ content: [{ type: "text", text: value }] });
         if (profile !== "profile-a") return { content: [{ type: "text", text: "Error: Error: wrong_profile" }], isError: true };
-        if (call === 0 && code.startsWith("const request = ") && code.includes("\\n    await gemination.submit();")) {
+        if (call === 0 && code.startsWith("const request = ") && code.includes("if (!await gemination.prepare())")) {
           const line = code.split("\\n", 1)[0];
           data = JSON.parse(line.slice("const request = ".length, -1));
           return text("GEMINATION_SUBMIT/1 1");
         }
-        if (call === 1 && code === "await gemination.finish();") {
+        if (call === 1 && code.includes("if (!await gemination.submit(false))")) return text("GEMINATION_SUBMIT/1 1");
+        if (call === 2 && code === "await gemination.finish();") {
           return text("driver-log\\nGEMINATION_REPLY/1 " + JSON.stringify({ text: data.email + "\\n" + data.prompt + "\\n" + data.allowResend }) + "\\ncleanup");
         }
         return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
@@ -998,13 +1073,14 @@ test("submits again in a new chat when the page asks for a resend", async () => 
   try {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
-      const submit = /\\n    await gemination\\.submit\\(\\);/;
+      const prepare = /if \\(!await gemination\\.prepare\\(\\)\\)/;
+      const submit = /if \\(!await gemination\\.submit\\(false\\)\\)/;
       const finish = /^await gemination\\.finish\\(\\);$/;
-      const expected = [submit, finish, submit, finish];
+      const expected = [prepare, submit, finish, prepare, submit, finish];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
-      if (call === 1) return text("GEMINATION_RESEND/1");
-      if (call === 3) return text('GEMINATION_REPLY/1 {"text":"second chat"}');
-      return text(call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
+      if (call === 2) return text("GEMINATION_RESEND/1");
+      if (call === 5) return text('GEMINATION_REPLY/1 {"text":"second chat"}');
+      return text(call < 2 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     const result = await runDriver(aside, "fixture");
     expect(result.code).toBe(0);
@@ -1020,9 +1096,9 @@ test.each([1, 2])("reports one send and %i navigations when the first reply star
   try {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = value => ({ content: [{ type: "text", text: value }] });
-      if (call === 1) return text("GEMINATION_RESEND/1");
-      if (call === 2) return text("GEMINATION_CONTINUE/1\\nGEMINATION_SUBMIT/1 ${expectedNavigations}");
-      if (call === 3) return text('GEMINATION_REPLY/1 {"text":"first chat"}');
+      if (call === 2) return text("GEMINATION_RESEND/1");
+      if (call === 3) return text("GEMINATION_CONTINUE/1\\nGEMINATION_SUBMIT/1 ${expectedNavigations}");
+      if (call === 4) return text('GEMINATION_REPLY/1 {"text":"first chat"}');
       return text("GEMINATION_SUBMIT/1 1");
     }`);
     const result = await runDriver(aside, "fixture");
@@ -1045,16 +1121,16 @@ test.each([
   try {
     const aside = await makeMockAside(dir, `async (code, profile, call) => {
       const text = value => ({ content: [{ type: "text", text: value }] });
-      if (call === 1) {
+      if (call === 2) {
         await Bun.write(${JSON.stringify(cooldownPath)}, ${JSON.stringify(record)});
         return text("GEMINATION_RESEND/1");
       }
-      if (call === 2 && code === "await gemination.finish(true);") {
+      if (call === 3 && code === "await gemination.finish(true);") {
         return ${Boolean(lateReply)} ? text('GEMINATION_REPLY/1 {"text":"answer from tab-1"}')
           : { ...text("Error: Error: google_sorry_cooldown"), isError: true };
       }
-      if (call === 3) return text('GEMINATION_REPLY/1 {"text":"answer from tab-2"}');
-      return text(call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
+      if (call === 5) return text('GEMINATION_REPLY/1 {"text":"answer from tab-2"}');
+      return text(call < 2 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     const result = await runDriver(aside, "fixture", true, { cooldownPath });
     if (lateReply) {
@@ -1078,11 +1154,12 @@ test("asks the page for one resend at most", async () => {
   try {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
-      const submit = /\\n    await gemination\\.submit\\(\\);/;
+      const prepare = /if \\(!await gemination\\.prepare\\(\\)\\)/;
+      const submit = /if \\(!await gemination\\.submit\\(false\\)\\)/;
       const finish = /^await gemination\\.finish\\(\\);$/;
-      const expected = [submit, finish, submit, finish];
+      const expected = [prepare, submit, finish, prepare, submit, finish];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
-      return text(call % 2 ? "GEMINATION_RESEND/1" : call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
+      return text(call === 2 || call === 5 ? "GEMINATION_RESEND/1" : call < 2 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=2\nmissing_verified_browser_reply", code: 1 });
   } finally {
@@ -1094,7 +1171,7 @@ test("exits 124 when the browser reply times out", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     // Aside reports the page's error as the first text of an error result.
-    const aside = await makeMockAside(dir, `(code, profile, call) => call === 0
+    const aside = await makeMockAside(dir, `(code, profile, call) => call < 2
       ? { content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1" }] }
       : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\nbrowser_timeout", code: 124 });
@@ -1150,6 +1227,7 @@ test("passes the requested web model to the page and reports the modes its picke
           data = JSON.parse(code.split("\\n", 1)[0].slice("const request = ".length, -1));
           return text("GEMINATION_SUBMIT/1 1");
         }
+        if (call === 1) return text("GEMINATION_SUBMIT/1 1");
         return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: ${JSON.stringify([hydrogen, { ...neon, thinking: ["Low", "High"] }])} }));
       };
     })()`);
@@ -1199,7 +1277,7 @@ test.each([
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     const frame = "GEMINATION_REPLY/1 " + JSON.stringify({ text: "answer", models });
-    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text", text: call ? ${JSON.stringify(frame)} : "GEMINATION_SUBMIT/1 1" }] })`);
+    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text", text: call === 2 ? ${JSON.stringify(frame)} : "GEMINATION_SUBMIT/1 1" }] })`);
     expect(await runDriver(aside, "fixture", true, { listModels: true })).toEqual({ raw: "", error: "navigations=1\nbrowser_driver_failed", code: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });

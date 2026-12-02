@@ -1,9 +1,9 @@
 // Runs in a local Aside REPL session that the driver owns. The driver supplies
 // request as JSON data with this program, which checks the account and defines
-// gemination.submit and gemination.finish. The driver runs each in its own REPL
-// call. Gemini does not start answering while the REPL call that sent the
-// prompt is still running, so submit returns as soon as the prompt is sent and
-// leaves the tab open; closing the last tab would end the REPL session.
+// gemination.prepare, gemination.submit and gemination.finish. The driver reads
+// the shared cooldown between preparing a chat and pressing Enter. Gemini does
+// not start answering while the REPL call that sent the prompt is still running,
+// so submit returns as soon as the prompt is sent and leaves the tabs open.
 //
 // The driver stops at 115 s and Aside stops each call at 120 s. Gemini's reply
 // must finish within 110 s from this program's start, which leaves time to read
@@ -13,10 +13,9 @@
 // starting a reply. At the later of 40 s after sending and the minimum send
 // interval, finish may ask for a resend if there is no chat ID or response,
 // at least 45 s remain, and request.allowResend is true. It keeps the
-// tab open. Submit checks the first chat again before opening a new tab and
-// before closing the first one. If the first chat has started, finish reads
-// that reply. Otherwise the resend presses Enter only with 30 s left. The
-// gateway receives only the reply of the attempt that answered.
+// tab open. Prepare checks the first chat before and after opening a new tab.
+// Submit checks again before sending. If the first chat has started, finish
+// reads that reply. Otherwise the resend presses Enter only with 30 s left.
 //
 // The model picker belongs to the account, so all its tabs show the same
 // checked mode. request.webModel names a listed mode by its data-mode-id and
@@ -50,13 +49,13 @@ if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || match
 }
 const accountPath = "/u/" + matches[0].accountId + "/app";
 let tab;
+let stalled;
 let navigations = 0;
 // The address the tab showed and the time when the latest prompt was sent.
 let sentHref;
 let sentAt;
 let canResend = request.allowResend === true;
-// The modes the picker listed in the latest submit, and the mode and thinking
-// level to put back.
+// The modes listed for the current chat, and the mode and level to put back.
 let models;
 let restore;
 
@@ -311,35 +310,55 @@ async function putBack() {
   }
 }
 
+async function resumeFirstChat() {
+  if (!stalled || !(await chatStarted(stalled.tab))) return false;
+  await closeTab(tab);
+  ({ tab, models } = stalled);
+  stalled = undefined;
+  return true;
+}
+
+async function failSubmit(error) {
+  let failure = error;
+  const owned = [tab, stalled?.tab];
+  // A redirect during a DOM wait can look like a locator failure.
+  for (const chat of owned) {
+    if (!chat) continue;
+    try {
+      checkGooglePage(chat.url());
+    } catch (pageError) {
+      if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
+    }
+  }
+  tab = stalled?.tab ?? tab;
+  await putBack();
+  for (const chat of owned) {
+    if (!chat) continue;
+    try {
+      await closeTab(chat);
+    } catch {
+      // Preserve the submit failure if either tab is already gone.
+    }
+  }
+  throw failure;
+}
+
 globalThis.gemination = {
   get navigations() { return navigations; },
 
-  // Opens a new chat and sends the prompt. The tab is closed only on failure.
-  // A resend opens its tab before closing the stalled one, because closing the
-  // session's last tab would end the REPL session.
-  async submit() {
-    const stalled = tab;
-    let candidate;
+  // Keep the first chat open during replacement preparation and dispatch.
+  async prepare() {
     try {
-      if (stalled && await chatStarted(stalled)) {
-        console.log("GEMINATION_CONTINUE/1");
-        return;
-      }
+      if (tab && await chatStarted(tab)) return false;
       // The program's only navigation: a new tab at this account's chat root.
-      candidate = await openTab("https://gemini.google.com" + accountPath);
+      const candidate = await openTab("https://gemini.google.com" + accountPath);
       navigations++;
-      if (stalled) {
-        checkGooglePage(candidate.url());
-        if (await chatStarted(stalled)) {
-          await closeTab(candidate);
-          candidate = undefined;
-          console.log("GEMINATION_CONTINUE/1");
-          return;
-        }
-        await closeTab(stalled);
-      }
+      if (tab) stalled = { tab, models };
       tab = candidate;
-      candidate = undefined;
+      if (stalled) {
+        checkGooglePage(tab.url());
+        if (await resumeFirstChat()) return false;
+      }
       await snapshot(tab, { interactive: true });
       await verifyAccount(true);
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
@@ -366,6 +385,18 @@ globalThis.gemination = {
         await verifyWebModel();
         await verifyAccount(true);
       }
+      return true;
+    } catch (error) {
+      await failSubmit(error);
+    }
+  },
+
+  async submit(cooldown) {
+    try {
+      // Use the remaining page budget for the account check across REPL calls.
+      if (!cooldown) await verifyAccount(false);
+      if (await resumeFirstChat()) return false;
+      if (cooldown) throw new Error("google_sorry_cooldown");
       if (stalled) {
         const now = Date.now();
         if (now < sentAt + resendDecisionDelay || replyDeadline - now < resendSendMargin) {
@@ -374,30 +405,11 @@ globalThis.gemination = {
       }
       sentHref = tab.url();
       checkAddress(sentHref, true);
-      await beforeDeadline(timeout => editor.press("Enter", { timeout }));
+      await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }));
       sentAt = Date.now();
+      return true;
     } catch (error) {
-      let failure = error;
-      // A redirect during a DOM wait can look like a locator failure.
-      const owned = [candidate, tab];
-      for (const chat of owned) {
-        if (!chat) continue;
-        try {
-          checkGooglePage(chat.url());
-        } catch (pageError) {
-          if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
-        }
-      }
-      await putBack();
-      for (const chat of owned) {
-        if (!chat) continue;
-        try {
-          await closeTab(chat);
-        } catch {
-          // Preserve the submit failure if either tab is already gone.
-        }
-      }
-      throw failure;
+      await failSubmit(error);
     }
   },
 
@@ -408,6 +420,10 @@ globalThis.gemination = {
     let failed = false;
     try {
       if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
+      if (stalled) {
+        await closeTab(stalled.tab);
+        stalled = undefined;
+      }
       // Use the response toolbar and the composer's generation state before reading the answer.
       const completed = tab.locator("model-response message-actions copy-button button");
       const decideAt = sentAt + resendDecisionDelay;
