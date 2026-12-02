@@ -453,6 +453,164 @@ test("does not send the prompt again when less than 30 s remain before the reply
     .toEqual({ frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1"] });
 });
 
+// A Gemini page with its model picker. The checked model is the account's
+// choice, which all its tabs share. userChoice is a model the user checks in
+// another tab while Gemini replies; a sticky picker keeps its checked model
+// whatever is clicked; picker false shows no model picker at all.
+const pickerModes = [
+  { id: "1111111111111111", label: "Hydrogen" },
+  { id: "2222222222222222", label: "Neon" },
+  { id: "3333333333333333", label: "Carbon" },
+];
+const [hydrogen, neon, carbon] = pickerModes;
+const listedReply = (text: string) => "GEMINATION_REPLY/1 " + JSON.stringify({ text, models: pickerModes });
+
+function pickerPage({ webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, answers = ["answer"] }: {
+  webModel?: { id: string; label: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
+  userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
+} = {}) {
+  let now = 0;
+  let checked = hydrogen.id;
+  let open = false;
+  const trace = {
+    opened: [] as string[], closed: [] as string[], frames: [] as string[], fills: [] as string[],
+    sends: [] as string[], choices: [] as string[], menuClicks: 0,
+  };
+  const timedOut = (step: string): never => { throw new Error(`locator.${step}: Timeout 4000ms exceeded.`); };
+  const item = (mode: { id: string; label: string }) => ({
+    getAttribute: (name: string) => ({ "data-mode-id": mode.id, "aria-checked": String(mode.id === checked) })[name] ?? null,
+    querySelector: (selector: string) => selector === ".mode-title" ? { textContent: " " + mode.label + " " } : null,
+    innerText: mode.label + "\nFixture description",
+  });
+  const state: PageState = {
+    URL,
+    Date: { now: () => now },
+    request: { email, prompt: "fixture", allowResend: true, webModel, listModels },
+    console: { log: (line: string) => { if (line.startsWith("GEMINATION_")) trace.frames.push(line); } },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => {
+      const id = "tab-" + (trace.opened.length + 1);
+      const answer = answers[trace.opened.length];
+      trace.opened.push(id);
+      let sent = false;
+      const locator = (selector: string) => {
+        if (selector === '[data-test-id="bard-mode-menu-button"]') {
+          return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; open = !open; } };
+        }
+        if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
+          return {
+            waitFor: ({ state: wanted }: { state: string }) => { if (open !== (wanted === "visible")) timedOut("waitFor"); },
+            getAttribute: (name: string) => open && name === "data-mode-id" ? checked : timedOut("getAttribute"),
+            press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); open = false; },
+          };
+        }
+        if (selector === '[role="menuitemradio"][data-mode-id]') {
+          return {
+            count: () => open ? pickerModes.length : 0,
+            nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => read(item(pickerModes[i])) }),
+          };
+        }
+        const option = selector.match(/^\[role="menuitemradio"\]\[data-mode-id="(\w+)"\]$/)?.[1];
+        if (option) {
+          return {
+            click: () => {
+              if (!open || !pickerModes.some(mode => mode.id === option)) timedOut("click");
+              trace.choices.push(option);
+              if (!sticky) checked = option;
+              open = false;
+            },
+            waitFor: ({ state: wanted }: { state: string }) => { if (wanted !== "hidden" || open) timedOut("waitFor"); },
+          };
+        }
+        return {
+          waitFor: ({ timeout }: { timeout: number }) => {
+            if (sent && answer === undefined && selector.includes("copy-button")) {
+              now += timeout;
+              timedOut("waitFor");
+            }
+          },
+          count: () => Number(sent && answer !== undefined && (selector === "model-response" || selector.endsWith(".markdown"))),
+          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
+          getAttribute: () => "Google Account: Example (" + (sent && otherAccountAfterSend ? "other@example.org" : email) + ")",
+        };
+      };
+      return {
+        id, url: () => url, locator,
+        getByRole: () => ({
+          waitFor: () => {},
+          fill: () => { if (fillError) throw new Error(fillError); trace.fills.push(open ? "menu open" : checked); },
+          press: () => { sent = true; trace.sends.push(checked); if (userChoice) checked = userChoice; },
+        }),
+      };
+    },
+    closeTab: (tab: { id: string }) => { trace.closed.push(tab.id + " " + checked); },
+  };
+  return { state, trace };
+}
+
+test.each([
+  { scenario: "Gemini answers", options: {}, frames: [listedReply("answer")], choices: [neon.id, hydrogen.id], final: hydrogen.id },
+  { scenario: "the reply is empty", options: { answers: [""] }, error: "empty_response", choices: [neon.id, hydrogen.id], final: hydrogen.id },
+  // The user's own choice wins over the one this request replaced.
+  { scenario: "the user checks another model while Gemini replies", options: { userChoice: carbon.id }, frames: [listedReply("answer")], choices: [neon.id], final: carbon.id },
+  // Another account's picker is never touched.
+  { scenario: "another account shows when the reply is read", options: { otherAccountAfterSend: true }, error: "account_mismatch", choices: [neon.id], final: neon.id },
+])("checks the requested web model in the request's tab before filling and puts the account's choice back when $scenario", async ({ options, error, frames = [], choices, final }) => {
+  const page = pickerPage({ webModel: neon, ...options });
+  if (error) await expect(runPage(page.state)).rejects.toThrow(error);
+  else await runPage(page.state);
+  expect({ ...page.trace, menuClicks: undefined }).toEqual({
+    opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined,
+  });
+});
+
+test.each([
+  { scenario: "an unknown mode ID", webModel: { id: "4444444444444444", label: "Neon" }, choices: [] },
+  { scenario: "another label for the mode ID", webModel: { id: neon.id, label: "Neon Pro" }, choices: [] },
+  { scenario: "a picker that keeps its choice", webModel: neon, sticky: true, choices: [neon.id] },
+  { scenario: "no model picker", webModel: neon, picker: false, choices: [] },
+])("fails closed with web_model_mismatch and sends nothing for $scenario", async ({ webModel, sticky, picker, choices }) => {
+  const page = pickerPage({ webModel, sticky, picker });
+  await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
+  expect({ opened: page.trace.opened, closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, choices: page.trace.choices })
+    .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + hydrogen.id], fills: [], sends: [], choices: [...choices] });
+});
+
+test("puts the account's choice back when filling the prompt fails after the requested model was checked", async () => {
+  const page = pickerPage({ webModel: neon, fillError: "locator.fill: Target page, context or browser has been closed" });
+  await expect(runPage(page.state)).rejects.toThrow("locator.fill");
+  expect({ closed: page.trace.closed, sends: page.trace.sends, choices: page.trace.choices })
+    .toEqual({ closed: ["tab-1 " + hydrogen.id], sends: [], choices: [neon.id, hydrogen.id] });
+});
+
+test.each([
+  { scenario: "not asked to list models", options: {}, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
+  { scenario: "asked to list models", options: { listModels: true }, menuClicks: 1, frame: listedReply("answer") },
+  // A plain request does not depend on the picker.
+  { scenario: "asked to list models without a picker", options: { listModels: true, picker: false }, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
+])("sends a plain request with the model on screen when $scenario", async ({ options, menuClicks, frame }) => {
+  const page = pickerPage(options);
+  await runPage(page.state);
+  expect(page.trace).toEqual({
+    opened: ["tab-1"], closed: ["tab-1 " + hydrogen.id], frames: [frame], fills: [hydrogen.id], sends: [hydrogen.id], choices: [], menuClicks,
+  });
+});
+
+test("keeps the requested model through a resend and puts the account's choice back once", async () => {
+  const page = pickerPage({ webModel: neon, answers: [undefined, "second chat"] });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect({ ...page.trace, menuClicks: undefined }).toEqual({
+    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id],
+    frames: ["GEMINATION_RESEND/1", listedReply("second chat")], fills: [neon.id, neon.id], sends: [neon.id, neon.id],
+    choices: [neon.id, hydrogen.id], menuClicks: undefined,
+  });
+});
+
 // A stand-in for `aside mcp`: an MCP stdio server whose repl tool answers each
 // call with the result that handleRepl(code, profile, call) returns. The mock is
 // bundled with the MCP SDK because the Windows mock CLI dispatcher, a compiled

@@ -17,6 +17,17 @@
 // resend presses Enter only with 30 s left. The page sends a prompt at most
 // twice, and a resend cannot repeat a tool's effect: the gateway receives only
 // the reply of the attempt that answered.
+//
+// The model picker belongs to the account, so all its tabs show the same
+// checked mode. request.webModel names a listed mode by its data-mode-id and
+// label. Before filling the prompt, submit checks that mode in the request's
+// own tab and sends only when the reopened picker shows it checked; otherwise
+// it throws web_model_mismatch without sending. When the request ends, the tab
+// puts the account's previous mode back unless the tab no longer shows this
+// account or the user checked another mode meanwhile. A plain request uses the
+// mode on screen and reads the picker only for request.listModels; a picker it
+// cannot read never stops it. The reply frame lists the modes the picker
+// showed in that submit.
 const replyDeadline = Date.now() + 110_000;
 const resendDecisionDelay = 40_000;
 const resendDecisionMargin = 45_000;
@@ -33,6 +44,9 @@ let tab;
 // The address the tab showed and the time when the latest prompt was sent.
 let sentHref;
 let sentAt;
+// The modes the picker listed in the latest submit, and the mode to put back.
+let models;
+let restore;
 
 // Google answers unusual traffic from a network with its /sorry/ page instead
 // of Gemini. The program never interacts with that page: it throws
@@ -93,6 +107,78 @@ async function beforeDeadline(run) {
   }
 }
 
+const modeMenu = '[data-test-id="bard-mode-menu-button"]';
+const modeItems = '[role="menuitemradio"][data-mode-id]';
+// Picker steps share the reply budget, so putting a mode back never holds a
+// reply past the driver deadline.
+const pickerTimeout = () => Math.max(1, Math.min(5_000, replyDeadline - Date.now()));
+
+// Opens the picker, reads the checked mode ID and the listed modes in menu
+// order, and closes it again.
+async function readPicker() {
+  await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
+  const checked = tab.locator(modeItems + '[aria-checked="true"]');
+  let id;
+  const listed = [];
+  try {
+    await checked.waitFor({ state: "visible", timeout: pickerTimeout() });
+    id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout() });
+    const items = tab.locator(modeItems);
+    for (let i = 0, count = await items.count(); i < count; i++) {
+      listed.push(await items.nth(i).evaluate(node => ({
+        id: node.getAttribute("data-mode-id"),
+        label: (node.querySelector(".mode-title")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+      })));
+    }
+  } finally {
+    await checked.press("Escape", { timeout: pickerTimeout() });
+    await checked.waitFor({ state: "hidden", timeout: pickerTimeout() });
+  }
+  const ids = new Set(listed.map(mode => mode.id));
+  if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
+    throw new Error("web_model_mismatch");
+  }
+  return { id, listed };
+}
+
+// Clicks a listed mode, which also closes the picker.
+async function chooseMode(id) {
+  await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
+  const option = tab.locator('[role="menuitemradio"][data-mode-id="' + id + '"]');
+  await option.click({ timeout: pickerTimeout() });
+  await option.waitFor({ state: "hidden", timeout: pickerTimeout() });
+}
+
+// Returns only when the picker shows request.webModel checked under its label.
+async function selectWebModel() {
+  const wanted = request.webModel;
+  const lists = picker => picker.listed.some(mode => mode.id === wanted.id && mode.label === wanted.label);
+  let picker = await readPicker();
+  if (!lists(picker)) throw new Error("web_model_mismatch");
+  if (picker.id !== wanted.id) {
+    restore = { original: picker.id, selected: wanted.id };
+    await chooseMode(wanted.id);
+    picker = await readPicker();
+    if (picker.id !== wanted.id || !lists(picker)) throw new Error("web_model_mismatch");
+  }
+  models = picker.listed;
+}
+
+// Puts the account's previous mode back once, in this tab. It touches the
+// picker only while the tab shows this account and the request's mode is still
+// checked, and it never replaces the request's own outcome.
+async function putBack() {
+  const pending = restore;
+  restore = undefined;
+  if (!pending) return;
+  try {
+    await verifyAccount(false);
+    if ((await readPicker()).id === pending.selected) await chooseMode(pending.original);
+  } catch {
+    // The request's outcome stands; the account keeps the request's mode.
+  }
+}
+
 globalThis.gemination = {
   // Opens a new chat and sends the prompt. The tab is closed only on failure.
   // A resend opens its tab before closing the stalled one, because closing the
@@ -109,6 +195,21 @@ globalThis.gemination = {
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
       await editor.waitFor({ state: "visible", timeout: 12000 });
       if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+      models = undefined;
+      if (request.webModel) {
+        try {
+          await selectWebModel();
+        } catch {
+          checkGooglePage(tab.url());
+          throw new Error("web_model_mismatch");
+        }
+      } else if (request.listModels) {
+        try {
+          models = (await readPicker()).listed;
+        } catch {
+          // A plain request sends with the mode on screen and lists no modes.
+        }
+      }
       await editor.fill(request.prompt);
       await verifyAccount(true);
       if (stalled && replyDeadline - Date.now() < resendSendMargin) throw new Error("browser_timeout");
@@ -116,6 +217,7 @@ globalThis.gemination = {
       await editor.press("Enter");
       sentAt = Date.now();
     } catch (error) {
+      await putBack();
       await closeTab(tab);
       throw error;
     }
@@ -211,9 +313,12 @@ globalThis.gemination = {
         if (block.text) parts.push(block.text);
       }
       if (!parts.length) throw new Error("empty_response");
-      console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n") }));
+      console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n"), models }));
     } finally {
-      if (!resend) await closeTab(tab);
+      if (!resend) {
+        await putBack();
+        await closeTab(tab);
+      }
     }
   },
 };
