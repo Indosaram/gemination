@@ -748,7 +748,7 @@ function pickerPage({
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
   onPickerOpen?: (tab: string) => void;
-  visiblePage?: () => { href: string; email: string };
+  visiblePage?: (tab: string) => { href: string; email: string };
   onModeRead?: () => void;
   onLevelRead?: () => void;
   pickerChange?: PickerChange;
@@ -829,9 +829,9 @@ function pickerPage({
         if (pickerChange.level) thinking.selected[checked] = pickerChange.level;
       };
       const accountLabel = () => "Google Account: Example (" +
-        (visiblePage?.().email ?? visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")";
+        (visiblePage?.(id).email ?? visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")";
       const pickerDocument = {
-        location: { get href() { return visiblePage?.().href ?? visibleHref; } },
+        location: { get href() { return visiblePage?.(id).href ?? visibleHref; } },
         querySelector(selector: string) {
           if (selector.startsWith("a.mavatar-footer-left")) return { getAttribute: accountLabel };
           if (selector === '.cdk-overlay-pane [value="thinking_level"]' && open && checked in levels) {
@@ -987,7 +987,7 @@ function pickerPage({
       };
       return {
         id, url: () => visibleHref, locator,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, visiblePage?.().href ?? visibleHref, accountLabel()),
+        evaluate: <T>(read: () => T) => evaluateInPage(read, visiblePage?.(id).href ?? visibleHref, accountLabel()),
         getByRole: () => ({
           waitFor: () => {},
           fill: (_value: string, options?: { timeout: number }) => {
@@ -1043,6 +1043,7 @@ type HistoryFixture = {
   readonly initialTurns?: number;
   readonly loadAfterMs?: number;
   readonly busyUntilMs?: number;
+  readonly onPickerOpen?: (tab: string) => void;
   readonly onSavedModeRead?: (view: HistoryState["view"]) => void;
   readonly onSavedLevelRead?: (view: HistoryState["view"]) => void;
   readonly failOpenedModeRead?: boolean;
@@ -1060,7 +1061,8 @@ function historyPage(options: HistoryFixture = {}) {
   let failOpenedRead = options.failOpenedModeRead;
   let afterSavedMode = options.onSavedModeRead;
   let afterSavedLevel = options.onSavedLevelRead;
-  const page = pickerPage({ ...options, checkedMode: options.initialMode, visiblePage: () => view, onModeRead() {
+  const tabs = new Map<string, HistoryState>();
+  const page = pickerPage({ ...options, checkedMode: options.initialMode, visiblePage: tab => tabs.get(tab)?.view ?? view, onModeRead() {
     if (failOpenedRead && view.href !== savedRoot) {
       failOpenedRead = false;
       throw new Error("mode list disappeared");
@@ -1076,6 +1078,7 @@ function historyPage(options: HistoryFixture = {}) {
   } };
   const oldResponse = () => element("div", element("blockquote", codeBlock(oldCall)));
   const transcript = Array.from({ length: options.initialTurns ?? (options.fresh ? 0 : 1) }, oldResponse);
+  const first = { view, transcript };
   let mountAt = options.loadAfterMs;
   const historyWaits: number[] = [];
   let onProgress: (() => void) | undefined;
@@ -1084,6 +1087,11 @@ function historyPage(options: HistoryFixture = {}) {
   state.openTab = (url: string) => {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
+    const current: HistoryState = options.fresh && tabs.size > 0
+      ? { view: { ...first.view, prompt: "" }, transcript: [] }
+      : first;
+    const { view, transcript } = current;
+    tabs.set(tab.id, current);
     view.href = url;
     if (!options.fresh) page.changeSelection({ mode: (options.savedMode ?? quick).id, thinking: options.savedLevel });
     const role = tab.getByRole();
@@ -1158,7 +1166,7 @@ function historyPage(options: HistoryFixture = {}) {
       }),
     };
   };
-  return { ...page, state, transcript, view, historyWaits,
+  return { ...page, state, transcript, view, tabs, historyWaits,
     duringProgress(action: () => void) { onProgress = action; },
     afterProgress(action: () => void) { afterProgress = action; },
     duringReply(action: () => void) { onReply = action; },
@@ -1257,6 +1265,102 @@ test.each(["mode", "thinking level", "unchanged", "cooldown"] as const)("recheck
     expect(page.trace.sends).toEqual([quick.id]);
     await api.finish();
   }
+});
+
+test.each([false, true])("checks both tabs before recovering a first reply during delayed picker failure (account changed %p)", async changedAccount => {
+  let checkingReplacement = false;
+  const page = historyPage({
+    fresh: true, webModel: quick, initialMode: quick, answers: [undefined],
+    onPickerOpen(tab) {
+      if (tab !== "tab-2" || !checkingReplacement) return;
+      checkingReplacement = false;
+      page.view.href = savedRoot + "/first-chat";
+      page.transcript.push(element("div", "original reply"));
+      page.startFirst("original reply");
+      page.changeSelection({ mode: carbon.id });
+      if (changedAccount) page.tabs.get(tab)!.view.email = "second@example.org";
+    },
+  });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await submitPage(page.state);
+  await api.finish();
+  expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
+  expect(await api.prepare()).toBe(true);
+  const replacement = page.tabs.get("tab-2")!;
+  replacement.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  replacement.view.sendEnabled = true;
+  checkingReplacement = true;
+  if (changedAccount) {
+    await expect(api.submit(false)).rejects.toThrow("account_mismatch");
+    expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1", "GEMINATION_WAIT_FOR_SEND/1"]);
+  } else {
+    expect(await api.submit(false)).toBe(false);
+    await api.finish();
+    const reply = JSON.parse(page.trace.frames.at(-1)!.slice("GEMINATION_REPLY/1 ".length));
+    expect(reply.text).toBe("original reply");
+    expect(reply.conversation).toEqual({ id: "first-chat", turns: 1 });
+  }
+  expect(replacement.transcript).toEqual([]);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test.each(["ready control", "picker read"] as const)("reports timeout if the delayed %s reaches the deadline", async stage => {
+  let expireInPicker = false;
+  const page = historyPage({
+    fresh: true, webModel: quick,
+    onPickerOpen() {
+      if (!expireInPicker) return;
+      expireInPicker = false;
+      page.advance(1);
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  page.advance(109_999 - page.elapsed());
+  if (stage === "ready control") {
+    Object.defineProperty(page.view, "sendEnabled", { get() { page.advance(1); return true; } });
+  } else {
+    page.view.sendEnabled = true;
+    expireInPicker = true;
+  }
+  await expect(api.submit(false)).rejects.toThrow("browser_timeout");
+  expect(page.trace.frames).toEqual(["GEMINATION_WAIT_FOR_SEND/1"]);
+  expect(page.trace.sends).toEqual([]);
+  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+});
+
+test("preserves the reply margin when the delayed replacement picker exhausts its send deadline", async () => {
+  let expireInPicker = false;
+  const page = historyPage({
+    fresh: true, webModel: quick, answers: [undefined],
+    onPickerOpen(tab) {
+      if (tab !== "tab-2" || !expireInPicker) return;
+      expireInPicker = false;
+      page.advance(1);
+    },
+  });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await submitPage(page.state);
+  await api.finish();
+  expect(await api.prepare()).toBe(true);
+  const replacement = page.tabs.get("tab-2")!;
+  replacement.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  page.advance(79_999 - page.elapsed());
+  replacement.view.sendEnabled = true;
+  expireInPicker = true;
+  await expect(api.submit(false)).rejects.toThrow("browser_timeout");
+  expect(page.elapsed()).toBe(80_000);
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.trace.closed).toEqual(["tab-2 " + primary.id, "tab-1 " + primary.id]);
 });
 
 test.each([false, true])("checks the original account before authorizing a stalled fresh resend (account changed %p)", async changed => {

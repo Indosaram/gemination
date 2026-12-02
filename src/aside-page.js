@@ -212,27 +212,30 @@ const modeMenu = '[data-test-id="bard-mode-menu-button"]';
 const modeItems = '[role="menuitemradio"][data-mode-id]';
 const checkedMode = modeItems + '[aria-checked="true"]';
 const levelRow = '.cdk-overlay-pane [value="thinking_level"]';
-const pickerTimeout = () => Math.min(5_000, remainingTime());
+function pickerTimeout(deadline = actionDeadline) {
+  const end = cancelled ? Math.min(deadline, actionDeadline) : deadline;
+  return Math.min(5_000, remainingTime(end));
+}
 
 // Closes the open picker.
-async function closePicker() {
+async function closePicker(deadline) {
   checkGooglePage(tab.url());
   const checked = tab.locator(checkedMode);
-  await checked.press("Escape", { timeout: pickerTimeout() });
-  await checked.waitFor({ state: "hidden", timeout: pickerTimeout() });
+  await checked.press("Escape", { timeout: pickerTimeout(deadline) });
+  await checked.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
 }
 
 // Opens the thinking level submenu of the checked mode in the open picker and
 // reads its levels in menu order. A mode without the row has no levels. The
 // row names its submenu by ID; any other ID would change the selector.
-async function openLevels() {
+async function openLevels(deadline) {
   const row = tab.locator(levelRow);
   if (!(await row.count())) return { levels: [] };
-  const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout() });
+  const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout(deadline) });
   if (!/^[\w-]+$/.test(menu ?? "")) throw new Error("web_model_mismatch");
-  await row.click({ timeout: pickerTimeout() });
+  await row.click({ timeout: pickerTimeout(deadline) });
   const items = tab.locator('[id="' + menu + '"] [role="menuitem"]');
-  await items.nth(0).waitFor({ state: "visible", timeout: pickerTimeout() });
+  await items.nth(0).waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
   // Bind all levels, the owning mode and the account to the same DOM read.
   const observed = await items.nth(0).evaluate((node, menuId) => {
     const page = node.ownerDocument;
@@ -265,15 +268,15 @@ function readMode(node) {
 // Opens the picker, reads the checked mode ID and the listed modes in menu
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
-async function readPicker(levelsOf = () => false, original) {
-  await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
+async function readPicker(levelsOf = () => false, original, deadline) {
+  await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
   const checked = tab.locator(checkedMode);
   const captureOwner = original || (continuation && !savedHref);
   let id;
   let levels;
   const listed = [];
   try {
-    await checked.waitFor({ state: "visible", timeout: pickerTimeout() });
+    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
     if (captureOwner) {
       // Capture the native mode change before listing more options or closing
       // the menu. Either can fail after navigation has changed the preference.
@@ -289,7 +292,7 @@ async function readPicker(levelsOf = () => false, original) {
         savedPreference = { mode: { original: original.id, selected: id, applied: true } };
       }
     } else {
-      id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout() });
+      id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout(deadline) });
     }
     const items = tab.locator(modeItems);
     for (let i = 0, count = await items.count(); i < count; i++) {
@@ -298,7 +301,7 @@ async function readPicker(levelsOf = () => false, original) {
     if (levelsOf(id)) {
       let observed;
       try {
-        ({ levels, observed } = await openLevels());
+        ({ levels, observed } = await openLevels(deadline));
       } catch {
         // The checked mode's levels stay unknown.
       }
@@ -322,7 +325,9 @@ async function readPicker(levelsOf = () => false, original) {
     }
     if (original) await verifyDispatchAccount();
   } finally {
-    await closePicker();
+    // Dismiss the menu even if verification just exhausted its send budget.
+    const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + restorationBudget, restorationDeadline);
+    await closePicker(closeDeadline);
   }
   const ids = new Set(listed.map(mode => mode.id));
   if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
@@ -422,14 +427,17 @@ function listsMode(picker, wanted) {
   return picker.listed.some(mode => mode.id === wanted.id && mode.label === wanted.label);
 }
 
-async function verifyWebModel() {
+async function verifyWebModel(deadline = actionDeadline) {
   let picker;
   try {
-    picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined);
-  } catch {
-    throw new Error("web_model_mismatch");
+    picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined, undefined, deadline);
+  } catch (error) {
+    checkGooglePage(tab.url());
+    if (isIdentityFailure(error)) throw error;
   }
-  if (picker.id !== wanted.id || !listsMode(picker, wanted) ||
+  // Do not discard a valid model listing when the dispatch budget expired.
+  remainingTime(deadline);
+  if (!picker || picker.id !== wanted.id || !listsMode(picker, wanted) ||
       (wanted.thinking !== undefined && selectedLevel(picker) !== wanted.thinking)) {
     throw new Error("web_model_mismatch");
   }
@@ -603,10 +611,10 @@ function inspectTurn(root, spec) {
     const visible = Array.from(buttons).filter(button => button.isConnected && button.ownerDocument === document &&
       !button.closest('[aria-hidden="true"], [inert]') && getComputedStyle(button).visibility === "visible" &&
       Array.from(button.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
-    if (visible.length !== 1) return { ...identity, waitingForSend: true };
-    if (spec.action === "ready") return identity;
     // No await or live locator between this document's checks and its UI action.
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
+    if (visible.length !== 1) return { ...identity, waitingForSend: true };
+    if (spec.action === "ready") return identity;
     bound.sent = true;
     visible[0].click();
     return identity;
@@ -708,8 +716,8 @@ async function failSubmit(error, recoverFirst = false) {
       if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
     }
   }
-  // Preparation cannot send a second prompt. Recover the original reply if
-  // the replacement failed locally after the original began answering.
+  // A failure before the replacement can click leaves the first reply eligible
+  // for recovery after checking both tabs again.
   if (!cancelled && !continuation && recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
     try {
       if (stalled) checkAddress(tab.url(), true);
@@ -825,20 +833,20 @@ globalThis.gemination = {
       return failSubmit(error, true);
     }
 
+    const action = recheckPickerOnReady ? "ready" : "send";
     try {
       // On a resend, Enter must leave the full reply margin even if the editor waits.
       const sendDeadline = stalled ? replyDeadline - resendSendMargin : replyDeadline;
       active();
       if (bindEditor) {
-        const action = recheckPickerOnReady ? "ready" : "send";
         if ((await inspectChat(action, sendDeadline)).waitingForSend) {
           recheckPickerOnReady = Boolean(wanted);
           prepared = true;
           console.log("GEMINATION_WAIT_FOR_SEND/1");
           return false;
         }
-        if (recheckPickerOnReady) {
-          await verifyWebModel();
+        if (action === "ready") {
+          await verifyWebModel(sendDeadline);
           recheckPickerOnReady = false;
           prepared = true;
           // The picker check can outlive the previous machine cooldown read.
@@ -850,7 +858,7 @@ globalThis.gemination = {
       if (bindEditor && !continuation) observeReplyAddress(tab, tab.url(), false);
       return true;
     } catch (error) {
-      await failSubmit(error);
+      return failSubmit(error, action === "ready");
     }
   },
 
