@@ -15,10 +15,6 @@ import (
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
 )
 
-// modelID is the model that sends with the web mode the account's picker shows.
-// Each mode the picker listed in the latest reply is modelID-<slug of its label>.
-const modelID = "gemini-web"
-
 // geminiErrorReplies are the sentences Gemini Web shows in place of an answer
 // when it fails a turn. A reply that is exactly one of them carries no tool
 // call, so the client can send the same request again.
@@ -43,11 +39,6 @@ type gateway struct {
 	// webModels are the modes the picker listed in the latest reply that listed any.
 	webModelsMu sync.Mutex
 	webModels   []listedModel
-}
-
-type listedModel struct {
-	id   string
-	mode webMode
 }
 
 func newGateway(apiKey string, driver browserDriver, policy trafficPolicy, now func() time.Time) *gateway {
@@ -92,79 +83,6 @@ func (g *gateway) authorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare(digest[:], g.keyDigest[:]) == 1
 }
 
-func (g *gateway) listModels(w http.ResponseWriter, _ *http.Request) {
-	g.webModelsMu.Lock()
-	ids := []string{modelID}
-	for _, model := range g.webModels {
-		ids = append(ids, model.id)
-	}
-	g.webModelsMu.Unlock()
-	data := make([]map[string]any, len(ids))
-	for i, id := range ids {
-		data[i] = map[string]any{
-			"id": id, "object": "model", "created": 0, "owned_by": "gemination",
-			"max_model_len": 16384, "max_output_tokens": 4096, "reasoning": false,
-			"input_modalities": []string{"text"}, "output_modalities": []string{"text"},
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
-}
-
-// webModel finds the web mode a model ID names. The plain model names none.
-// It reports false for an ID no reply listed.
-func (g *gateway) webModel(id string) (*webMode, bool) {
-	if id == modelID {
-		return nil, true
-	}
-	g.webModelsMu.Lock()
-	defer g.webModelsMu.Unlock()
-	for _, model := range g.webModels {
-		if model.id == id {
-			mode := model.mode
-			return &mode, true
-		}
-	}
-	return nil, false
-}
-
-// rememberWebModels lists the modes a reply listed, replacing earlier ones. A
-// label without a slug of its own names no model, so a request can never reach
-// a mode it did not name.
-func (g *gateway) rememberWebModels(modes []webMode) {
-	slugs := make(map[string]int, len(modes))
-	for _, mode := range modes {
-		slugs[webModelSlug(mode.Label)]++
-	}
-	listed := make([]listedModel, 0, len(modes))
-	for _, mode := range modes {
-		if slug := webModelSlug(mode.Label); slug != "" && slugs[slug] == 1 {
-			listed = append(listed, listedModel{id: modelID + "-" + slug, mode: mode})
-		}
-	}
-	g.webModelsMu.Lock()
-	g.webModels = listed
-	g.webModelsMu.Unlock()
-}
-
-// webModelSlug lowercases the ASCII letters and digits of label and joins
-// their runs with hyphens.
-func webModelSlug(label string) string {
-	var slug strings.Builder
-	gap := false
-	for _, r := range strings.ToLower(label) {
-		if (r < 'a' || r > 'z') && (r < '0' || r > '9') {
-			gap = true
-			continue
-		}
-		if gap && slug.Len() > 0 {
-			slug.WriteByte('-')
-		}
-		gap = false
-		slug.WriteRune(r)
-	}
-	return slug.String()
-}
-
 func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	request, problem := readSubmission(w, r)
 	if problem != nil {
@@ -174,6 +92,11 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	webModel, listed := g.webModel(request.model)
 	if !listed {
 		writeAPIError(w, modelNotFound)
+		return
+	}
+	choice, problem := chooseWebModel(webModel, request.effort)
+	if problem != nil {
+		writeAPIError(w, problem)
 		return
 	}
 	select {
@@ -206,7 +129,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	g.webModelsMu.Lock()
 	listModels := len(g.webModels) == 0
 	g.webModelsMu.Unlock()
-	reply, err := g.driver.run(ctx, driverInput{Prompt: request.prompt, AllowResend: g.errorReplies == 0, WebModel: webModel, ListModels: listModels})
+	reply, err := g.driver.run(ctx, driverInput{Prompt: request.prompt, AllowResend: g.errorReplies == 0, WebModel: choice, ListModels: listModels})
 	if errors.Is(err, errDriverSorry) {
 		refuseRetry(w, g.recordGoogleSorry())
 		writeAPIError(w, googleSorryCooldown)

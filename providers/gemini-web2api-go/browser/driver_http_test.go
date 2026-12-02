@@ -51,6 +51,8 @@ func TestChatRejectsConcurrentDriverSubmission(t *testing.T) {
 	response, body := g.chat(t, validChat)
 	assertAPIError(t, response, body, http.StatusTooManyRequests, "browser_busy")
 	assertRetryHeaders(t, response, "", "false")
+	response, body = g.chat(t, chatWithEffort(modelID, "high"))
+	assertAPIError(t, response, body, http.StatusBadRequest, "invalid_request")
 	close(release)
 
 	select {
@@ -85,6 +87,8 @@ func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
 		{"driver output with a blank mode label", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":" "}]}`}},
 		{"driver output with an empty mode list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[]}`}},
 		{"driver output with an unknown mode field", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","extra":1}]}`}},
+		{"driver output with a blank thinking level", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","thinking":["Low"," "]}]}`}},
+		{"driver output with thinking levels that are not a list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","thinking":"Low"}]}`}},
 		{"oversized driver output", driverPlan{Overflow: true}},
 	}
 	for _, test := range tests {

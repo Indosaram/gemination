@@ -59,6 +59,7 @@ type submission struct {
 	prompt string
 	stream bool
 	tools  toolPolicy
+	effort string
 }
 
 func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiError) {
@@ -95,7 +96,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if len(prompt) > maxPromptBytes {
 		return submission{}, &apiError{http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "Formatted prompt exceeds the 96 KiB byte limit."}
 	}
-	return submission{model: request.Model, prompt: prompt, stream: request.Stream, tools: tools}, nil
+	return submission{model: request.Model, prompt: prompt, stream: request.Stream, tools: tools, effort: request.ReasoningEffort}, nil
 }
 
 func (r chatRequest) checkOptions() *apiError {
@@ -108,8 +109,8 @@ func (r chatRequest) checkOptions() *apiError {
 		return invalidRequest("Only the text modality is supported.")
 	case r.ResponseFormat != nil && r.ResponseFormat.Type != "text":
 		return invalidRequest("Only the text response format is supported.")
-	case (r.ReasoningEffort != "" && r.ReasoningEffort != "none") || r.EnableThinking:
-		return invalidRequest("Reasoning controls are unavailable for this model.")
+	case r.EnableThinking:
+		return reasoningUnavailable
 	case r.StreamOptions != nil && !r.Stream:
 		return invalidRequest("Stream options require stream to be true.")
 	case r.Store || r.Logprobs || r.TopLogprobs != 0:

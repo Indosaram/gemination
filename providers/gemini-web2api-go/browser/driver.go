@@ -87,10 +87,21 @@ var (
 	errDriverModelMismatch = errors.New("the browser could not check the requested web model")
 )
 
-// webMode is a Gemini web mode as the account's model picker lists it.
+// webMode is a Gemini web mode as the account's model picker lists it. Thinking
+// lists its thinking levels when the page read them: empty when it shows none,
+// nil when they are unknown.
 type webMode struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID       string   `json:"id"`
+	Label    string   `json:"label"`
+	Thinking []string `json:"thinking"`
+}
+
+// webModeChoice is the web mode a request names, at the thinking level it
+// names when Thinking is set.
+type webModeChoice struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Thinking string `json:"thinking,omitempty"`
 }
 
 var webModeID = regexp.MustCompile(`^[a-f0-9]{16}$`)
@@ -124,10 +135,10 @@ type driverReply struct {
 // WebModel is the mode to check before sending; without it the page sends with
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
-	Prompt      string   `json:"prompt"`
-	AllowResend bool     `json:"allowResend"`
-	WebModel    *webMode `json:"webModel,omitempty"`
-	ListModels  bool     `json:"listModels,omitempty"`
+	Prompt      string         `json:"prompt"`
+	AllowResend bool           `json:"allowResend"`
+	WebModel    *webModeChoice `json:"webModel,omitempty"`
+	ListModels  bool           `json:"listModels,omitempty"`
 }
 
 // run sends one request through the browser driver.
@@ -179,6 +190,11 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 	for _, mode := range reply.Models {
 		if !webModeID.MatchString(mode.ID) || strings.TrimSpace(mode.Label) == "" {
 			return driverReply{}, errDriverReply
+		}
+		for _, level := range mode.Thinking {
+			if strings.TrimSpace(level) == "" {
+				return driverReply{}, errDriverReply
+			}
 		}
 	}
 	return driverReply{text: *reply.Text, sends: reply.Sends, models: reply.Models}, nil
