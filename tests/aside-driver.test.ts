@@ -703,7 +703,7 @@ function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
-  replacementFails, closeFails = false, onFill, pickerChange,
+  replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -714,6 +714,7 @@ function pickerPage({
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
   pickerChange?: PickerChange;
+  accountChangesBeforeChoice?: boolean;
 } = {}) {
   let now = 0;
   let checked = checkedMode.id;
@@ -809,6 +810,7 @@ function pickerPage({
               else {
                 open = true;
                 if (sent && ++restoreOpens === 2) changePicker("mode reopen");
+                if (!sent && trace.menuClicks === 2 && accountChangesBeforeChoice) visibleAccount = "other@example.org";
               }
             },
           };
@@ -1004,6 +1006,16 @@ test("sends nothing when the account changes during post-fill picker verificatio
   expect({ fills: page.trace.fills, sends: page.trace.sends, choices: page.trace.choices, closed: page.trace.closed }).toEqual({
     fills: [neon.id], sends: [], choices: [neon.id], closed: ["tab-1 " + neon.id],
   });
+});
+
+test.each([
+  { scenario: "mode", webModel: neon, checkedMode: hydrogen },
+  { scenario: "thinking level", webModel: { ...neon, thinking: "High" }, checkedMode: neon },
+])("leaves the other account's picker alone if it switches before the requested $scenario click", async ({ webModel, checkedMode }) => {
+  const fixture = pickerPage({ webModel, checkedMode, accountChangesBeforeChoice: true });
+  await expect(runPage(fixture.state)).rejects.toThrow("account_mismatch");
+  expect({ sends: fixture.trace.sends, modeChanges: fixture.trace.choices, levelChanges: fixture.thinking.choices, closed: fixture.trace.closed })
+    .toEqual({ sends: [], modeChanges: [], levelChanges: [], closed: ["tab-1 " + checkedMode.id] });
 });
 
 test.each([

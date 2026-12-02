@@ -224,29 +224,27 @@ function described(picker) {
 }
 
 async function clickPickerOption(option, restoring) {
-  if (restoring) {
-    // Read ownership and the checked choices from the option's current document.
-    const current = await option.evaluate(node => {
-      const page = node.ownerDocument;
-      const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-      const modes = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
-      const mode = modes.length === 1 ? modes[0].getAttribute("data-mode-id") : undefined;
-      const state = { href: page.location.href, account: account?.getAttribute("aria-label"), mode };
-      if (node.getAttribute("role") !== "menuitem") return state;
-      const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
-      const menu = page.getElementById(row?.getAttribute("aria-controls") ?? "");
-      if (!menu?.contains(node)) return state;
-      const selected = Array.from(menu.querySelectorAll('[role="menuitem"]')).filter(item =>
-        item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
-      const label = item => (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim();
-      return { ...state, level: selected.length === 1 ? label(selected[0]) : undefined, target: label(node) };
-    });
-    checkAddress(current.href, false);
-    checkLabel(current.account);
-    checkAddress(tab.url(), false);
-    if (current.mode !== restoring.mode || (restoring.level &&
-        (current.level !== restoring.level.selected || current.target !== restoring.level.original))) return false;
-  }
+  // Check the option's document before changing either account preference.
+  const current = await option.evaluate(node => {
+    const page = node.ownerDocument;
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const modes = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
+    const mode = modes.length === 1 ? modes[0].getAttribute("data-mode-id") : undefined;
+    const state = { href: page.location.href, account: account?.getAttribute("aria-label"), mode };
+    if (node.getAttribute("role") !== "menuitem") return state;
+    const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+    const menu = page.getElementById(row?.getAttribute("aria-controls") ?? "");
+    if (!menu?.contains(node)) return state;
+    const selected = Array.from(menu.querySelectorAll('[role="menuitem"]')).filter(item =>
+      item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
+    const label = item => (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim();
+    return { ...state, level: selected.length === 1 ? label(selected[0]) : undefined, target: label(node) };
+  });
+  checkAddress(current.href, !restoring);
+  checkLabel(current.account);
+  checkAddress(tab.url(), !restoring);
+  if (restoring && (current.mode !== restoring.mode || (restoring.level &&
+      (current.level !== restoring.level.selected || current.target !== restoring.level.original)))) return false;
   await option.click({ timeout: pickerTimeout() });
   return true;
 }
@@ -421,8 +419,9 @@ globalThis.gemination = {
       if (request.webModel) {
         try {
           await selectWebModel();
-        } catch {
+        } catch (error) {
           checkGooglePage(tab.url());
+          if (error instanceof Error && (error.message === "account_mismatch" || error.message === "google_sorry")) throw error;
           throw new Error("web_model_mismatch");
         }
       } else if (request.listModels) {
