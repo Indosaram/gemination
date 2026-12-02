@@ -466,14 +466,17 @@ test.each([
 // sets it as the second chat opens.
 type LateProgress = "chat ID" | "response element";
 
-function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, firstFillAt = 0, pressDelay = 0 }: {
+function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, accountChangesDuringProgressCheck = false, firstFillAt = 0, pressDelay = 0 }: {
   allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
   progressOnOpen?: LateProgress; progressOnDispatch?: LateProgress;
+  accountChangesDuringProgressCheck?: boolean;
   firstFillAt?: number; pressDelay?: number;
 }) {
   let now = 0;
   let lateProgress: LateProgress | undefined;
+  let replacementInspected = false;
+  let replacementAccountChanged = false;
   const opened: string[] = [];
   const closed: string[] = [];
   const frames: string[] = [];
@@ -501,9 +504,11 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         id,
         url: () => sent && (chatId || firstProgress() === "chat ID") ? url + "/c" + id : url,
         evaluate: <T>(read: () => T) => {
-          const result = evaluateInPage(read, url);
-          if (id === "tab-2" && progressOnDispatch) lateProgress = progressOnDispatch;
-          return result;
+          if (id === "tab-1") return evaluateInPage(read, url);
+          replacementInspected = true;
+          if (progressOnDispatch) lateProgress = progressOnDispatch;
+          const label = replacementAccountChanged ? "Google Account: Example (other@example.org)" : undefined;
+          return evaluateInPage(read, url, label);
         },
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
@@ -514,9 +519,14 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             now += timeout + overrun;
             throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
           },
-          count: () => Number(sent && (answer !== undefined
-            ? selector === "model-response" || selector.endsWith(".markdown")
-            : (response || firstProgress() === "response element") && selector === "model-response")),
+          count: () => {
+            if (id === "tab-1" && selector === "model-response" && replacementInspected && accountChangesDuringProgressCheck) {
+              replacementAccountChanged = true;
+            }
+            return Number(sent && (answer !== undefined
+              ? selector === "model-response" || selector.endsWith(".markdown")
+              : (response || firstProgress() === "response element") && selector === "model-response"));
+          },
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
@@ -598,6 +608,19 @@ test.each([
   });
 });
 
+test("rejects a same-address account switch during the final first-chat progress check", async () => {
+  const fixture = resendPage({ accountChangesDuringProgressCheck: true });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+
+  await expect(page.submit(false)).rejects.toThrow("account_mismatch");
+  expect({ sends: fixture.presses, closed: [...fixture.closed].sort() })
+    .toEqual({ sends: ["tab-1"], closed: ["tab-1", "tab-2"] });
+});
+
 test.each([
   { scenario: "the chat has an ID", options: { chatId: true }, timeouts: [40_000, 70_000] },
   { scenario: "the chat shows a response", options: { response: true }, timeouts: [40_000, 70_000] },
@@ -674,6 +697,8 @@ type PickerChange = {
   readonly level?: string;
 };
 
+type PickerSelectionChange = { readonly mode?: string; readonly label?: string; readonly thinking?: string };
+
 function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
@@ -682,7 +707,7 @@ function pickerPage({
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
-  afterFill?: { mode?: string; label?: string; thinking?: string; account?: string };
+  afterFill?: PickerSelectionChange & { readonly account?: string };
   checkedMode?: { id: string }; levels?: Record<string, readonly string[]>; level?: string; submenu?: boolean; stickyLevel?: boolean; userLevel?: string;
   afterLevelRestore?: { mode?: string; account?: string };
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
@@ -705,6 +730,11 @@ function pickerPage({
   const thinking = {
     choices: [] as string[], sent: [] as string[], opens: 0,
     selected: Object.fromEntries(Object.keys(levels).map(id => [id, level])) as Record<string, string>,
+  };
+  const changeSelection = ({ mode, label, thinking: newLevel }: PickerSelectionChange) => {
+    if (mode) checked = mode;
+    if (label) labelAfterFill = label;
+    if (newLevel) thinking.selected[checked] = newLevel;
   };
   const timedOut = (step: string): never => { throw new Error(`locator.${step}: Timeout 4000ms exceeded.`); };
   const item = (mode: { id: string; label: string }) => {
@@ -885,9 +915,7 @@ function pickerPage({
           fill: () => {
             if (fillError) throw new Error(fillError);
             trace.fills.push(open ? "menu open" : checked);
-            if (afterFill?.mode) checked = afterFill.mode;
-            if (afterFill?.label) labelAfterFill = afterFill.label;
-            if (afterFill?.thinking) thinking.selected[checked] = afterFill.thinking;
+            if (afterFill) changeSelection(afterFill);
             onFill?.(id);
           },
           press: () => {
@@ -905,7 +933,7 @@ function pickerPage({
       if (closeFails && tab.id === "tab-1") throw new Error("the session already closed the tab");
     },
   };
-  return { state, trace, thinking, startFirst: (answer: string) => { lateFirstReply = answer; } };
+  return { state, trace, thinking, changeSelection, startFirst: (answer: string) => { lateFirstReply = answer; } };
 }
 
 // Only the requested mode's thinking levels are read: once after checking it.
@@ -953,6 +981,21 @@ test.each([
   await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
   expect({ closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, frames: page.trace.frames })
     .toEqual({ closed: ["tab-1 " + final], fills: [neon.id], sends: [], frames: [] });
+});
+
+test.each([
+  { scenario: "another mode is checked", change: { mode: carbon.id }, final: carbon.id },
+  { scenario: "the checked mode is renamed", change: { label: "Neon Pro" }, final: neon.id },
+  { scenario: "another thinking level is checked", change: { thinking: "Medium" }, final: neon.id },
+])("rejects a stale picker at dispatch when $scenario", async ({ change, final }) => {
+  const fixture = pickerPage({ webModel: { ...neon, thinking: "High" }, checkedMode: neon, level: "High" });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  expect(await page.prepare()).toBe(true);
+  fixture.changeSelection(change);
+
+  await expect(page.submit(false)).rejects.toThrow("web_model_mismatch");
+  expect({ sends: fixture.trace.sends, closed: fixture.trace.closed }).toEqual({ sends: [], closed: ["tab-1 " + final] });
 });
 
 test("sends nothing when the account changes during post-fill picker verification", async () => {

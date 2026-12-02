@@ -105,6 +105,16 @@ async function verifyAccount(freshChat) {
   checkLabel(label);
 }
 
+// Read the document receiving Enter without waiting for an account locator.
+async function verifyDispatchAccount() {
+  const current = await beforeDeadline(() => tab.evaluate(() => {
+    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    return { href: location.href, label: account?.getAttribute("aria-label") };
+  }));
+  checkAddress(current.href, true);
+  checkLabel(current.label);
+}
+
 function isTimeout(error) {
   return /time(?:d )?out/i.test(String(error?.message));
 }
@@ -424,10 +434,6 @@ globalThis.gemination = {
       }
       await editor.fill(request.prompt);
       await verifyAccount(true);
-      if (request.webModel) {
-        await verifyWebModel();
-        await verifyAccount(true);
-      }
       return true;
     } catch (error) {
       await failSubmit(error);
@@ -436,18 +442,12 @@ globalThis.gemination = {
 
   async submit(cooldown) {
     try {
-      if (!cooldown) {
-        // The host read the cooldown after preparation. Read the current
-        // document without waiting for an account locator to become visible.
-        const current = await beforeDeadline(() => tab.evaluate(() => {
-          const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-          return { href: location.href, label: account?.getAttribute("aria-label") };
-        }));
-        checkAddress(current.href, true);
-        checkLabel(current.label);
-      }
-      if (await resumeFirstChat()) return false;
+      if (!cooldown) await verifyDispatchAccount();
+      if (stalled && await resumeFirstChat()) return false;
       if (cooldown) throw new Error("google_sorry_cooldown");
+      if (request.webModel) await verifyWebModel();
+      // The picker and the first-chat progress check can outlive the first snapshot.
+      if (stalled || request.webModel) await verifyDispatchAccount();
       if (stalled) {
         const now = Date.now();
         if (now < sentAt + resendDecisionDelay || replyDeadline - now < resendSendMargin) {
