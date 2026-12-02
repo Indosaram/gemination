@@ -1206,7 +1206,9 @@ test.each([
   { scenario: "a shared cooldown starts", record: '{"until":"2099-12-31T23:59:59.123456789Z","code":"google_sorry"}', blocked: true },
   { scenario: "a late first reply appears despite a shared cooldown", record: '{"until":"2099-12-31T23:59:59Z"}', blocked: true, lateReply: true },
   { scenario: "the shared record is unreadable", record: "{", blocked: true },
+  { scenario: "the cooldown timestamp omits seconds", record: '{"until":"2001-01-01T00:00Z","code":"google_sorry"}', blocked: true },
   { scenario: "the shared cooldown expires", record: '{"until":"2001-01-01T00:00:00Z","code":"google_sorry"}', blocked: false },
+  { scenario: "the nanosecond cooldown expires", record: '{"until":"2001-01-01T00:00:00.123456789Z","code":"google_sorry"}', blocked: false },
 ])("checks whether a resend is allowed when $scenario as the first chat stalls", async ({ record, blocked, lateReply }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   const cooldownPath = join(dir, "network");

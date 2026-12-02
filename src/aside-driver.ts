@@ -73,9 +73,12 @@ function pageFailure(reason = ""): BrowserDriverError {
 
 // Go owns the record and the HTTP retry deadline. Another gateway can write
 // the record while the browser prepares a chat.
+// Go writes RFC3339Nano with seconds, including when the fraction is absent.
+const cooldownRecord = z.object({ until: z.iso.datetime({ offset: true }).regex(/T\d{2}:\d{2}:/) });
+
 async function sharedCooldownActive(path: string): Promise<boolean> {
   try {
-    const { until } = z.object({ until: z.iso.datetime({ offset: true }) }).parse(JSON.parse(await readFile(path, "utf8")));
+    const { until } = cooldownRecord.parse(JSON.parse(await readFile(path, "utf8")));
     const expiry = Date.parse(until);
     return !Number.isFinite(expiry) || expiry > Date.now();
   } catch (error) {
