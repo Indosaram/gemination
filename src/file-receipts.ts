@@ -47,6 +47,12 @@ type FileReceiptLookup = {
   readonly afterSha256: string;
   readonly request: FileReceiptRequest;
 };
+// unfinished holds the pending record of an operation that stopped before
+// completing its receipt; the retry that finds it records that completion.
+export type FileReceiptDuplicate = {
+  readonly receipt: FileReceipt;
+  readonly unfinished?: FileReceiptRecord;
+};
 
 export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -90,8 +96,13 @@ export function fingerprintFileWrite(path: string, content: Uint8Array, append: 
   }
 }
 
-type FileReceiptEffect = Omit<FileReceipt, "operationId" | "at">;
-type FileReceiptRecorder = (effect: FileReceiptEffect, request?: FileReceiptRequest, mutate?: () => void) => FileReceipt;
+type FileReceiptEffect = Omit<FileReceipt, "operationId" | "at" | "duplicateOf">;
+type FileReceiptRecorder = (
+  effect: FileReceiptEffect,
+  request?: FileReceiptRequest,
+  mutate?: () => void,
+  duplicate?: FileReceiptDuplicate,
+) => FileReceipt;
 
 export function withFileReceiptWriter<T>(configDir: string, operation: (record: FileReceiptRecorder) => T): T {
   ensureDirSecure(configDir);
@@ -105,7 +116,7 @@ export function withFileReceiptWriter<T>(configDir: string, operation: (record: 
     try {
       // Windows opens a directory here, so check before any file changes.
       if (!fstatSync(fd).isFile()) throw new Error("The file receipt ledger is not a regular file");
-      return operation((effect, request, mutate) => recordFileReceipt(fd, effect, request, mutate));
+      return operation((effect, request, mutate, duplicate) => recordFileReceipt(fd, effect, request, mutate, duplicate));
     } finally {
       closeSync(fd);
     }
@@ -117,15 +128,22 @@ function recordFileReceipt(
   effect: FileReceiptEffect,
   request?: FileReceiptRequest,
   mutate?: () => void,
+  duplicate?: FileReceiptDuplicate,
 ): FileReceipt {
   const operationId = randomUUID();
   const withRequest = (receipt: FileReceipt): FileReceiptRecord =>
     request && !receipt.duplicateOf ? { ...receipt, request } : receipt;
+  if (duplicate?.unfinished) {
+    // Completing at the recovery starts the append retry window there.
+    const { pending: _pending, ...completed } = duplicate.unfinished;
+    appendRecord(fd, { ...completed, at: new Date().toISOString() });
+  }
+  const recorded = { ...effect, ...(duplicate && { duplicateOf: duplicate.receipt.operationId }) };
   if (mutate) {
-    appendRecord(fd, { ...withRequest({ ...effect, operationId, at: new Date().toISOString() }), pending: true });
+    appendRecord(fd, { ...withRequest({ ...recorded, operationId, at: new Date().toISOString() }), pending: true });
     mutate();
   }
-  const receipt = { ...effect, operationId, at: new Date().toISOString() };
+  const receipt = { ...recorded, operationId, at: new Date().toISOString() };
   appendRecord(fd, withRequest(receipt));
   return receipt;
 }
@@ -224,16 +242,17 @@ function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boole
 // receipt, so a retry it explains is a duplicate however late it comes. If
 // the file holds neither its starting nor its intended bytes, the change
 // stopped partway, and the path stays refused until a later completed write.
-export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceipt | undefined {
+export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceiptDuplicate | undefined {
   const now = Date.now();
   const finished = new Set<string>();
-  for (const { request, pending, ...receipt } of readRecords(configDir)) {
+  for (const record of readRecords(configDir)) {
+    const { request, pending, ...receipt } = record;
     if (receipt.path !== lookup.path || receipt.duplicateOf) continue;
     const unfinished = pending && !finished.has(receipt.operationId);
     const age = now - Date.parse(receipt.at);
     if (receipt.afterSha256 === lookup.afterSha256 && request && sameRequest(request, lookup.request)
         && (request.kind !== "append" || unfinished || (age >= 0 && age <= APPEND_RETRY_MS))) {
-      return receipt;
+      return unfinished ? { receipt, unfinished: record } : { receipt };
     }
     if (unfinished && finished.size === 0 && receipt.changed
         && receipt.beforeSha256 !== lookup.afterSha256 && receipt.afterSha256 !== lookup.afterSha256) {

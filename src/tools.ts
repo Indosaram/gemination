@@ -653,7 +653,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           const duplicate = request && beforeSha256 !== null
             ? findDuplicateFileReceipt(ctx.configDir, { path: target, afterSha256: beforeSha256, request })
             : undefined;
-          const afterSha256 = duplicate?.afterSha256 ?? fingerprint.afterSha256;
+          const afterSha256 = duplicate?.receipt.afterSha256 ?? fingerprint.afterSha256;
           const changed = beforeSha256 !== afterSha256;
           const mutate = changed || (append && !duplicate)
             ? () => {
@@ -669,8 +669,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             afterSha256,
             bytes: duplicate ? fingerprint.bytes - payload.byteLength : fingerprint.bytes,
             changed,
-            ...(duplicate && { duplicateOf: duplicate.operationId }),
-          }, request, mutate);
+          }, request, mutate, duplicate);
           auditReceipt(receipt);
           return jsonResult({ path: target, bytesWritten: changed ? payload.byteLength : 0, append, receipt });
         });
@@ -747,8 +746,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             afterSha256,
             bytes,
             changed: beforeSha256 !== afterSha256,
-            ...(duplicate && { duplicateOf: duplicate.operationId }),
-          }, request, mutate);
+          }, request, mutate, duplicate);
           auditReceipt(receipt);
           return jsonResult({ path: safePath, replacements: occurrences, receipt });
         });

@@ -265,7 +265,11 @@ describe("Gemination MCP tools", () => {
       expect(readFileSync(path, "utf8")).toBe("entry\n");
       expect(first).toEqual(expect.any(String));
       expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
-      expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([retry.receipt]);
+      // The retry completes the original operation instead of leaving it unfinished.
+      expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([
+        retry.receipt,
+        expect.objectContaining({ operationId: first, changed: true }),
+      ]);
     } finally {
       await close();
     }
@@ -304,6 +308,35 @@ describe("Gemination MCP tools", () => {
 
       expect(readFileSync(path, "utf8")).toBe("entry\n");
       expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+    } finally {
+      setSystemTime();
+      await close();
+    }
+  });
+
+  test("file receipt runs the append retry window from the recovery of an unfinished append", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      const first = receiptOperationId(parseToolJson(await client.callTool(append)));
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+
+      setSystemTime(new Date("2026-01-01T01:00:00.000Z"));
+      const recovered = parseToolJson(await client.callTool(append));
+      setSystemTime(new Date("2026-01-01T01:09:00.000Z"));
+      const retry = parseToolJson(await client.callTool(append));
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+
+      setSystemTime(new Date("2026-01-01T01:10:01.000Z"));
+      const later = parseToolJson(await client.callTool(append));
+
+      expect(recovered).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+      expect(later).toMatchObject({ receipt: { changed: true } });
+      expect(readFileSync(path, "utf8")).toBe("entry\nentry\n");
     } finally {
       setSystemTime();
       await close();
