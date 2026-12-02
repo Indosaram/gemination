@@ -723,6 +723,7 @@ function pickerPage({
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
+  onPickerOpen,
   allowResend = true, elapsedBeforePage = 0,
   replacementHrefOnFill,
 }: {
@@ -734,6 +735,7 @@ function pickerPage({
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
+  onPickerOpen?: (tab: string) => void;
   pickerChange?: PickerChange;
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
@@ -835,6 +837,7 @@ function pickerPage({
                 open = true;
                 if (sent && ++restoreOpens === 2) changePicker("mode reopen");
                 if (!sent && trace.menuClicks === 2 && accountChangesBeforeChoice) visibleAccount = "other@example.org";
+                onPickerOpen?.(id);
               }
             },
           };
@@ -1226,6 +1229,31 @@ test.each([
   expect({ frames: page.trace.frames, sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[neon.id] }).toEqual({
     frames: ["GEMINATION_RESEND/1", listedReply("the first reply arrived", neon, neonLevels)],
     sends: [neon.id], closed: ["tab-2 " + neon.id, "tab-1 " + hydrogen.id], level: "Low",
+  });
+});
+
+test.each([false, true])("keeps a first reply that starts during replacement picker verification (picker fails %p)", async pickerFails => {
+  let replacementFilled = false;
+  const page = pickerPage({
+    webModel: neon, answers: [undefined, "replacement reply"],
+    onFill(tab) { replacementFilled = tab === "tab-2"; },
+    onPickerOpen(tab) {
+      if (tab !== "tab-2" || !replacementFilled) return;
+      replacementFilled = false;
+      page.startFirst("original reply");
+      if (pickerFails) page.changeSelection({ mode: carbon.id });
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+
+  const [result] = await Promise.allSettled([submitPage(page.state)]);
+  expect(result).toEqual({ status: "fulfilled", value: undefined });
+  await page.state.gemination!.finish();
+  expect({ sends: page.trace.sends, frames: page.trace.frames, closed: page.trace.closed }).toEqual({
+    sends: [neon.id], frames: ["GEMINATION_RESEND/1", listedReply("original reply", neon, neonLevels)],
+    closed: pickerFails ? ["tab-2 " + carbon.id, "tab-1 " + carbon.id] : ["tab-2 " + neon.id, "tab-1 " + hydrogen.id],
   });
 });
 
