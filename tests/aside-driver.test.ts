@@ -456,25 +456,44 @@ test("does not send the prompt again when less than 30 s remain before the reply
 // A Gemini page with its model picker. The checked model is the account's
 // choice, which all its tabs share. userChoice is a model the user checks in
 // another tab while Gemini replies; a sticky picker keeps its checked model
-// whatever is clicked; picker false shows no model picker at all.
+// whatever is clicked; picker false shows no model picker at all. A mode in
+// levels shows a thinking level row whose submenu opens on click unless
+// submenu is false; each such mode starts at level, a sticky level keeps its
+// selection, and userLevel is a level the user picks while Gemini replies.
 const pickerModes = [
   { id: "1111111111111111", label: "Hydrogen" },
   { id: "2222222222222222", label: "Neon" },
   { id: "3333333333333333", label: "Carbon" },
 ];
 const [hydrogen, neon, carbon] = pickerModes;
-const listedReply = (text: string) => "GEMINATION_REPLY/1 " + JSON.stringify({ text, models: pickerModes });
+const neonLevels = ["Low", "Medium", "High"];
+// The reply frame lists the thinking levels of the mode that was checked.
+const listedReply = (text: string, checkedMode?: { id: string }, thinking?: string[]) => "GEMINATION_REPLY/1 " + JSON.stringify({
+  text, models: pickerModes.map(mode => mode === checkedMode && thinking ? { ...mode, thinking } : mode),
+});
 
-function pickerPage({ webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, answers = ["answer"] }: {
-  webModel?: { id: string; label: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
+function pickerPage({
+  webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, answers = ["answer"],
+  checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
+}: {
+  webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
+  checkedMode?: { id: string }; levels?: Record<string, readonly string[]>; level?: string; submenu?: boolean; stickyLevel?: boolean; userLevel?: string;
+  levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
 } = {}) {
   let now = 0;
-  let checked = hydrogen.id;
+  let checked = checkedMode.id;
   let open = false;
+  let submenuOpen = false;
   const trace = {
     opened: [] as string[], closed: [] as string[], frames: [] as string[], fills: [] as string[],
     sends: [] as string[], choices: [] as string[], menuClicks: 0,
+  };
+  // The clicked levels, the level each prompt was sent with, each mode's
+  // selected level and how often a level submenu was opened.
+  const thinking = {
+    choices: [] as string[], sent: [] as string[], opens: 0,
+    selected: Object.fromEntries(Object.keys(levels).map(id => [id, level])) as Record<string, string>,
   };
   const timedOut = (step: string): never => { throw new Error(`locator.${step}: Timeout 4000ms exceeded.`); };
   const item = (mode: { id: string; label: string }) => ({
@@ -482,6 +501,13 @@ function pickerPage({ webModel, listModels, picker = true, sticky = false, userC
     querySelector: (selector: string) => selector === ".mode-title" ? { textContent: " " + mode.label + " " } : null,
     innerText: mode.label + "\nFixture description",
   });
+  // The selected level carries the selected class, or aria-checked for ariaLevels.
+  const levelItem = (label: string) => ({
+    classList: { contains: (name: string) => !ariaLevels && name === "selected" && thinking.selected[checked] === label },
+    getAttribute: (name: string) => ariaLevels && name === "aria-checked" ? String(thinking.selected[checked] === label) : null,
+    querySelector: (selector: string) => selector === ".label, .gds-title-m, .gds-label-l" ? { textContent: " " + label + " " } : null,
+  });
+  const closeMenu = () => { open = false; submenuOpen = false; };
   const state: PageState = {
     URL,
     Date: { now: () => now },
@@ -496,19 +522,43 @@ function pickerPage({ webModel, listModels, picker = true, sticky = false, userC
       let sent = false;
       const locator = (selector: string) => {
         if (selector === '[data-test-id="bard-mode-menu-button"]') {
-          return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; open = !open; } };
+          return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; if (open) closeMenu(); else open = true; } };
         }
         if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
           return {
             waitFor: ({ state: wanted }: { state: string }) => { if (open !== (wanted === "visible")) timedOut("waitFor"); },
             getAttribute: (name: string) => open && name === "data-mode-id" ? checked : timedOut("getAttribute"),
-            press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); open = false; },
+            press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); closeMenu(); },
           };
         }
         if (selector === '[role="menuitemradio"][data-mode-id]') {
           return {
             count: () => open ? pickerModes.length : 0,
             nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => read(item(pickerModes[i])) }),
+          };
+        }
+        if (selector === '.cdk-overlay-pane [value="thinking_level"]') {
+          return {
+            count: () => Number(open && checked in levels),
+            getAttribute: (name: string) => open && name === "aria-controls" ? menuId : timedOut("getAttribute"),
+            click: () => { if (!open) timedOut("click"); thinking.opens++; submenuOpen = submenu; },
+          };
+        }
+        if (selector === '[id="' + menuId + '"] [role="menuitem"]') {
+          const shown = () => submenuOpen ? levels[checked] ?? [] : [];
+          return {
+            count: () => shown().length,
+            nth: (i: number) => ({
+              waitFor: ({ state: wanted }: { state: string }) => { if ((shown()[i] !== undefined) !== (wanted === "visible")) timedOut("waitFor"); },
+              evaluate: <T>(read: (node: unknown) => T) => shown()[i] === undefined ? timedOut("evaluate") : read(levelItem(shown()[i]!)),
+              click: () => {
+                const label = shown()[i];
+                if (label === undefined) timedOut("click");
+                thinking.choices.push(label!);
+                if (!stickyLevel) thinking.selected[checked] = label!;
+                if (levelClickCloses) closeMenu();
+              },
+            }),
           };
         }
         const option = selector.match(/^\[role="menuitemradio"\]\[data-mode-id="(\w+)"\]$/)?.[1];
@@ -518,7 +568,7 @@ function pickerPage({ webModel, listModels, picker = true, sticky = false, userC
               if (!open || !pickerModes.some(mode => mode.id === option)) timedOut("click");
               trace.choices.push(option);
               if (!sticky) checked = option;
-              open = false;
+              closeMenu();
             },
             waitFor: ({ state: wanted }: { state: string }) => { if (wanted !== "hidden" || open) timedOut("waitFor"); },
           };
@@ -540,28 +590,35 @@ function pickerPage({ webModel, listModels, picker = true, sticky = false, userC
         getByRole: () => ({
           waitFor: () => {},
           fill: () => { if (fillError) throw new Error(fillError); trace.fills.push(open ? "menu open" : checked); },
-          press: () => { sent = true; trace.sends.push(checked); if (userChoice) checked = userChoice; },
+          press: () => {
+            sent = true;
+            trace.sends.push(checked);
+            thinking.sent.push(thinking.selected[checked] ?? "");
+            if (userChoice) checked = userChoice;
+            if (userLevel) thinking.selected[checked] = userLevel;
+          },
         }),
       };
     },
     closeTab: (tab: { id: string }) => { trace.closed.push(tab.id + " " + checked); },
   };
-  return { state, trace };
+  return { state, trace, thinking };
 }
 
+// Only the requested mode's thinking levels are read: once after checking it.
 test.each([
-  { scenario: "Gemini answers", options: {}, frames: [listedReply("answer")], choices: [neon.id, hydrogen.id], final: hydrogen.id },
+  { scenario: "Gemini answers", options: {}, frames: [listedReply("answer", neon, neonLevels)], choices: [neon.id, hydrogen.id], final: hydrogen.id },
   { scenario: "the reply is empty", options: { answers: [""] }, error: "empty_response", choices: [neon.id, hydrogen.id], final: hydrogen.id },
   // The user's own choice wins over the one this request replaced.
-  { scenario: "the user checks another model while Gemini replies", options: { userChoice: carbon.id }, frames: [listedReply("answer")], choices: [neon.id], final: carbon.id },
+  { scenario: "the user checks another model while Gemini replies", options: { userChoice: carbon.id }, frames: [listedReply("answer", neon, neonLevels)], choices: [neon.id], final: carbon.id },
   // Another account's picker is never touched.
   { scenario: "another account shows when the reply is read", options: { otherAccountAfterSend: true }, error: "account_mismatch", choices: [neon.id], final: neon.id },
 ])("checks the requested web model in the request's tab before filling and puts the account's choice back when $scenario", async ({ options, error, frames = [], choices, final }) => {
   const page = pickerPage({ webModel: neon, ...options });
   if (error) await expect(runPage(page.state)).rejects.toThrow(error);
   else await runPage(page.state);
-  expect({ ...page.trace, menuClicks: undefined }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined,
+  expect({ ...page.trace, menuClicks: undefined, opens: page.thinking.opens }).toEqual({
+    opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined, opens: 1,
   });
 });
 
@@ -586,7 +643,7 @@ test("puts the account's choice back when filling the prompt fails after the req
 
 test.each([
   { scenario: "not asked to list models", options: {}, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
-  { scenario: "asked to list models", options: { listModels: true }, menuClicks: 1, frame: listedReply("answer") },
+  { scenario: "asked to list models", options: { listModels: true }, menuClicks: 1, frame: listedReply("answer", hydrogen, []) },
   // A plain request does not depend on the picker.
   { scenario: "asked to list models without a picker", options: { listModels: true, picker: false }, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
 ])("sends a plain request with the model on screen when $scenario", async ({ options, menuClicks, frame }) => {
@@ -606,8 +663,69 @@ test("keeps the requested model through a resend and puts the account's choice b
   await page.state.gemination!.finish();
   expect({ ...page.trace, menuClicks: undefined }).toEqual({
     opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id],
-    frames: ["GEMINATION_RESEND/1", listedReply("second chat")], fills: [neon.id, neon.id], sends: [neon.id, neon.id],
+    frames: ["GEMINATION_RESEND/1", listedReply("second chat", neon, neonLevels)], fills: [neon.id, neon.id], sends: [neon.id, neon.id],
     choices: [neon.id, hydrogen.id], menuClicks: undefined,
+  });
+});
+
+test.each([
+  { scenario: "a mode with thinking levels", options: { checkedMode: neon }, frame: listedReply("answer", neon, neonLevels), sent: ["Low"] },
+  // The mode's levels stay unknown, and the request still lists the modes.
+  { scenario: "a level submenu that does not open", options: { checkedMode: neon, submenu: false }, frame: listedReply("answer"), sent: ["Low"] },
+  { scenario: "a level submenu without a selected level", options: { checkedMode: neon, level: "None" }, frame: listedReply("answer"), sent: ["None"] },
+  { scenario: "a level submenu repeating a label", options: { checkedMode: neon, levels: { [neon.id]: ["Low", "High", "High"] } }, frame: listedReply("answer"), sent: ["Low"] },
+  { scenario: "a level submenu with a blank label", options: { checkedMode: neon, levels: { [neon.id]: ["Low", " "] } }, frame: listedReply("answer"), sent: ["Low"] },
+])("lists the checked mode's thinking levels without changing them for $scenario", async ({ options, frame, sent }) => {
+  const page = pickerPage({ listModels: true, ...options });
+  await runPage(page.state);
+  expect({ opened: page.trace.opened, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent })
+    .toEqual({ opened: ["tab-1"], frames: [frame], choices: [], levels: [], sent: [...sent] });
+});
+
+// The level submenu opens only for the requested mode: to read, choose and
+// check its level and to put the account's level back.
+test.each([
+  { scenario: "another mode is checked", options: {}, choices: [neon.id, hydrogen.id], levels: ["High", "Low"], opens: 5, final: "Low" },
+  { scenario: "another mode with thinking levels is checked", options: { checkedMode: carbon, levels: { [neon.id]: neonLevels, [carbon.id]: neonLevels } }, choices: [neon.id, carbon.id], levels: ["High", "Low"], opens: 5, final: "Low" },
+  { scenario: "the mode is checked at another level", options: { checkedMode: neon }, choices: [], levels: ["High", "Low"], opens: 5, final: "Low" },
+  { scenario: "the level is already selected", options: { checkedMode: neon, level: "High" }, choices: [], levels: [], opens: 1, final: "High" },
+  // The user's own level wins; the mode is still put back.
+  { scenario: "the user picks another level while Gemini replies", options: { userLevel: "Medium" }, choices: [neon.id, hydrogen.id], levels: ["High"], opens: 4, final: "Medium" },
+  { scenario: "a level click leaves the picker open", options: { levelClickCloses: false }, choices: [neon.id, hydrogen.id], levels: ["High", "Low"], opens: 5, final: "Low" },
+  { scenario: "the submenu marks its level with aria-checked", options: { ariaLevels: true }, choices: [neon.id, hydrogen.id], levels: ["High", "Low"], opens: 5, final: "Low" },
+])("selects the requested thinking level after the mode, sends with it and puts the account's level back when $scenario", async ({ options, choices, levels, opens, final }) => {
+  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, ...options });
+  await runPage(page.state);
+  expect({ ...page.trace, menuClicks: undefined, levels: page.thinking.choices, opens: page.thinking.opens, sent: page.thinking.sent, final: page.thinking.selected[neon.id] }).toEqual({
+    opened: ["tab-1"], closed: ["tab-1 " + (options.checkedMode ?? hydrogen).id], frames: [listedReply("answer", neon, neonLevels)],
+    fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined, levels: [...levels], opens, sent: ["High"], final,
+  });
+});
+
+// Each picker read, mode choice and level choice opens the picker once.
+test.each([
+  { scenario: "a level the mode does not show", webModel: { ...neon, thinking: "Extended" }, options: {}, choices: [neon.id, hydrogen.id], levels: [], menuClicks: 5 },
+  { scenario: "a mode without thinking levels", webModel: { ...hydrogen, thinking: "Low" }, options: {}, choices: [], levels: [], menuClicks: 1 },
+  { scenario: "a level submenu that does not open", webModel: { ...neon, thinking: "High" }, options: { submenu: false }, choices: [neon.id, hydrogen.id], levels: [], menuClicks: 5 },
+  { scenario: "a level that does not stay selected", webModel: { ...neon, thinking: "High" }, options: { stickyLevel: true }, choices: [neon.id, hydrogen.id], levels: ["High"], menuClicks: 7 },
+  { scenario: "a level row naming its submenu by a quoted ID", webModel: { ...neon, thinking: "High" }, options: { menuId: 'menu"]' }, choices: [neon.id, hydrogen.id], levels: [], menuClicks: 5 },
+])("fails closed with web_model_mismatch and sends nothing for $scenario", async ({ webModel, options, choices, levels, menuClicks }) => {
+  const page = pickerPage({ webModel, ...options });
+  await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
+  expect({ opened: page.trace.opened, closed: page.trace.closed, sends: page.trace.sends, choices: page.trace.choices, menuClicks: page.trace.menuClicks, levels: page.thinking.choices, final: page.thinking.selected[neon.id] })
+    .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + hydrogen.id], sends: [], choices: [...choices], menuClicks, levels: [...levels], final: "Low" });
+});
+
+test("keeps the requested thinking level through a resend and puts the account's level back once", async () => {
+  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined, "second chat"] });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[neon.id] }).toEqual({
+    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id], frames: ["GEMINATION_RESEND/1", listedReply("second chat", neon, neonLevels)],
+    choices: [neon.id, hydrogen.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
   });
 });
 

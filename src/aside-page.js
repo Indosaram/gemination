@@ -28,6 +28,15 @@
 // mode on screen and reads the picker only for request.listModels; a picker it
 // cannot read never stops it. The reply frame lists the modes the picker
 // showed in that submit.
+//
+// A mode that offers thinking levels shows a thinking level row in the picker;
+// clicking it opens a submenu of levels with one selected. The reply frame
+// adds the levels of the checked mode when that submenu could be read, and an
+// empty list when the mode has no such row. request.webModel.thinking names a
+// level of the requested mode: submit selects it after the mode and sends only
+// when the reopened submenu shows it selected. When the request ends, the tab
+// puts the account's previous level back, then its previous mode, each only
+// while the request's choice is still in place.
 const replyDeadline = Date.now() + 110_000;
 const resendDecisionDelay = 40_000;
 const resendDecisionMargin = 45_000;
@@ -44,7 +53,8 @@ let tab;
 // The address the tab showed and the time when the latest prompt was sent.
 let sentHref;
 let sentAt;
-// The modes the picker listed in the latest submit, and the mode to put back.
+// The modes the picker listed in the latest submit, and the mode and thinking
+// level to put back.
 let models;
 let restore;
 
@@ -109,16 +119,52 @@ async function beforeDeadline(run) {
 
 const modeMenu = '[data-test-id="bard-mode-menu-button"]';
 const modeItems = '[role="menuitemradio"][data-mode-id]';
+const checkedMode = modeItems + '[aria-checked="true"]';
+const levelRow = '.cdk-overlay-pane [value="thinking_level"]';
 // Picker steps share the reply budget, so putting a mode back never holds a
 // reply past the driver deadline.
 const pickerTimeout = () => Math.max(1, Math.min(5_000, replyDeadline - Date.now()));
 
+// Closes the open picker.
+async function closePicker() {
+  const checked = tab.locator(checkedMode);
+  await checked.press("Escape", { timeout: pickerTimeout() });
+  await checked.waitFor({ state: "hidden", timeout: pickerTimeout() });
+}
+
+// Opens the thinking level submenu of the checked mode in the open picker and
+// reads its levels in menu order. A mode without the row has no levels. The
+// row names its submenu by ID; any other ID would change the selector.
+async function openLevels() {
+  const row = tab.locator(levelRow);
+  if (!(await row.count())) return { levels: [] };
+  const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout() });
+  if (!/^[\w-]+$/.test(menu ?? "")) throw new Error("web_model_mismatch");
+  await row.click({ timeout: pickerTimeout() });
+  const items = tab.locator('[id="' + menu + '"] [role="menuitem"]');
+  await items.nth(0).waitFor({ state: "visible", timeout: pickerTimeout() });
+  const levels = [];
+  for (let i = 0, count = await items.count(); i < count; i++) {
+    levels.push(await items.nth(i).evaluate(node => ({
+      label: (node.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+      selected: node.classList.contains("selected") || node.getAttribute("aria-checked") === "true",
+    })));
+  }
+  const labels = new Set(levels.map(level => level.label));
+  if (labels.has("") || labels.size !== levels.length || levels.filter(level => level.selected).length !== 1) {
+    throw new Error("web_model_mismatch");
+  }
+  return { items, levels };
+}
+
 // Opens the picker, reads the checked mode ID and the listed modes in menu
-// order, and closes it again.
-async function readPicker() {
+// order, with the thinking levels of the checked mode when levelsOf(id)
+// holds, and closes it again. Levels that cannot be read stay unknown.
+async function readPicker(levelsOf = () => false) {
   await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
-  const checked = tab.locator(modeItems + '[aria-checked="true"]');
+  const checked = tab.locator(checkedMode);
   let id;
+  let levels;
   const listed = [];
   try {
     await checked.waitFor({ state: "visible", timeout: pickerTimeout() });
@@ -130,15 +176,32 @@ async function readPicker() {
         label: (node.querySelector(".mode-title")?.textContent ?? "").replace(/\s+/g, " ").trim(),
       })));
     }
+    if (levelsOf(id)) {
+      try {
+        ({ levels } = await openLevels());
+      } catch {
+        // The checked mode's levels stay unknown.
+      }
+    }
   } finally {
-    await checked.press("Escape", { timeout: pickerTimeout() });
-    await checked.waitFor({ state: "hidden", timeout: pickerTimeout() });
+    await closePicker();
   }
   const ids = new Set(listed.map(mode => mode.id));
   if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
     throw new Error("web_model_mismatch");
   }
-  return { id, listed };
+  return { id, listed, levels };
+}
+
+function selectedLevel(picker) {
+  return picker.levels?.find(level => level.selected)?.label;
+}
+
+// The listed modes, with the checked mode's thinking levels when they were read.
+function described(picker) {
+  return picker.listed.map(mode => mode.id === picker.id && picker.levels
+    ? { ...mode, thinking: picker.levels.map(level => level.label) }
+    : mode);
 }
 
 // Clicks a listed mode, which also closes the picker.
@@ -149,33 +212,72 @@ async function chooseMode(id) {
   await option.waitFor({ state: "hidden", timeout: pickerTimeout() });
 }
 
-// Returns only when the picker shows request.webModel checked under its label.
+// Clicks a thinking level of the checked mode and closes the picker when the
+// click leaves it open.
+async function chooseLevel(label) {
+  await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
+  try {
+    const { items, levels } = await openLevels();
+    const index = levels.findIndex(level => level.label === label);
+    if (index < 0) throw new Error("web_model_mismatch");
+    await items.nth(index).click({ timeout: pickerTimeout() });
+  } catch (error) {
+    await closePicker();
+    throw error;
+  }
+  try {
+    await tab.locator(checkedMode).waitFor({ state: "hidden", timeout: pickerTimeout() });
+  } catch {
+    await closePicker();
+  }
+}
+
+// Returns only when the picker shows request.webModel checked under its label,
+// at its thinking level when it names one.
 async function selectWebModel() {
   const wanted = request.webModel;
   const lists = picker => picker.listed.some(mode => mode.id === wanted.id && mode.label === wanted.label);
-  let picker = await readPicker();
+  const levelsOf = id => id === wanted.id;
+  let picker = await readPicker(levelsOf);
   if (!lists(picker)) throw new Error("web_model_mismatch");
   if (picker.id !== wanted.id) {
-    restore = { original: picker.id, selected: wanted.id };
+    restore = { mode: { original: picker.id, selected: wanted.id } };
     await chooseMode(wanted.id);
-    picker = await readPicker();
+    picker = await readPicker(levelsOf);
     if (picker.id !== wanted.id || !lists(picker)) throw new Error("web_model_mismatch");
   }
-  models = picker.listed;
+  if (wanted.thinking !== undefined) {
+    if (!picker.levels?.some(level => level.label === wanted.thinking)) throw new Error("web_model_mismatch");
+    const original = selectedLevel(picker);
+    if (original !== wanted.thinking) {
+      restore = { ...restore, level: { original, selected: wanted.thinking } };
+      await chooseLevel(wanted.thinking);
+      picker = await readPicker(levelsOf);
+      if (picker.id !== wanted.id || !lists(picker) || selectedLevel(picker) !== wanted.thinking) {
+        throw new Error("web_model_mismatch");
+      }
+    }
+  }
+  models = described(picker);
 }
 
-// Puts the account's previous mode back once, in this tab. It touches the
-// picker only while the tab shows this account and the request's mode is still
-// checked, and it never replaces the request's own outcome.
+// Puts the account's previous thinking level and then its previous mode back
+// once, in this tab. It touches the picker only while the tab shows this
+// account and the request's choice is still in place, and it never replaces
+// the request's own outcome.
 async function putBack() {
   const pending = restore;
   restore = undefined;
   if (!pending) return;
   try {
     await verifyAccount(false);
-    if ((await readPicker()).id === pending.selected) await chooseMode(pending.original);
+    const picker = await readPicker(id => Boolean(pending.level) && id === request.webModel.id);
+    if (pending.level && picker.id === request.webModel.id && selectedLevel(picker) === pending.level.selected) {
+      await chooseLevel(pending.level.original);
+    }
+    if (pending.mode && picker.id === pending.mode.selected) await chooseMode(pending.mode.original);
   } catch {
-    // The request's outcome stands; the account keeps the request's mode.
+    // The request's outcome stands; the account keeps the request's choice.
   }
 }
 
@@ -205,7 +307,7 @@ globalThis.gemination = {
         }
       } else if (request.listModels) {
         try {
-          models = (await readPicker()).listed;
+          models = described(await readPicker(() => true));
         } catch {
           // A plain request sends with the mode on screen and lists no modes.
         }
