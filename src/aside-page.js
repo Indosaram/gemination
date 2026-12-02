@@ -357,7 +357,10 @@ globalThis.gemination = {
       }
       await editor.fill(request.prompt);
       await verifyAccount(true);
-      if (request.webModel) await verifyWebModel();
+      if (request.webModel) {
+        await verifyWebModel();
+        await verifyAccount(true);
+      }
       if (stalled && replyDeadline - Date.now() < resendSendMargin) throw new Error("browser_timeout");
       sentHref = tab.url();
       checkAddress(sentHref, true);

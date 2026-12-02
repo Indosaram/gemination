@@ -538,7 +538,7 @@ function pickerPage({
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
-  afterFill?: { mode?: string; label?: string; thinking?: string };
+  afterFill?: { mode?: string; label?: string; thinking?: string; account?: string };
   checkedMode?: { id: string }; levels?: Record<string, readonly string[]>; level?: string; submenu?: boolean; stickyLevel?: boolean; userLevel?: string;
   afterLevelRestore?: { mode?: string; account?: string };
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
@@ -586,7 +586,7 @@ function pickerPage({
       const answer = answers[trace.opened.length];
       trace.opened.push(id);
       let sent = false;
-      let accountAfterRestore: string | undefined;
+      let visibleAccount: string | undefined;
       const locator = (selector: string) => {
         if (selector === '[data-test-id="bard-mode-menu-button"]') {
           return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; if (open) closeMenu(); else open = true; } };
@@ -594,7 +594,11 @@ function pickerPage({
         if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
           return {
             waitFor: ({ state: wanted }: { state: string }) => { if (open !== (wanted === "visible")) timedOut("waitFor"); },
-            getAttribute: (name: string) => open && name === "data-mode-id" ? checked : timedOut("getAttribute"),
+            getAttribute: (name: string) => {
+              if (!open || name !== "data-mode-id") return timedOut("getAttribute");
+              if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
+              return checked;
+            },
             press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); closeMenu(); },
           };
         }
@@ -626,7 +630,7 @@ function pickerPage({
                 if (levelClickCloses) closeMenu();
                 if (sent && label === level) {
                   if (afterLevelRestore?.mode) checked = afterLevelRestore.mode;
-                  if (afterLevelRestore?.account) accountAfterRestore = afterLevelRestore.account;
+                  if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
                 }
               },
             }),
@@ -654,7 +658,7 @@ function pickerPage({
           count: () => Number(sent && answer !== undefined && (selector === "model-response" || selector.endsWith(".markdown"))),
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
           getAttribute: () => "Google Account: Example (" +
-            (accountAfterRestore ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")",
+            (visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")",
         };
       };
       return {
@@ -728,6 +732,14 @@ test.each([
   await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
   expect({ closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, frames: page.trace.frames })
     .toEqual({ closed: ["tab-1 " + final], fills: [neon.id], sends: [], frames: [] });
+});
+
+test("sends nothing when the account changes during post-fill picker verification", async () => {
+  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, afterFill: { account: "other@example.org" } });
+  await expect(runPage(page.state)).rejects.toThrow("account_mismatch");
+  expect({ fills: page.trace.fills, sends: page.trace.sends, choices: page.trace.choices, closed: page.trace.closed }).toEqual({
+    fills: [neon.id], sends: [], choices: [neon.id], closed: ["tab-1 " + neon.id],
+  });
 });
 
 test.each([
