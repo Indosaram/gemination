@@ -108,7 +108,13 @@ type FileReceiptRecorder = (
 export function withFileReceiptWriter<T>(configDir: string, operation: (record: FileReceiptRecorder) => T): T {
   ensureDirSecure(configDir);
   const lockPath = join(configDir, `${FILE_RECEIPTS_FILENAME}.lock`);
-  closeSync(openSync(lockPath, "a", 0o600));
+  // A FIFO blocks a plain open until a writer appears, so create and open it without waiting and check the type.
+  const lockFd = openSync(lockPath, constants.O_RDONLY | constants.O_CREAT | (constants.O_NONBLOCK ?? 0), 0o600);
+  try {
+    if (!fstatSync(lockFd).isFile()) throw new Error("The file receipt lock is not a regular file");
+  } finally {
+    closeSync(lockFd);
+  }
   // Keep lookup, mutation, and receipt recording together across stdio and HTTP servers.
   using lock = new Database(lockPath);
   lock.exec("PRAGMA busy_timeout = 5000");
