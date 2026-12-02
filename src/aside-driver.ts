@@ -90,11 +90,11 @@ async function sharedCooldownActive(path: string): Promise<boolean> {
 async function runDriver(): Promise<void> {
   const target = asideBinding.parse(process.env);
   const { prompt, allowResend, minSendIntervalMs, cooldownPath, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
-  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, minSendIntervalMs, webModel, listModels });
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
 
   const stop = new AbortController();
   let timedOut = false;
+  const driverDeadline = Date.now() + driverTimeout;
   const deadline = setTimeout(() => {
     timedOut = true;
     stop.abort();
@@ -142,6 +142,7 @@ async function runDriver(): Promise<void> {
 
   try {
     await client.connect(transport, options);
+    const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, minSendIntervalMs, webModel, listModels, driverDeadline });
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
     if (!(await send("const request = " + input + ";\n" + pageProgram + "\n"))) {
       throw new BrowserDriverError("missing_verified_browser_submit");

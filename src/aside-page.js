@@ -5,9 +5,9 @@
 // not start answering while the REPL call that sent the prompt is still running,
 // so submit returns as soon as the prompt is sent and leaves the tabs open.
 //
-// The driver stops at 115 s and Aside stops each call at 120 s. Gemini's reply
-// must finish within 110 s from this program's start, which leaves time to read
-// it and close the tab before the driver deadline.
+// The driver stops at 115 s and Aside stops each call at 120 s. The driver
+// gives the reply 110 s from its own start, with time left to restore the
+// picker and close the tab even if connection and setup took time.
 //
 // Gemini Web sometimes accepts a prompt and shows its stop button without ever
 // starting a reply. At the later of 40 s after sending and the minimum send
@@ -36,7 +36,10 @@
 // when the reopened submenu shows it selected. When the request ends, the tab
 // puts the account's previous level back, then its previous mode, each only
 // while the request's choice is still in place.
-const replyDeadline = Date.now() + 110_000;
+const restorationBudget = 4_000;
+const restorationDeadline = request.driverDeadline - 1_000;
+const replyDeadline = restorationDeadline - restorationBudget;
+let actionDeadline = replyDeadline;
 const resendDecisionDelay = Math.max(40_000, request.minSendIntervalMs ?? 0);
 const resendDecisionMargin = 45_000;
 const resendSendMargin = 30_000;
@@ -119,14 +122,18 @@ function isTimeout(error) {
   return /time(?:d )?out/i.test(String(error?.message));
 }
 
+function remainingTime(deadline = actionDeadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error("browser_timeout");
+  return remaining;
+}
+
 // Gemini's reply waits share the remaining budget: run gets the milliseconds
 // left. A timeout is reported as browser_timeout so the gateway can answer 504
 // instead of a generic failure.
-async function beforeDeadline(run, deadline = replyDeadline) {
+async function beforeDeadline(run, deadline = actionDeadline) {
   try {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("browser_timeout");
-    return await run(remaining);
+    return await run(remainingTime(deadline));
   } catch (error) {
     if (isTimeout(error)) {
       checkGooglePage(tab.url());
@@ -140,9 +147,7 @@ const modeMenu = '[data-test-id="bard-mode-menu-button"]';
 const modeItems = '[role="menuitemradio"][data-mode-id]';
 const checkedMode = modeItems + '[aria-checked="true"]';
 const levelRow = '.cdk-overlay-pane [value="thinking_level"]';
-// Picker steps share the reply budget, so putting a mode back never holds a
-// reply past the driver deadline.
-const pickerTimeout = () => Math.max(1, Math.min(5_000, replyDeadline - Date.now()));
+const pickerTimeout = () => Math.min(5_000, remainingTime());
 
 // Closes the open picker.
 async function closePicker() {
@@ -281,7 +286,9 @@ async function chooseLevel(label, restoring) {
   }
   if (clicked) {
     try {
-      await tab.locator(checkedMode).waitFor({ state: "hidden", timeout: pickerTimeout() });
+      // Leave time to close a menu that stays open and restore the mode.
+      const timeout = Math.min(restoring ? 500 : 5_000, pickerTimeout());
+      await tab.locator(checkedMode).waitFor({ state: "hidden", timeout });
       return;
     } catch {
       // Some level choices leave the picker open.
@@ -344,6 +351,7 @@ async function putBack() {
   const pending = restore;
   restore = undefined;
   if (!pending) return;
+  actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
   try {
     await verifyAccount(false);
     let picker = await readPicker(id => Boolean(pending.level) && id === request.webModel.id);

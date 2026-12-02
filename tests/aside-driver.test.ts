@@ -7,7 +7,10 @@ import { makeMockCli } from "./helpers/mock-cli.ts";
 
 const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");
-const pageScript = new Script("(async () => {\n" + readFileSync(pagePath, "utf8") + "\n})()");
+const pageScript = new Script(`(async () => {
+  request.driverDeadline ??= Date.now() + 115_000;
+  ${readFileSync(pagePath, "utf8")}
+})()`);
 
 type PageState = Record<string, unknown> & {
   gemination?: { readonly navigations: number; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void> };
@@ -720,6 +723,7 @@ function pickerPage({
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
+  allowResend = true, elapsedBeforePage = 0,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -731,8 +735,10 @@ function pickerPage({
   onFill?: (tab: string) => void;
   pickerChange?: PickerChange;
   accountChangesBeforeChoice?: boolean;
+  allowResend?: boolean;
+  elapsedBeforePage?: number;
 } = {}) {
-  let now = 0;
+  let now = elapsedBeforePage;
   let checked = checkedMode.id;
   let open = false;
   let submenuOpen = false;
@@ -772,7 +778,7 @@ function pickerPage({
   const state: PageState = {
     URL,
     Date: { now: () => now },
-    request: { email, prompt: "fixture", allowResend: true, webModel, listModels },
+    request: { email, prompt: "fixture", allowResend, webModel, listModels, driverDeadline: 115_000 },
     console: { log: (line: string) => { if (line.startsWith("GEMINATION_")) trace.frames.push(line); } },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
@@ -833,7 +839,11 @@ function pickerPage({
         }
         if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
           return {
-            waitFor: ({ state: wanted }: { state: string }) => { if (open !== (wanted === "visible")) timedOut("waitFor"); },
+            waitFor: ({ state: wanted, timeout }: { state: string; timeout: number }) => {
+              if (open === (wanted === "visible")) return;
+              if (sent && open && !levelClickCloses) now += timeout;
+              timedOut("waitFor");
+            },
             getAttribute: (name: string) => {
               if (!open || name !== "data-mode-id") return timedOut("getAttribute");
               if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
@@ -951,7 +961,7 @@ function pickerPage({
       if (closeFails && tab.id === "tab-1") throw new Error("the session already closed the tab");
     },
   };
-  return { state, trace, thinking, changeSelection, startFirst: (answer: string) => { lateFirstReply = answer; } };
+  return { state, trace, thinking, changeSelection, elapsed: () => now, startFirst: (answer: string) => { lateFirstReply = answer; } };
 }
 
 // Only the requested mode's thinking levels are read: once after checking it.
@@ -969,6 +979,19 @@ test.each([
   expect({ ...page.trace, menuClicks: undefined, opens: page.thinking.opens }).toEqual({
     opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined, opens: 1,
   });
+});
+
+test.each([true, false])("restores the model and level within the driver deadline on reply timeout (level closes picker: %p)", async levelClickCloses => {
+  const page = pickerPage({
+    webModel: { ...neon, thinking: "High" }, answers: [undefined], allowResend: false,
+    elapsedBeforePage: 8_000, levelClickCloses,
+  });
+
+  await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
+  expect({ closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
+    closed: ["tab-1 " + hydrogen.id], sends: [neon.id], level: "Low",
+  });
+  expect(page.elapsed()).toBeLessThan(115_000);
 });
 
 test.each([
