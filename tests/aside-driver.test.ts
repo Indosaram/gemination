@@ -109,7 +109,8 @@ test.each([
   { stage: "at the resend decision", sentAt: 0 },
   // Too little budget remains for a resend decision, so the page waits with beforeDeadline.
   { stage: "for the rest of the reply", sentAt: 50_000 },
-])("reports google_sorry when the chat turns into Google's unusual-traffic page while waiting $stage", async ({ sentAt }) => {
+  { stage: "when the reply tab cannot be closed", sentAt: 50_000, closeFails: true },
+])("reports google_sorry when the chat turns into Google's unusual-traffic page while waiting $stage", async ({ sentAt, closeFails }) => {
   let now = 0;
   let closed = 0;
   let waits = 0;
@@ -136,7 +137,10 @@ test.each([
         getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; now = sentAt; } }),
       };
     },
-    closeTab: () => { closed++; },
+    closeTab: () => {
+      closed++;
+      if (closeFails) throw new Error("the session already closed the tab");
+    },
   };
 
   await expect(runPage(browserState)).rejects.toThrow("google_sorry");
@@ -144,7 +148,11 @@ test.each([
   expect({ closed, waits }).toEqual({ closed: 1, waits: 1 });
 });
 
-test.each(["waitFor", "getAttribute"])("reports a final account %s past the reply deadline as browser_timeout", async step => {
+test.each([
+  { step: "waitFor", closeFails: false },
+  { step: "getAttribute", closeFails: false },
+  { step: "getAttribute", closeFails: true },
+])("reports final account $step past the reply deadline as browser_timeout (close fails: $closeFails)", async ({ step, closeFails }) => {
   let now = 0;
   let closed = 0;
   const timeouts: (number | undefined)[] = [];
@@ -177,7 +185,10 @@ test.each(["waitFor", "getAttribute"])("reports a final account %s past the repl
         getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
       };
     },
-    closeTab: () => { closed++; },
+    closeTab: () => {
+      closed++;
+      if (closeFails) throw new Error("the session already closed the tab");
+    },
   };
 
   await expect(runPage(browserState)).rejects.toThrow("browser_timeout");

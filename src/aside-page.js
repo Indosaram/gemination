@@ -387,6 +387,7 @@ globalThis.gemination = {
   // Waits for the reply, prints it as one GEMINATION_REPLY/1 frame and closes the tab.
   async finish() {
     let resend = false;
+    let failed = false;
     try {
       // Use the response toolbar and the composer's generation state before reading the answer.
       const completed = tab.locator("model-response message-actions copy-button button");
@@ -471,10 +472,17 @@ globalThis.gemination = {
       }
       if (!parts.length) throw new Error("empty_response");
       console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n"), models }));
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       if (!resend) {
         await putBack();
-        await closeTab(tab);
+        try {
+          await closeTab(tab);
+        } catch (error) {
+          if (!failed) throw error;
+        }
       }
     }
   },
