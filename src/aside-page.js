@@ -122,9 +122,9 @@ function isTimeout(error) {
 // Gemini's reply waits share the remaining budget: run gets the milliseconds
 // left. A timeout is reported as browser_timeout so the gateway can answer 504
 // instead of a generic failure.
-async function beforeDeadline(run) {
+async function beforeDeadline(run, deadline = replyDeadline) {
   try {
-    const remaining = replyDeadline - Date.now();
+    const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("browser_timeout");
     return await run(remaining);
   } catch (error) {
@@ -447,15 +447,12 @@ globalThis.gemination = {
       if (request.webModel) await verifyWebModel();
       // The picker and the first-chat progress check can outlive the first snapshot.
       if (stalled || request.webModel) await verifyDispatchAccount();
-      if (stalled) {
-        const now = Date.now();
-        if (now < sentAt + resendDecisionDelay || replyDeadline - now < resendSendMargin) {
-          throw new Error("browser_timeout");
-        }
-      }
+      if (stalled && Date.now() < sentAt + resendDecisionDelay) throw new Error("browser_timeout");
       sentHref = tab.url();
       checkAddress(sentHref, true);
-      await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }));
+      // On a resend, Enter must leave the full reply margin even if the editor waits.
+      const sendDeadline = stalled ? replyDeadline - resendSendMargin : replyDeadline;
+      await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
       sentAt = Date.now();
       return true;
     } catch (error) {

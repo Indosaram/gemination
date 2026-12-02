@@ -660,14 +660,30 @@ test("waits for a longer minimum send interval before pressing Enter on the rese
   });
 });
 
-test("does not send the prompt again when less than 30 s remain before the reply deadline", async () => {
-  const page = resendPage({ resendOpenAt: 85_000 });
+test.each([
+  { scenario: "the second tab opens too late", resendOpenAt: 85_000, pressDelay: 0 },
+  { scenario: "the keypress would consume the reply margin", resendOpenAt: 79_000, pressDelay: 2_000 },
+])("reports browser_timeout without a second send when $scenario", async ({ resendOpenAt, pressDelay }) => {
+  const page = resendPage({ resendOpenAt, pressDelay });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
   await expect(submitPage(page.state)).rejects.toThrow("browser_timeout");
   expect({ frames: page.frames, closed: page.closed.sort(), presses: page.presses })
     .toEqual({ frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1"] });
+});
+
+test("can send again when the keypress leaves exactly 30 seconds for the reply", async () => {
+  const page = resendPage({ resendOpenAt: 79_000, pressDelay: 1_000, answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+  expect({ sends: page.pressTimes, reply: page.frames.at(-1) }).toEqual({
+    sends: [1_000, 80_000], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  });
 });
 
 // A Gemini page with its model picker. The checked model is the account's
