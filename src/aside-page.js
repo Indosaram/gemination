@@ -319,24 +319,27 @@ globalThis.gemination = {
   // session's last tab would end the REPL session.
   async submit() {
     const stalled = tab;
-    if (stalled && await chatStarted(stalled)) {
-      console.log("GEMINATION_CONTINUE/1");
-      return;
-    }
-    // The program's only navigation: a new tab at this account's chat root.
-    tab = await openTab("https://gemini.google.com" + accountPath);
-    navigations++;
+    let candidate;
     try {
+      if (stalled && await chatStarted(stalled)) {
+        console.log("GEMINATION_CONTINUE/1");
+        return;
+      }
+      // The program's only navigation: a new tab at this account's chat root.
+      candidate = await openTab("https://gemini.google.com" + accountPath);
+      navigations++;
       if (stalled) {
-        checkGooglePage(tab.url());
+        checkGooglePage(candidate.url());
         if (await chatStarted(stalled)) {
-          await closeTab(tab);
-          tab = stalled;
+          await closeTab(candidate);
+          candidate = undefined;
           console.log("GEMINATION_CONTINUE/1");
           return;
         }
         await closeTab(stalled);
       }
+      tab = candidate;
+      candidate = undefined;
       await snapshot(tab, { interactive: true });
       await verifyAccount(true);
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
@@ -376,16 +379,23 @@ globalThis.gemination = {
     } catch (error) {
       let failure = error;
       // A redirect during a DOM wait can look like a locator failure.
-      try {
-        checkGooglePage(tab.url());
-      } catch (pageError) {
-        if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
+      const owned = [candidate, tab];
+      for (const chat of owned) {
+        if (!chat) continue;
+        try {
+          checkGooglePage(chat.url());
+        } catch (pageError) {
+          if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
+        }
       }
       await putBack();
-      try {
-        await closeTab(tab);
-      } catch {
-        // Preserve the submit failure if the tab is already gone.
+      for (const chat of owned) {
+        if (!chat) continue;
+        try {
+          await closeTab(chat);
+        } catch {
+          // Preserve the submit failure if either tab is already gone.
+        }
       }
       throw failure;
     }

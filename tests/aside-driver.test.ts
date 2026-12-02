@@ -9,7 +9,7 @@ const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");
 const pageScript = new Script("(async () => {\n" + readFileSync(pagePath, "utf8") + "\n})()");
 
-type PageState = Record<string, unknown> & { gemination?: { submit(): Promise<void>; finish(cooldown?: boolean): Promise<void> } };
+type PageState = Record<string, unknown> & { gemination?: { readonly navigations: number; submit(): Promise<void>; finish(cooldown?: boolean): Promise<void> } };
 
 // Runs the page program and its phases as the driver's REPL calls do.
 async function runPage(state: PageState): Promise<void> {
@@ -583,6 +583,7 @@ function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
+  replacementFails, closeFails = false,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -590,6 +591,7 @@ function pickerPage({
   checkedMode?: { id: string }; levels?: Record<string, readonly string[]>; level?: string; submenu?: boolean; stickyLevel?: boolean; userLevel?: string;
   afterLevelRestore?: { mode?: string; account?: string };
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
+  replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
 } = {}) {
   let now = 0;
   let checked = checkedMode.id;
@@ -631,10 +633,11 @@ function pickerPage({
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
       const id = "tab-" + (trace.opened.length + 1);
+      if (id === "tab-2" && replacementFails === "openTab") throw new Error("replacement did not open");
       const answer = answers[trace.opened.length];
       trace.opened.push(id);
       let sent = false;
-      let visibleAccount: string | undefined;
+      let visibleAccount = id === "tab-2" && replacementFails === "second progress check" ? "other@example.org" : undefined;
       const locator = (selector: string) => {
         if (selector === '[data-test-id="bard-mode-menu-button"]') {
           return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; if (open) closeMenu(); else open = true; } };
@@ -703,7 +706,13 @@ function pickerPage({
               timedOut("waitFor");
             }
           },
-          count: () => Number(sent && answer !== undefined && (selector === "model-response" || selector.endsWith(".markdown"))),
+          count: () => {
+            if (id === "tab-1" && selector === "model-response" && trace.frames.includes("GEMINATION_RESEND/1") &&
+                (replacementFails === "first progress check" || (replacementFails === "second progress check" && trace.opened.length === 2))) {
+              throw new Error("stalled progress is unavailable");
+            }
+            return Number(sent && answer !== undefined && (selector === "model-response" || selector.endsWith(".markdown")));
+          },
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
           getAttribute: () => "Google Account: Example (" +
             (visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")",
@@ -730,7 +739,10 @@ function pickerPage({
         }),
       };
     },
-    closeTab: (tab: { id: string }) => { trace.closed.push(tab.id + " " + checked); },
+    closeTab: (tab: { id: string }) => {
+      trace.closed.push(tab.id + " " + checked);
+      if (closeFails && tab.id === "tab-1") throw new Error("the session already closed the tab");
+    },
   };
   return { state, trace, thinking };
 }
@@ -883,6 +895,24 @@ test("keeps the requested thinking level through a resend and puts the account's
   expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[neon.id] }).toEqual({
     opened: ["tab-1", "tab-2"], closed: ["tab-1 " + neon.id, "tab-2 " + hydrogen.id], frames: ["GEMINATION_RESEND/1", listedReply("second chat", neon, neonLevels)],
     choices: [neon.id, hydrogen.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
+  });
+});
+
+test.each([
+  { replacementFails: "first progress check", navigations: 1, error: "stalled progress is unavailable" },
+  { replacementFails: "openTab", navigations: 1, error: "replacement did not open" },
+  { replacementFails: "second progress check", navigations: 2, error: "stalled progress is unavailable" },
+] as const)("restores the stalled tab and preserves the replacement failure at $replacementFails", async ({ replacementFails, navigations, error }) => {
+  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined], replacementFails, closeFails: true });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
+
+  await expect(page.state.gemination!.submit()).rejects.toThrow(error);
+  expect({ navigations: page.state.gemination!.navigations, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[neon.id] }).toEqual({
+    navigations, closed: navigations === 1 ? ["tab-1 " + hydrogen.id] : ["tab-2 " + hydrogen.id, "tab-1 " + hydrogen.id],
+    sends: [neon.id], level: "Low",
   });
 });
 
