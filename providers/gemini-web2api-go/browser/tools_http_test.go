@@ -239,6 +239,36 @@ func TestPromptKeepsShellOutputAfterTheCodexHeader(t *testing.T) {
 	})
 }
 
+func TestPromptKeepsAnEmptyToolResultOutcomeUnknown(t *testing.T) {
+	for _, content := range []string{"", " \n\t"} {
+		g := startTestGateway(t, driverPlan{Reply: "Done."})
+		input, err := json.Marshal(map[string]any{
+			"model": "gemini-web",
+			"messages": []map[string]any{
+				{"role": "user", "content": "Write it."},
+				{"role": "assistant", "content": nil, "tool_calls": []map[string]any{{
+					"type": "function", "id": "call_write", "function": map[string]any{"name": "write_file", "arguments": `{"path":"a.txt"}`},
+				}}},
+				{"role": "tool", "tool_call_id": "call_write", "content": content},
+				{"role": "user", "content": "And now?"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, body := g.chat(t, string(input))
+		readCompletion(t, response, body)
+		prompt := g.prompt(t)
+		assertOrderedPromptParts(t, prompt, []string{
+			"[Tool result for write_file]: ⚠️ 工具没有返回任何内容，无法确认动作是否生效。",
+			"And now?",
+		})
+		if strings.Contains(prompt, "✅") {
+			t.Fatalf("an empty result %q is reported as a success", content)
+		}
+	}
+}
+
 func assertOrderedPromptParts(t *testing.T, prompt string, parts []string) {
 	t.Helper()
 	for _, part := range parts {

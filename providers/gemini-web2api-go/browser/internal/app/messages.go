@@ -218,6 +218,9 @@ var processExitLine = regexp.MustCompile(`^Process exited with code (-?\d+)$`)
 // 写文件/设值这类命令没有 stdout，"Output:" 后面是空的。弱模型把「无输出」当成
 // 「没干成」，于是换个写法一遍遍重试。这里把它压成一行清爽的成功/失败信号，并显式
 // 说明无输出正常、别重跑。其他结果（文件内容等）原样传递。
+//
+// 成功的说法只给观察到的结果（exit 0）。完全空白的结果什么也没证明，所以说明
+// 结果未知，让模型先确认再继续，而不是告诉它动作已生效。
 func formatToolResult(name, raw string) string {
 	label := "Tool result"
 	if name != "" {
@@ -225,7 +228,7 @@ func formatToolResult(name, raw string) string {
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return fmt.Sprintf("[%s]: ✅ 完成，无输出（正常，动作已生效，不要重复执行）。", label)
+		return fmt.Sprintf("[%s]: ⚠️ 工具没有返回任何内容，无法确认动作是否生效。请先用读取类工具确认结果，再决定下一步。", label)
 	}
 	if code, out, ok := unwrapCodexResult(trimmed); ok {
 		if code == "0" {
