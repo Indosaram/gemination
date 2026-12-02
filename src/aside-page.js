@@ -20,9 +20,9 @@
 //
 // The model picker belongs to the account, so all its tabs show the same
 // checked mode. request.webModel names a listed mode by its data-mode-id and
-// label. Before filling the prompt, submit checks that mode in the request's
-// own tab and sends only when the reopened picker shows it checked; otherwise
-// it throws web_model_mismatch without sending. When the request ends, the tab
+// label. Submit checks that mode before filling the prompt and verifies it
+// again immediately before sending. A picker mismatch stops the send with
+// web_model_mismatch. When the request ends, the tab
 // puts the account's previous mode back unless the tab no longer shows this
 // account or the user checked another mode meanwhile. A plain request uses the
 // mode on screen and reads the picker only for request.listModels; a picker it
@@ -232,19 +232,36 @@ async function chooseLevel(label) {
   }
 }
 
+function listsMode(picker, wanted) {
+  return picker.listed.some(mode => mode.id === wanted.id && mode.label === wanted.label);
+}
+
+async function verifyWebModel() {
+  const wanted = request.webModel;
+  let picker;
+  try {
+    picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined);
+  } catch {
+    throw new Error("web_model_mismatch");
+  }
+  if (picker.id !== wanted.id || !listsMode(picker, wanted) ||
+      (wanted.thinking !== undefined && selectedLevel(picker) !== wanted.thinking)) {
+    throw new Error("web_model_mismatch");
+  }
+}
+
 // Returns only when the picker shows request.webModel checked under its label,
 // at its thinking level when it names one.
 async function selectWebModel() {
   const wanted = request.webModel;
-  const lists = picker => picker.listed.some(mode => mode.id === wanted.id && mode.label === wanted.label);
   const levelsOf = id => id === wanted.id;
   let picker = await readPicker(levelsOf);
-  if (!lists(picker)) throw new Error("web_model_mismatch");
+  if (!listsMode(picker, wanted)) throw new Error("web_model_mismatch");
   if (picker.id !== wanted.id) {
     restore = { mode: { original: picker.id, selected: wanted.id } };
     await chooseMode(wanted.id);
     picker = await readPicker(levelsOf);
-    if (picker.id !== wanted.id || !lists(picker)) throw new Error("web_model_mismatch");
+    if (picker.id !== wanted.id || !listsMode(picker, wanted)) throw new Error("web_model_mismatch");
   }
   if (wanted.thinking !== undefined) {
     if (!picker.levels?.some(level => level.label === wanted.thinking)) throw new Error("web_model_mismatch");
@@ -253,7 +270,7 @@ async function selectWebModel() {
       restore = { ...restore, level: { original, selected: wanted.thinking } };
       await chooseLevel(wanted.thinking);
       picker = await readPicker(levelsOf);
-      if (picker.id !== wanted.id || !lists(picker) || selectedLevel(picker) !== wanted.thinking) {
+      if (picker.id !== wanted.id || !listsMode(picker, wanted) || selectedLevel(picker) !== wanted.thinking) {
         throw new Error("web_model_mismatch");
       }
     }
@@ -314,8 +331,10 @@ globalThis.gemination = {
       }
       await editor.fill(request.prompt);
       await verifyAccount(true);
+      if (request.webModel) await verifyWebModel();
       if (stalled && replyDeadline - Date.now() < resendSendMargin) throw new Error("browser_timeout");
       sentHref = tab.url();
+      checkAddress(sentHref, true);
       await editor.press("Enter");
       sentAt = Date.now();
     } catch (error) {
