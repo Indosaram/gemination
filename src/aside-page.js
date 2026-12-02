@@ -288,9 +288,12 @@ async function putBack() {
   if (!pending) return;
   try {
     await verifyAccount(false);
-    const picker = await readPicker(id => Boolean(pending.level) && id === request.webModel.id);
+    let picker = await readPicker(id => Boolean(pending.level) && id === request.webModel.id);
     if (pending.level && picker.id === request.webModel.id && selectedLevel(picker) === pending.level.selected) {
       await chooseLevel(pending.level.original);
+      if (!pending.mode) return;
+      await verifyAccount(false);
+      picker = await readPicker();
     }
     if (pending.mode && picker.id === pending.mode.selected) await chooseMode(pending.mode.original);
   } catch {

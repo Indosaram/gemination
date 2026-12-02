@@ -501,12 +501,14 @@ const listedReply = (text: string, checkedMode?: { id: string }, thinking?: stri
 
 function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
-  checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
+  checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
+  levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
   afterFill?: { mode?: string; label?: string; thinking?: string };
   checkedMode?: { id: string }; levels?: Record<string, readonly string[]>; level?: string; submenu?: boolean; stickyLevel?: boolean; userLevel?: string;
+  afterLevelRestore?: { mode?: string; account?: string };
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
 } = {}) {
   let now = 0;
@@ -552,6 +554,7 @@ function pickerPage({
       const answer = answers[trace.opened.length];
       trace.opened.push(id);
       let sent = false;
+      let accountAfterRestore: string | undefined;
       const locator = (selector: string) => {
         if (selector === '[data-test-id="bard-mode-menu-button"]') {
           return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; if (open) closeMenu(); else open = true; } };
@@ -589,6 +592,10 @@ function pickerPage({
                 thinking.choices.push(label!);
                 if (!stickyLevel) thinking.selected[checked] = label!;
                 if (levelClickCloses) closeMenu();
+                if (sent && label === level) {
+                  if (afterLevelRestore?.mode) checked = afterLevelRestore.mode;
+                  if (afterLevelRestore?.account) accountAfterRestore = afterLevelRestore.account;
+                }
               },
             }),
           };
@@ -614,7 +621,8 @@ function pickerPage({
           },
           count: () => Number(sent && answer !== undefined && (selector === "model-response" || selector.endsWith(".markdown"))),
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
-          getAttribute: () => "Google Account: Example (" + (sent && otherAccountAfterSend ? "other@example.org" : email) + ")",
+          getAttribute: () => "Google Account: Example (" +
+            (accountAfterRestore ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")",
         };
       };
       return {
@@ -747,6 +755,16 @@ test.each([
     opened: ["tab-1"], closed: ["tab-1 " + (options.checkedMode ?? hydrogen).id], frames: [listedReply("answer", neon, neonLevels)],
     fills: [neon.id], sends: [neon.id], choices: [...choices], menuClicks: undefined, levels: [...levels], sent: ["High"], final,
   });
+});
+
+test.each([
+  { scenario: "the user chooses another mode", afterLevelRestore: { mode: carbon.id }, final: carbon.id },
+  { scenario: "the tab changes account", afterLevelRestore: { account: "other@example.org" }, final: neon.id },
+])("keeps the current mode when $scenario during level restoration", async ({ afterLevelRestore, final }) => {
+  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, afterLevelRestore });
+  await runPage(page.state);
+  expect({ closed: page.trace.closed, choices: page.trace.choices, frames: page.trace.frames, levels: page.thinking.choices })
+    .toEqual({ closed: ["tab-1 " + final], choices: [neon.id], frames: [listedReply("answer", neon, neonLevels)], levels: ["High", "Low"] });
 });
 
 // Each picker read, mode choice and level choice opens the picker once.
