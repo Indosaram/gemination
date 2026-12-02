@@ -30,9 +30,19 @@ const accountPath = "/u/" + matches[0].accountId + "/app";
 let tab;
 let attempts = 0;
 
+// Google answers unusual traffic from a network with its /sorry/ page instead
+// of Gemini. The program never interacts with that page: it throws
+// google_sorry, and the gateway stops every request of the account for a
+// cooldown.
+function checkGooglePage(href) {
+  const url = new URL(href);
+  if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) throw new Error("google_sorry");
+}
+
 // Throws account_mismatch unless href is this account's Gemini chat. A fresh
 // chat must be the chat root itself.
 function checkAddress(href, freshChat) {
+  checkGooglePage(href);
   const url = new URL(href);
   const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
   const correctPath = url.pathname === chatRoot || (!freshChat && url.pathname.startsWith(chatRoot + "/"));
@@ -71,7 +81,10 @@ async function beforeDeadline(run) {
   try {
     return await run(Math.max(1, replyDeadline - Date.now()));
   } catch (error) {
-    if (isTimeout(error)) throw new Error("browser_timeout");
+    if (isTimeout(error)) {
+      checkGooglePage(tab.url());
+      throw new Error("browser_timeout");
+    }
     throw error;
   }
 }
@@ -112,6 +125,7 @@ globalThis.gemination = {
           await completed.waitFor({ state: "visible", timeout: replyStartWindow });
         } catch (error) {
           if (!isTimeout(error)) throw error;
+          checkGooglePage(tab.url());
           started = await tab.locator("model-response").count() > 0;
         }
         if (!started) {

@@ -14,12 +14,15 @@ const replResult = z.object({
 const replyPrefix = "GEMINATION_REPLY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
 // Aside reports an error thrown by the page program as "Error: <error>" followed by its stack.
-const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout)(?:\n|$)/;
+const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry)(?:\n|$)/;
 
 // The whole browser session must finish within this time. Aside stops each REPL call at 120 s.
 const driverTimeout = 115_000;
 // Exit status for a reply that did not finish in time; the gateway answers 504.
 const timeoutExit = 124;
+// Exit status when Google showed its unusual-traffic page; the gateway stops the account for a cooldown.
+const sorryExit = 75;
+const exitCodes: Record<string, number> = { browser_timeout: timeoutExit, google_sorry: sorryExit };
 
 class BrowserDriverError extends Error {
   constructor(message: string, readonly exitCode = 1) {
@@ -60,7 +63,7 @@ async function runDriver(): Promise<void> {
     }, undefined, options));
     if (result.isError) {
       const reason = result.content[0]?.text?.match(pageError)?.[1];
-      throw new BrowserDriverError(reason ?? "browser_session_failed", reason === "browser_timeout" ? timeoutExit : 1);
+      throw new BrowserDriverError(reason ?? "browser_session_failed", exitCodes[reason ?? ""] ?? 1);
     }
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }

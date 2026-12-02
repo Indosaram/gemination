@@ -29,15 +29,21 @@ type gateway struct {
 	driver    browserDriver
 	policy    trafficPolicy
 	now       func() time.Time
+	sorryPath string
 	active    chan struct{}
 	// The fields below belong to the request that holds active.
 	errorReplies       int // consecutive turns Gemini ended with an error sentence
 	lastErrorReply     time.Time
 	errorCooldownUntil time.Time
+	sorryUntil         time.Time
 }
 
 func newGateway(apiKey string, driver browserDriver, policy trafficPolicy, now func() time.Time) *gateway {
-	return &gateway{keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: policy, now: now, active: make(chan struct{}, 1)}
+	return &gateway{
+		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: policy, now: now,
+		sorryPath: googleCooldownPath(policy.stateDir, driver.profile, driver.account),
+		active:    make(chan struct{}, 1),
+	}
 }
 
 func (g *gateway) handler() http.Handler {
@@ -99,9 +105,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."})
 		return
 	}
-	if wait := g.errorCooldownUntil.Sub(g.now()); wait > 0 {
-		refuseRetry(w, wait)
-		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "gemini_error_cooldown", "Gemini ended consecutive turns with an error message; the account is cooling down."})
+	if g.refuseDuringCooldown(w) {
 		return
 	}
 	// The client may send the request again after Gemini ended a turn with an
@@ -113,12 +117,21 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 			case <-r.Context().Done():
 				return
 			}
+			// Another gateway of the account may have met Google's page meanwhile.
+			if g.refuseDuringCooldown(w) {
+				return
+			}
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
 	defer cancel()
 	text, err := g.driver.run(ctx, request.prompt)
+	if errors.Is(err, errDriverSorry) {
+		refuseRetry(w, g.recordGoogleSorry())
+		writeAPIError(w, googleSorryCooldown)
+		return
+	}
 	if err != nil {
 		refuseRetry(w, 0)
 		writeAPIError(w, browserError(err))
@@ -145,6 +158,24 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeCompletion(w, request.stream, completionMessage{Role: "assistant", Content: text, ToolCalls: calls})
+}
+
+var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_error", "google_sorry_cooldown", "Google reported unusual traffic from this network; the account is cooling down."}
+
+// refuseDuringCooldown answers 429 without reaching Gemini while the account
+// cools down.
+func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
+	if wait := g.googleCooldown(); wait > 0 {
+		refuseRetry(w, wait)
+		writeAPIError(w, googleSorryCooldown)
+		return true
+	}
+	if wait := g.errorCooldownUntil.Sub(g.now()); wait > 0 {
+		refuseRetry(w, wait)
+		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "gemini_error_cooldown", "Gemini ended consecutive turns with an error message; the account is cooling down."})
+		return true
+	}
+	return false
 }
 
 type completionMessage struct {

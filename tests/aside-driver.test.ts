@@ -52,6 +52,68 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, fill
   expect({ opened, closed, fillsObserved, sends }).toEqual({ opened: tabs, closed: tabs, fillsObserved: fills, sends: submissions });
 });
 
+const sorryPage = "https://www.google.com/sorry/index?continue=https://gemini.google.com/u/1/app&q=fixture";
+
+test("stops without sending when Google shows its unusual-traffic page instead of Gemini", async () => {
+  let opened = 0;
+  let closed = 0;
+  let touched = 0;
+  const browserState: PageState = {
+    URL,
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: () => {
+      opened++;
+      return {
+        url: () => sorryPage,
+        locator: () => ({ waitFor: () => { touched++; }, count: () => 0, getAttribute: () => { touched++; return null; } }),
+        getByRole: () => ({ waitFor: () => { touched++; }, fill: () => { touched++; }, press: () => { touched++; } }),
+      };
+    },
+    closeTab: () => { closed++; },
+  };
+
+  await expect(runPage(browserState)).rejects.toThrow("google_sorry");
+  expect({ opened, closed, touched }).toEqual({ opened: 1, closed: 1, touched: 0 });
+});
+
+test.each([
+  { stage: "in the reply start window", sentAt: 0 },
+  // Too little budget remains for a resend, so the page waits with beforeDeadline.
+  { stage: "for the rest of the reply", sentAt: 50_000 },
+])("reports google_sorry when the chat turns into Google's unusual-traffic page while waiting $stage", async ({ sentAt }) => {
+  let now = 0;
+  let closed = 0;
+  const browserState: PageState = {
+    URL,
+    Date: { now: () => now },
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => {
+      let sent = false;
+      return {
+        url: () => sent ? sorryPage : url,
+        locator: (selector: string) => ({
+          waitFor: ({ timeout }: { timeout: number }) => {
+            if (sent && selector.includes("copy-button")) {
+              throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
+            }
+          },
+          count: () => 0,
+          getAttribute: () => "Google Account: Example (" + email + ")",
+        }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; now = sentAt; } }),
+      };
+    },
+    closeTab: () => { closed++; },
+  };
+
+  await expect(runPage(browserState)).rejects.toThrow("google_sorry");
+  expect(closed).toBe(1);
+});
+
 test("reports a reply that starts but does not finish in time as browser_timeout", async () => {
   let closed = 0;
   const timeouts: number[] = [];
@@ -461,6 +523,16 @@ test("exits 124 when the browser reply times out", async () => {
       ? { content: [{ type: "text", text: "" }] }
       : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "browser_timeout", code: 124 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("exits 75 when Google shows its unusual-traffic page", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "Error: Error: google_sorry\\n    at <eval> (repl.js:1:1)" }], isError: true })`);
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "google_sorry", code: 75 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

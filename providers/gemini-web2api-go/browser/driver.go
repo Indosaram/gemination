@@ -23,6 +23,9 @@ const (
 	// driverTimeoutExit is the driver's exit status when Gemini did not finish
 	// replying within the driver's own deadline.
 	driverTimeoutExit = 124
+	// driverSorryExit is the driver's exit status when Google showed its
+	// unusual-traffic page instead of Gemini.
+	driverSorryExit = 75
 )
 
 var inheritedDriverEnv = [...]string{
@@ -36,6 +39,8 @@ var inheritedDriverEnv = [...]string{
 type browserDriver struct {
 	bunPath    string
 	scriptPath string
+	profile    string
+	account    string
 	env        []string
 }
 
@@ -69,13 +74,14 @@ func driverFromEnv() (browserDriver, error) {
 			env = append(env, key+"="+value)
 		}
 	}
-	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env}, nil
+	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, profile: profile, account: account, env: env}, nil
 }
 
 var (
 	errDriverOutputLimit = errors.New("browser driver output exceeded its limit")
 	errDriverReply       = errors.New("invalid browser driver reply")
 	errDriverTimeout     = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
+	errDriverSorry       = errors.New("google showed its unusual-traffic page")
 )
 
 type driverOutput struct {
@@ -122,6 +128,8 @@ func (d browserDriver) run(ctx context.Context, prompt string) (string, error) {
 		return "", ctx.Err()
 	case errors.As(err, &exit) && exit.ExitCode() == driverTimeoutExit:
 		return "", errDriverTimeout
+	case errors.As(err, &exit) && exit.ExitCode() == driverSorryExit:
+		return "", errDriverSorry
 	case err != nil:
 		return "", fmt.Errorf("run browser driver: %w", err)
 	}

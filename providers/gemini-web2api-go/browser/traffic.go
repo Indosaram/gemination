@@ -1,9 +1,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +19,7 @@ const (
 	errorReplyRetryDelayEnv = "GEMINATION_ERROR_REPLY_RETRY_DELAY"
 	errorReplyLimitEnv      = "GEMINATION_ERROR_REPLY_LIMIT"
 	errorReplyCooldownEnv   = "GEMINATION_ERROR_REPLY_COOLDOWN"
+	googleSorryCooldownEnv  = "GEMINATION_GOOGLE_SORRY_COOLDOWN"
 )
 
 // trafficPolicy bounds the Gemini Web sends of the gateway's account after
@@ -23,10 +30,15 @@ type trafficPolicy struct {
 	retryDelay time.Duration // minimum wait after an error turn before the account sends again
 	limit      int           // consecutive error turns that start the cooldown
 	cooldown   time.Duration // time the account sends nothing after reaching the limit
+	// sorryCooldown is the time the account sends nothing after Google showed
+	// its unusual-traffic page. The cooldown is recorded under stateDir so
+	// every gateway of the same Aside profile and Google account stops.
+	sorryCooldown time.Duration
+	stateDir      string
 }
 
 func trafficPolicyFromEnv() (trafficPolicy, error) {
-	policy := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute}
+	policy := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour}
 	if value := strings.TrimSpace(os.Getenv(errorReplyRetryDelayEnv)); value != "" {
 		delay, err := time.ParseDuration(value)
 		if err != nil || delay < 0 {
@@ -48,6 +60,20 @@ func trafficPolicyFromEnv() (trafficPolicy, error) {
 		}
 		policy.cooldown = cooldown
 	}
+	if value := strings.TrimSpace(os.Getenv(googleSorryCooldownEnv)); value != "" {
+		cooldown, err := time.ParseDuration(value)
+		if err != nil || cooldown <= 0 {
+			return policy, errors.New(googleSorryCooldownEnv + " must be a positive duration, such as 60m")
+		}
+		policy.sorryCooldown = cooldown
+	}
+	if state := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(state) {
+		policy.stateDir = state
+	} else if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		policy.stateDir = filepath.Join(home, ".local", "state")
+	} else {
+		return policy, errors.New("XDG_STATE_HOME or the home directory must be an absolute path to record Google cooldowns")
+	}
 	return policy, nil
 }
 
@@ -59,4 +85,72 @@ func refuseRetry(w http.ResponseWriter, wait time.Duration) {
 		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
 	}
 	w.Header().Set("X-Should-Retry", "false")
+}
+
+// googleCooldownPath is the file that records the Google cooldown of one Aside
+// profile and Google account. Its name is a digest, so the directory does not
+// show the account.
+func googleCooldownPath(stateDir, profile, account string) string {
+	digest := sha256.Sum256([]byte(profile + "\n" + account))
+	return filepath.Join(stateDir, "gemination", "google-cooldown", hex.EncodeToString(digest[:]))
+}
+
+type googleCooldownRecord struct {
+	Until time.Time `json:"until"`
+	Code  string    `json:"code"`
+}
+
+// googleCooldown is the time left before the account may send again after
+// Google's unusual-traffic page. A record that cannot be read stops the
+// account for a whole cooldown, because the page may have been shown.
+func (g *gateway) googleCooldown() time.Duration {
+	until := g.sorryUntil
+	data, err := os.ReadFile(g.sorryPath)
+	switch {
+	case err == nil:
+		var record googleCooldownRecord
+		if json.Unmarshal(data, &record) != nil {
+			return g.policy.sorryCooldown
+		}
+		if record.Until.After(until) {
+			until = record.Until
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return g.policy.sorryCooldown
+	}
+	return until.Sub(g.now())
+}
+
+// recordGoogleSorry starts the account's Google cooldown and returns its length.
+// The gateway keeps the cooldown in memory as well, so a record it cannot
+// write still stops this gateway.
+func (g *gateway) recordGoogleSorry() time.Duration {
+	g.sorryUntil = g.now().Add(g.policy.sorryCooldown)
+	if err := writeGoogleCooldown(g.sorryPath, googleCooldownRecord{Until: g.sorryUntil.UTC(), Code: "google_sorry"}); err != nil {
+		slog.Warn("The Google cooldown was not recorded for other gateways", "error", err)
+	}
+	return g.policy.sorryCooldown
+}
+
+func writeGoogleCooldown(path string, record googleCooldownRecord) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".cooldown-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }

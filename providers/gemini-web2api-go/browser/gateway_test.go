@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -209,6 +211,8 @@ func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
 		{errorReplyLimitEnv, "two"},
 		{errorReplyCooldownEnv, "0s"},
 		{errorReplyCooldownEnv, "15"},
+		{googleSorryCooldownEnv, "0s"},
+		{googleSorryCooldownEnv, "1h-"},
 	}
 	for _, test := range tests {
 		t.Run(test.name+"="+test.value, func(t *testing.T) {
@@ -218,9 +222,87 @@ func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
 			}
 		})
 	}
+	t.Setenv("XDG_STATE_HOME", "/state")
 	policy, err := trafficPolicyFromEnv()
-	if err != nil || policy != (trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute}) {
+	want := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour, stateDir: "/state"}
+	if err != nil || policy != want {
 		t.Fatalf("default policy = %+v, error = %v", policy, err)
+	}
+}
+
+func TestGoogleSorryPageStopsEveryGatewayOfTheAccount(t *testing.T) {
+	clock := newTestClock()
+	g := launchTestGateway(t, driverPlan{Reply: "unused", ExitCode: driverSorryExit}, clock.now)
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+	assertRetryHeaders(t, response, "3600", "false")
+
+	// A gateway started later for the same profile and account reads the record.
+	g.replan(t, driverPlan{Reply: "An answer."})
+	sibling := g.sibling(t, clock.now)
+	clock.advance(59 * time.Minute)
+	for _, gateway := range []testGateway{g, sibling} {
+		response, body = gateway.chat(t, validChat)
+		assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+		assertRetryHeaders(t, response, "60", "false")
+	}
+	if runs := g.runs(t); runs != 1 {
+		t.Fatalf("the driver ran %d times during the Google cooldown, want 1", runs)
+	}
+
+	record, err := os.ReadFile(googleCooldownPath(os.Getenv("XDG_STATE_HOME"), testProfile, testAccount))
+	if err != nil || strings.Contains(string(record), testAccount) || strings.Contains(string(record), testProfile) {
+		t.Fatalf("cooldown record = %q, error = %v", record, err)
+	}
+	if info, err := os.Stat(filepath.Dir(googleCooldownPath(os.Getenv("XDG_STATE_HOME"), testProfile, testAccount))); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("cooldown directory = %v, error = %v", info, err)
+	}
+
+	clock.advance(time.Minute)
+	response, body = sibling.chat(t, validChat)
+	readCompletion(t, response, body)
+	if runs := g.runs(t); runs != 2 {
+		t.Fatalf("the driver ran %d times after the Google cooldown, want 2", runs)
+	}
+}
+
+func TestAnUnreadableGoogleCooldownRecordStopsTheAccount(t *testing.T) {
+	g := startTestGateway(t, driverPlan{Reply: "unused"})
+	path := googleCooldownPath(os.Getenv("XDG_STATE_HOME"), testProfile, testAccount)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+	assertRetryHeaders(t, response, "3600", "false")
+	g.assertNoDriver(t)
+}
+
+func TestGoogleCooldownHoldsInMemoryWhenTheRecordCannotBeWritten(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory the test user cannot write")
+	}
+	g := startTestGateway(t, driverPlan{Reply: "unused", ExitCode: driverSorryExit})
+	dir := filepath.Dir(googleCooldownPath(os.Getenv("XDG_STATE_HOME"), testProfile, testAccount))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+	assertRetryHeaders(t, response, "3600", "false")
+
+	g.replan(t, driverPlan{Reply: "An answer."})
+	response, body = g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+	if runs := g.runs(t); runs != 1 {
+		t.Fatalf("the driver ran %d times during the Google cooldown, want 1", runs)
 	}
 }
 

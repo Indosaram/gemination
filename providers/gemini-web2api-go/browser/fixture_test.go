@@ -148,6 +148,7 @@ func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) test
 		t.Setenv(secret, testAPIKey)
 	}
 	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("GEMINATION_DRIVER_BUN", self)
 	t.Setenv("GEMINATION_DRIVER_PATH", scriptPath)
 	t.Setenv("GEMINATION_ASIDE_BIN", filepath.Join(dir, "aside"))
@@ -165,6 +166,24 @@ func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) test
 	server.Client().Timeout = 10 * time.Second
 	t.Cleanup(server.Close)
 	return testGateway{server: server, scriptPath: scriptPath}
+}
+
+// sibling starts a second gateway with g's driver, account and state
+// directory, as a second gateway process on the same machine would run.
+func (g testGateway) sibling(t *testing.T, now func() time.Time) testGateway {
+	t.Helper()
+	driver, err := driverFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := trafficPolicyFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(newGateway(testAPIKey, driver, policy, now).handler())
+	server.Client().Timeout = 10 * time.Second
+	t.Cleanup(server.Close)
+	return testGateway{server: server, scriptPath: g.scriptPath}
 }
 
 type httpRequest struct {

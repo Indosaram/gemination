@@ -129,6 +129,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
     GEMINATION_ERROR_REPLY_RETRY_DELAY: "20s",
     GEMINATION_ERROR_REPLY_LIMIT: "3",
     GEMINATION_ERROR_REPLY_COOLDOWN: "30m",
+    GEMINATION_GOOGLE_SORRY_COOLDOWN: "2h",
   });
 
   expect(result.exitCode).toBe(0);
@@ -148,6 +149,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
       GEMINATION_ERROR_REPLY_RETRY_DELAY: "20s",
       GEMINATION_ERROR_REPLY_LIMIT: "3",
       GEMINATION_ERROR_REPLY_COOLDOWN: "30m",
+      GEMINATION_GOOGLE_SORRY_COOLDOWN: "2h",
     },
   });
   expect(invocation.env.PATH.split(delimiter)).toContain(root);
