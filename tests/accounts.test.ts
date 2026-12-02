@@ -580,15 +580,24 @@ describe("work-scoped context across account switches", () => {
     expect(await getWorkContext(base, "resume")).toMatchObject({
       lastProgressSummary: "profile a", openFiles: ["shared.ts", "a.ts"], handoffs: [handoff],
     });
-    await recordWorkContext(base, "active", { lastSuccessAt: 0 }, opts);
-    expect((await getWorkContext(base, "active"))?.lastSuccessAt).toBe(0);
+    await recordWorkContext(base, "active", { lastSuccessAt: 0, threadId: "shared-thread" }, { ...opts, account: "a" });
+    await recordWorkContext(base, "active", { openFiles: ["continuation.ts"] }, { ...opts, now: opts.now + 1 });
+    expect((await getWorkContext(base, "active", { client }))?.lastSuccessAt).toBe(0);
     rmSync(healthyPath);
     const recovered = { workKey: "recovered", threadId: "repaired-thread" };
-    writeFileSync(damagedPath, JSON.stringify({ contexts: { resume: repaired, recovered } }));
+    const repairedActive = {
+      ...active, updatedAt: handoff.at, lastSuccessAt: handoff.at, lastAccount: "b",
+      lastProgressSummary: "recovered progress", threadId: "profile-thread",
+    };
+    writeFileSync(damagedPath, JSON.stringify({ contexts: { resume: repaired, recovered, active: repairedActive } }));
 
     expect(await getWorkContext(base, "recovered")).toMatchObject(recovered);
     expect(await getWorkContext(base, "resume")).toMatchObject({
       lastProgressSummary: "profile b", openFiles: ["shared.ts", "a.ts", "b.ts"], handoffs: [handoff],
+    });
+    expect(await getWorkContext(base, "active", { client })).toMatchObject({
+      updatedAt: opts.now + 1, lastSuccessAt: 0, lastAccount: "a", threadId: "shared-thread",
+      lastProgressSummary: "recovered progress", openFiles: ["continuation.ts"],
     });
     if (damage === "malformed record") expect(await getWorkContext(base, "ready")).toMatchObject(sibling);
 
@@ -596,6 +605,57 @@ describe("work-scoped context across account switches", () => {
     writeFileSync(damagedPath, JSON.stringify({ contexts: { late: { workKey: "late" } } }));
     expect(await getWorkContext(base, "recovered")).toMatchObject(recovered);
     expect(await getWorkContext(base, "late")).toBeNull();
+  });
+
+  test("a same-key file update preserves the newer summary when a legacy profile is repaired", async () => {
+    const base = makeBase(["a", "b"]);
+    const client = coreClient();
+    const olderPath = join(base, "profiles", "a", WORK_CONTEXT_FILENAME);
+    const newerPath = join(base, "profiles", "b", WORK_CONTEXT_FILENAME);
+    const retainedFiles = Array.from({ length: 62 }, (_, i) => `keep-${i}.ts`);
+    const oldestHandoff = { from: "default", to: "a", at: FIXED_NOW - 200 };
+    const earlyHandoff = { from: "a", to: "b", at: FIXED_NOW - 100 };
+    const middleHandoff = { from: "b", to: "a", at: FIXED_NOW - 99 };
+    const laterHandoffs = Array.from({ length: 30 }, (_, i) => ({ from: "a", to: "b", at: FIXED_NOW - 98 + i }));
+    const older = {
+      workKey: "resume", updatedAt: FIXED_NOW, lastSuccessAt: FIXED_NOW, lastAccount: "a",
+      lastProgressSummary: "older progress", threadId: "older-thread", openFiles: ["oldest.ts", ...retainedFiles],
+      handoffs: [oldestHandoff, earlyHandoff, ...laterHandoffs],
+    };
+    const newer = {
+      ...older, updatedAt: FIXED_NOW + 1, lastSuccessAt: FIXED_NOW + 1, lastAccount: "b",
+      lastProgressSummary: "newer progress", threadId: "newer-thread", openFiles: ["keep-0.ts", "newer.ts"],
+      handoffs: [middleHandoff, earlyHandoff],
+    };
+    writeFileSync(olderPath, JSON.stringify({ contexts: { resume: older } }));
+    writeFileSync(newerPath, JSON.stringify({ contexts: { resume: { ...newer, updatedAt: "invalid" } } }));
+
+    const now = FIXED_NOW + 2;
+    const provisional = await recordWorkContext(base, "resume", { openFiles: ["shared.ts"] }, { now, client });
+    expect(provisional.lastProgressSummary).toBe("older progress");
+    rmSync(olderPath);
+    writeFileSync(newerPath, JSON.stringify({ contexts: { resume: newer } }));
+
+    const expected = {
+      ...newer, updatedAt: now, openFiles: [...retainedFiles, "newer.ts", "shared.ts"],
+      handoffs: [earlyHandoff, middleHandoff, ...laterHandoffs],
+    };
+    expect(await getWorkContext(base, "resume", { client })).toEqual(expected);
+    await recordWorkContext(base, "unrelated", { openFiles: ["separate.ts"] }, { now: now + 1, client });
+    rmSync(newerPath);
+    expect(await getWorkContext(base, "resume", { client })).toEqual(expected);
+  });
+
+  test("an existing legacy import tombstone keeps a consumed profile record out of the shared context", async () => {
+    const base = makeBase(["a"]);
+    const shared = { workKey: "resume", updatedAt: FIXED_NOW, lastProgressSummary: "shared progress" };
+    writeFileSync(join(base, WORK_CONTEXT_FILENAME), JSON.stringify({
+      contexts: { resume: shared }, legacyProfileContexts: [["a", [["resume", null]]]],
+    }));
+    const consumed = { ...shared, updatedAt: FIXED_NOW + 1, lastProgressSummary: "already imported", openFiles: ["old.ts"] };
+    writeFileSync(join(base, "profiles", "a", WORK_CONTEXT_FILENAME), JSON.stringify({ contexts: { resume: consumed } }));
+
+    expect(await getWorkContext(base, "resume")).toMatchObject({ ...shared, openFiles: [] });
   });
 
   test("concurrent processes preserve independent work keys and merge updates to the same key", async () => {

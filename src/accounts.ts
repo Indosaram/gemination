@@ -875,13 +875,15 @@ export interface WorkContext {
   handoffs: WorkHandoff[];
 }
 
-export interface WorkContextPatch {
-  lastProgressSummary?: string;
-  openFiles?: string[];
-  threadId?: string;
-  lastSuccessAt?: number;
-  handoff?: WorkHandoff;
-}
+const storedWorkHandoff = z.object({ from: z.string(), to: z.string(), at: z.int(), note: z.string().optional() });
+const workContextPatch = z.object({
+  lastProgressSummary: z.string().optional(),
+  openFiles: z.array(z.string()).optional(),
+  threadId: z.string().optional(),
+  lastSuccessAt: z.int().optional(),
+  handoff: storedWorkHandoff.optional(),
+});
+export type WorkContextPatch = z.infer<typeof workContextPatch>;
 
 type WorkContextWriteOptions = {
   readonly account?: string;
@@ -901,16 +903,19 @@ const storedWorkContext = z.object({
   lastProgressSummary: z.string().default(""),
   openFiles: z.array(z.string()).default([]),
   threadId: z.string().default(""),
-  handoffs: z.array(z.object({ from: z.string(), to: z.string(), at: z.int(), note: z.string().optional() })).default([]),
+  handoffs: z.array(storedWorkHandoff).default([]),
 });
 
 const workContextFile = z.object({
   legacyProfilesImported: z.boolean().optional(),
   legacyProfileContexts: z.unknown().optional(),
+  pendingSharedUpdates: z.array(z.tuple([z.string(), z.array(z.object({
+    now: z.int(), account: z.string().optional(), patch: workContextPatch,
+  }))])).optional(),
   contexts: z.custom<Record<string, unknown>>(value => value !== null && typeof value === "object" && !Array.isArray(value)),
 });
 
-// A null entry was already folded into a shared update for its work key.
+// Older versions left a tombstone after folding a profile record into the shared copy.
 const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(z.tuple([z.string(), storedWorkContext.nullable()]))]));
 type LegacyProfileContexts = Map<string, Map<string, WorkContext | null>>;
 
@@ -927,6 +932,7 @@ function readWorkContextFile(path: string) {
   }
 }
 
+// Legacy snapshots contribute accumulated histories. Shared patches apply through the core.
 function mergeLegacyWorkContext(older: WorkContext, newer: WorkContext): WorkContext {
   const handoffs = new Map<string, WorkHandoff>();
   for (const handoff of [...older.handoffs, ...newer.handoffs]) {
@@ -989,7 +995,7 @@ function collectLegacyProfiles(root: string, pending: LegacyProfileContexts): bo
   return complete;
 }
 
-function readWorkContexts(path: string) {
+async function readWorkContexts(path: string, client?: RotationCoreClient, workKey?: string) {
   const shared = readWorkContextFile(path);
   const stored = new Map<string, WorkContext>();
   for (const [key, value] of Object.entries(shared?.contexts ?? {})) {
@@ -1007,6 +1013,7 @@ function readWorkContexts(path: string) {
     }
   }
   const complete = collectLegacyProfiles(getProfilesRoot(dirname(path)), pending);
+  const updates = new Map(shared?.pendingSharedUpdates);
   const imported = new Map<string, WorkContext[]>();
   for (const [, records] of [...pending].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     for (const [key, record] of records) {
@@ -1016,7 +1023,7 @@ function readWorkContexts(path: string) {
       else imported.set(key, [record]);
     }
   }
-  const contexts = complete || imported.size === 0 ? stored : new Map(stored);
+  const contexts = complete || (imported.size === 0 && updates.size === 0) ? stored : new Map(stored);
   for (const [key, history] of imported) {
     // On equal timestamps, the shared store wins over the profile copies.
     const current = contexts.get(key);
@@ -1024,7 +1031,16 @@ function readWorkContexts(path: string) {
     history.sort((a, b) => a.updatedAt - b.updatedAt);
     contexts.set(key, history.reduce(mergeLegacyWorkContext));
   }
-  return { contexts, stored, pending: complete ? undefined : pending };
+  // Apply only the fields each shared update wrote, after restoring the ordered legacy snapshots.
+  for (const [key, history] of updates) {
+    if (workKey !== undefined && key !== workKey) continue;
+    let previous = contexts.get(key);
+    for (const update of history) {
+      previous = await core(client).contextMerge<WorkContext>({ workKey: key, previous, ...update });
+    }
+    if (previous) contexts.set(key, previous);
+  }
+  return { contexts, stored, pending: complete ? undefined : { profiles: pending, updates } };
 }
 
 /** Record progress for a work key. The merge (file de-dup, tail trimming, handoff log) runs in Rust. */
@@ -1064,27 +1080,24 @@ async function updateWorkContext(
     await Bun.sleep(10);
   }
 
-  const { contexts, stored, pending } = readWorkContexts(path);
+  const { contexts, stored, pending } = await readWorkContexts(path, options.client);
   const previous = contexts.get(key);
   const now = options.now ?? Date.now();
-  const merged = await core(options.client).contextMerge<WorkContext>({
-    workKey: key,
-    previous,
-    patch: { ...options.patchFor(previous, now) },
-    account: options.account,
-    now,
-  });
-  stored.set(key, merged);
+  const update = { now, account: options.account, patch: { ...options.patchFor(previous, now) } };
+  const merged = await core(options.client).contextMerge<WorkContext>({ workKey: key, previous, ...update });
   if (pending) {
-    for (const records of pending.values()) {
-      if (records.has(key)) records.set(key, null);
-    }
+    const history = pending.updates.get(key);
+    if (history) history.push(update);
+    else pending.updates.set(key, [update]);
+  } else {
+    stored.set(key, merged);
   }
   const file = {
     version: 1,
     legacyProfilesImported: pending === undefined,
     contexts: Object.fromEntries(stored),
-    legacyProfileContexts: pending?.size ? Array.from(pending, ([profile, records]) => [profile, [...records]]) : undefined,
+    legacyProfileContexts: pending?.profiles.size ? Array.from(pending.profiles, ([profile, records]) => [profile, [...records]]) : undefined,
+    pendingSharedUpdates: pending ? [...pending.updates] : undefined,
   };
   atomicWriteFile(path, `${JSON.stringify(file, null, 2)}\n`, 0o600);
   return merged;
@@ -1093,11 +1106,12 @@ async function updateWorkContext(
 export async function getWorkContext(
   configDir: string,
   workKey: string,
-  _options: { client?: RotationCoreClient } = {},
+  options: { client?: RotationCoreClient } = {},
 ): Promise<WorkContext | null> {
   const key = workKey.trim();
   if (!key) return null;
-  return readWorkContexts(getWorkContextPath(configDir)).contexts.get(key) ?? null;
+  const { contexts } = await readWorkContexts(getWorkContextPath(configDir), options.client, key);
+  return contexts.get(key) ?? null;
 }
 
 /** Context to attach when work moves to another account. */
@@ -1122,7 +1136,8 @@ export function buildHandoffContext(
 
 export async function listWorkContexts(
   configDir: string,
-  _options: { client?: RotationCoreClient } = {},
+  options: { client?: RotationCoreClient } = {},
 ): Promise<WorkContext[]> {
-  return [...readWorkContexts(getWorkContextPath(configDir)).contexts.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  const { contexts } = await readWorkContexts(getWorkContextPath(configDir), options.client);
+  return [...contexts.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
