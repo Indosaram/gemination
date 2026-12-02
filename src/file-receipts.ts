@@ -1,48 +1,19 @@
-import { Database } from "bun:sqlite";
 import { createHash, type Hash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
-import * as z from "zod/v4";
-import { getAccountsBaseDir } from "./accounts.ts";
-import { ensureDirSecure } from "./config.ts";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import {
+  type FileReceipt,
+  type FileReceiptJournal,
+  type FileReceiptRecord,
+  type FileReceiptRequest,
+  readOperationReceiptRecords,
+  readProfileReceiptRecords,
+  withFileReceiptJournal,
+} from "./file-receipt-journal.ts";
 import { SecurityError } from "./security.ts";
 
-const FILE_RECEIPTS_FILENAME = "file-receipts.jsonl";
 const APPEND_RETRY_MS = 10 * 60 * 1000;
 const READ_CHUNK_BYTES = 64 * 1024;
-const MAX_RECEIPT_LINE_BYTES = 256 * 1024;
-const NEWLINE = 0x0a;
-const EMPTY_LINE = Buffer.alloc(0);
-
-const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
-const receiptSchema = z.object({
-  operationId: z.string().min(1),
-  tool: z.enum(["write_file", "edit_file"]),
-  path: z.string().refine(isAbsolute),
-  beforeSha256: sha256Schema.nullable(),
-  afterSha256: sha256Schema,
-  bytes: z.int().nonnegative(),
-  changed: z.boolean(),
-  duplicateOf: z.string().min(1).optional(),
-  at: z.iso.datetime(),
-});
-const requestSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("append"), contentSha256: sha256Schema }),
-  z.object({
-    kind: z.literal("edit"),
-    targetSha256: sha256Schema,
-    replacementSha256: sha256Schema,
-    replaceAll: z.boolean().default(false),
-  }),
-]);
-// A pending record is written before the file changes and completed by a
-// record with the same operationId after it. If completing fails, a retry
-// finds the pending record and does not change the file again.
-const recordSchema = receiptSchema.extend({ request: requestSchema.optional(), pending: z.literal(true).optional() });
-
-export type FileReceipt = Readonly<z.infer<typeof receiptSchema>>;
-type FileReceiptRequest = Readonly<z.infer<typeof requestSchema>>;
-type FileReceiptRecord = Readonly<z.infer<typeof recordSchema>>;
+export type { FileReceipt } from "./file-receipt-journal.ts";
 type FileReceiptLookup = {
   readonly path: string;
   // null when the file is missing.
@@ -51,7 +22,7 @@ type FileReceiptLookup = {
 };
 // unfinished holds the pending record of an operation that stopped before
 // completing its receipt; the retry that finds it records that completion.
-export type FileReceiptDuplicate = {
+type FileReceiptDuplicate = {
   readonly receipt: FileReceipt;
   readonly unfinished?: FileReceiptRecord;
 };
@@ -113,52 +84,39 @@ type FileReceiptRecorder = (
   duplicate?: FileReceiptDuplicate,
 ) => FileReceipt;
 
-export function withFileReceiptWriter<T>(configDir: string, operation: (record: FileReceiptRecorder) => T): T {
-  ensureDirSecure(configDir);
-  // Profiles of one config folder can approve the same files, so they share one lock in its base folder.
-  const lockDir = getAccountsBaseDir(configDir);
-  ensureDirSecure(lockDir);
-  const lockPath = join(lockDir, `${FILE_RECEIPTS_FILENAME}.lock`);
-  // A FIFO blocks a plain open until a writer appears, so create and open it without waiting and check the type.
-  const lockFd = openSync(lockPath, constants.O_RDONLY | constants.O_CREAT | (constants.O_NONBLOCK ?? 0), 0o600);
-  try {
-    if (!fstatSync(lockFd).isFile()) throw new Error("The file receipt lock is not a regular file");
-  } finally {
-    closeSync(lockFd);
-  }
-  // Keep lookup, mutation, and receipt recording together across stdio and HTTP servers and profiles.
-  using lock = new Database(lockPath);
-  lock.exec("PRAGMA busy_timeout = 5000");
-  return lock.transaction(() => {
-    const fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), "a+", 0o600);
-    try {
-      // Windows opens a directory here, so check before any file changes.
-      if (!fstatSync(fd).isFile()) throw new Error("The file receipt ledger is not a regular file");
-      return operation((effect, request, mutate, duplicate) => recordFileReceipt(fd, effect, request, mutate, duplicate));
-    } finally {
-      closeSync(fd);
-    }
-  }).immediate();
+type FileReceiptFinder = (lookup: FileReceiptLookup) => FileReceiptDuplicate | undefined;
+
+export function withFileReceiptWriter<T>(
+  configDir: string,
+  operation: (record: FileReceiptRecorder, findDuplicate: FileReceiptFinder) => T,
+): T {
+  return withFileReceiptJournal(configDir, (journal) => operation(
+    (effect, request, mutate, duplicate) => recordFileReceipt(journal, effect, request, mutate, duplicate),
+    (lookup) => findDuplicateFileReceipt(readOperationReceiptRecords(journal.baseDir, lookup.path), lookup),
+  ));
 }
 
 function recordFileReceipt(
-  fd: number,
+  journal: FileReceiptJournal,
   effect: FileReceiptEffect,
   request?: FileReceiptRequest,
   mutate?: () => void,
   duplicate?: FileReceiptDuplicate,
 ): FileReceipt {
   const operationId = randomUUID();
-  const withRequest = (receipt: FileReceipt): FileReceiptRecord =>
-    request && !receipt.duplicateOf ? { ...receipt, request } : receipt;
+  const withRequest = (receipt: FileReceipt): FileReceiptRecord => ({
+    ...receipt,
+    profile: journal.profile,
+    ...(request && !receipt.duplicateOf && { request }),
+  });
   if (duplicate?.unfinished) {
     // Completing at the recovery starts the append retry window there.
     const { pending: _pending, ...completed } = duplicate.unfinished;
-    appendRecord(fd, { ...completed, at: new Date().toISOString() });
+    journal.append({ ...completed, at: new Date().toISOString() });
   }
   const recorded = { ...effect, ...(duplicate && { duplicateOf: duplicate.receipt.operationId }) };
   if (mutate) {
-    appendRecord(fd, { ...withRequest({ ...recorded, operationId, at: new Date().toISOString() }), pending: true });
+    journal.append({ ...withRequest({ ...recorded, operationId, at: new Date().toISOString() }), pending: true });
     mutate();
     // Another writer outside this lock may have changed the file meanwhile; then the pending record stays.
     if (hashFile(effect.path)?.hash.digest("hex") !== effect.afterSha256) {
@@ -168,67 +126,8 @@ function recordFileReceipt(
     }
   }
   const receipt = { ...recorded, operationId, at: new Date().toISOString() };
-  appendRecord(fd, withRequest(receipt));
+  journal.append(withRequest(receipt));
   return receipt;
-}
-
-function appendRecord(fd: number, record: FileReceiptRecord): void {
-  const { size } = fstatSync(fd);
-  const lastByte = Buffer.alloc(1);
-  const continuesPartialLine = size > 0 && readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== NEWLINE;
-  appendFileSync(fd, `${continuesPartialLine ? "\n" : ""}${JSON.stringify(record)}\n`);
-}
-
-function parseRecord(line: Buffer | null): FileReceiptRecord | undefined {
-  if (!line?.length) return undefined;
-  try {
-    const parsed = recordSchema.safeParse(JSON.parse(line.toString("utf8")));
-    return parsed.success ? parsed.data : undefined;
-  } catch (error) {
-    if (error instanceof SyntaxError) return undefined;
-    throw error;
-  }
-}
-
-function joinLine(prefix: Buffer, suffix: Buffer | null): Buffer | null {
-  if (!suffix || prefix.length + suffix.length > MAX_RECEIPT_LINE_BYTES) return null;
-  return suffix.length === 0 ? prefix : Buffer.concat([prefix, suffix]);
-}
-
-function* readRecords(configDir: string): Generator<FileReceiptRecord> {
-  let fd: number;
-  try {
-    // A FIFO blocks a plain open until a writer appears, so open without waiting and check the type.
-    fd = openSync(join(configDir, FILE_RECEIPTS_FILENAME), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
-    throw error;
-  }
-  try {
-    const ledger = fstatSync(fd);
-    if (!ledger.isFile()) throw new Error("The file receipt ledger is not a regular file");
-    let offset = ledger.size;
-    let suffix: Buffer | null = EMPTY_LINE;
-    while (offset > 0) {
-      const nextOffset = Math.max(0, offset - READ_CHUNK_BYTES);
-      const chunk = Buffer.allocUnsafe(offset - nextOffset);
-      let end = readSync(fd, chunk, 0, chunk.length, nextOffset);
-      while (end > 0) {
-        const newline = chunk.lastIndexOf(NEWLINE, end - 1);
-        if (newline < 0) break;
-        const record = parseRecord(joinLine(chunk.subarray(newline + 1, end), suffix));
-        if (record) yield record;
-        suffix = EMPTY_LINE;
-        end = newline;
-      }
-      suffix = joinLine(chunk.subarray(0, end), suffix);
-      offset = nextOffset;
-    }
-    const first = parseRecord(suffix);
-    if (first) yield first;
-  } finally {
-    closeSync(fd);
-  }
 }
 
 // include filters before the limit, and the scan continues to the start of the ledger,
@@ -240,7 +139,7 @@ export function readRecentFileReceipts(
 ): readonly FileReceipt[] {
   if (!(limit >= 1)) return [];
   const receipts: FileReceipt[] = [];
-  for (const { request: _request, pending, ...receipt } of readRecords(configDir)) {
+  for (const { request: _request, pending, profile: _profile, ...receipt } of readProfileReceiptRecords(configDir)) {
     if (pending || !include(receipt)) continue;
     receipts.push(receipt);
     if (receipts.length >= Math.floor(limit)) break;
@@ -267,11 +166,11 @@ function sameRequest(left: FileReceiptRequest, right: FileReceiptRequest): boole
 // the file holds neither its starting nor its intended bytes, the change
 // stopped partway, and the path stays refused until a later completed write;
 // a missing file counts as neither when the change started from a file.
-export function findDuplicateFileReceipt(configDir: string, lookup: FileReceiptLookup): FileReceiptDuplicate | undefined {
+function findDuplicateFileReceipt(records: Iterable<FileReceiptRecord>, lookup: FileReceiptLookup): FileReceiptDuplicate | undefined {
   const now = Date.now();
   const finished = new Set<string>();
-  for (const record of readRecords(configDir)) {
-    const { request, pending, ...receipt } = record;
+  for (const record of records) {
+    const { request, pending, profile: _profile, ...receipt } = record;
     if (receipt.path !== lookup.path || receipt.duplicateOf) continue;
     const unfinished = pending && !finished.has(receipt.operationId);
     const age = now - Date.parse(receipt.at);

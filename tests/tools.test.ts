@@ -27,7 +27,7 @@ let workspaceDir: string;
 let configDir: string;
 let processManager: ProcessManager;
 
-async function connectTestClient(overrides: Partial<GeminationConfig> = {}): Promise<{
+async function connectTestClient(overrides: Partial<GeminationConfig> = {}, clientConfigDir = configDir): Promise<{
   client: Client;
   close: () => Promise<void>;
 }> {
@@ -38,9 +38,9 @@ async function connectTestClient(overrides: Partial<GeminationConfig> = {}): Pro
   };
   const mcpServer = createGeminationMcpServer({
     config: cfg,
-    configDir,
+    configDir: clientConfigDir,
     defaultCwd: cfg.roots[0]!,
-    audit: new AuditLogger(configDir),
+    audit: new AuditLogger(clientConfigDir),
     processManager,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -272,6 +272,84 @@ describe("Gemination MCP tools", () => {
       ]);
     } finally {
       await close();
+    }
+  });
+
+  test.each(["completed", "unfinished"])("file receipt deduplicates a %s append retried through another profile", async (state) => {
+    const profileDir = join(configDir, "profiles", "second");
+    const origin = await connectTestClient();
+    const resumed = await connectTestClient({}, profileDir);
+    try {
+      const append = { name: "write_file", arguments: { path: "shared.txt", content: "entry\n", append: true } };
+      const first = parseToolJson(await origin.client.callTool(append));
+      if (state === "unfinished") {
+        const ledger = join(configDir, "file-receipts.jsonl");
+        writeFileSync(ledger, `${readFileSync(ledger, "utf8").split("\n")[0]}\n`);
+      }
+
+      const retry = parseToolJson(await resumed.client.callTool(append));
+
+      expect(readFileSync(join(workspaceDir, "shared.txt"), "utf8")).toBe("entry\n");
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: receiptOperationId(first) } });
+      expect(readRecentFileReceipts(configDir, 5)).toEqual([
+        expect.objectContaining({ operationId: receiptOperationId(first), changed: true, beforeSha256: null, bytes: 6 }),
+      ]);
+      expect<unknown>(readRecentFileReceipts(profileDir, 5)).toEqual([retry.receipt]);
+    } finally {
+      await Promise.all([origin.close(), resumed.close()]);
+    }
+  });
+
+  test("file receipt refuses a different profile's changes after an unfinished partial append", async () => {
+    const path = join(workspaceDir, "shared.txt");
+    const ledger = join(configDir, "file-receipts.jsonl");
+    const origin = await connectTestClient();
+    const resumed = await connectTestClient({}, join(configDir, "profiles", "second"));
+    try {
+      const append = { name: "write_file", arguments: { path: "shared.txt", content: "entry\n", append: true } };
+      writeFileSync(path, "start\n");
+      await origin.client.callTool(append);
+      writeFileSync(ledger, `${readFileSync(ledger, "utf8").split("\n")[0]}\n`);
+      writeFileSync(path, "start\nent");
+
+      const result = await resumed.client.callTool(append);
+
+      expect(result.isError).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe("start\nent");
+    } finally {
+      await Promise.all([origin.close(), resumed.close()]);
+    }
+  });
+
+  test("file receipt recovers a legacy named profile's pending append and keeps its Studio history", async () => {
+    const path = realpathSync(workspaceDir);
+    const target = join(path, "shared.txt");
+    const originDir = join(configDir, "profiles", "first");
+    const resumedDir = join(configDir, "profiles", "second");
+    const content = "saved entry\n";
+    const digest = createHash("sha256").update(content).digest("hex");
+    const originalId = "legacy-operation";
+    const legacy = {
+      operationId: originalId, tool: "write_file", path: target, beforeSha256: null,
+      afterSha256: digest, bytes: Buffer.byteLength(content), changed: true, at: "2026-01-01T00:00:00.000Z",
+      request: { kind: "append", contentSha256: digest }, pending: true,
+    };
+    mkdirSync(originDir, { recursive: true });
+    writeFileSync(join(originDir, "file-receipts.jsonl"), `${JSON.stringify(legacy)}\n`);
+    writeFileSync(target, content);
+    const resumed = await connectTestClient({}, resumedDir);
+    try {
+      const result = parseToolJson(await resumed.client.callTool({
+        name: "write_file", arguments: { path: "shared.txt", content, append: true },
+      }));
+
+      expect(readFileSync(target, "utf8")).toBe(content);
+      expect(result).toMatchObject({ receipt: { changed: false, duplicateOf: originalId } });
+      expect(readRecentFileReceipts(originDir, 5).map(({ operationId }) => operationId)).toEqual([originalId]);
+      expect<unknown>(readRecentFileReceipts(resumedDir, 5).map(({ operationId }) => operationId)).toEqual([receiptOperationId(result)]);
+      expect(readRecentFileReceipts(configDir, 5)).toEqual([]);
+    } finally {
+      await resumed.close();
     }
   });
 

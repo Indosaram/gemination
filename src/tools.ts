@@ -15,7 +15,6 @@ import * as z from "zod/v4";
 import { version as PKG_VERSION } from "../package.json";
 import {
   type FileReceipt,
-  findDuplicateFileReceipt,
   fingerprintFileWrite,
   sha256,
   withFileReceiptWriter,
@@ -634,7 +633,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         if (!ctx.config.allowWrite) {
           throw new SecurityError("Filesystem writes are disabled (--read-only mode)");
         }
-        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt) => {
+        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt, findDuplicate) => {
           const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
             allowMissingLeaf: true,
             configDir: ctx.configDir,
@@ -651,7 +650,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             ? { kind: "append", contentSha256: fingerprint.contentSha256 } as const
             : undefined;
           const duplicate = request
-            ? findDuplicateFileReceipt(ctx.configDir, { path: target, afterSha256: beforeSha256, request })
+            ? findDuplicate({ path: target, afterSha256: beforeSha256, request })
             : undefined;
           const afterSha256 = duplicate?.receipt.afterSha256 ?? fingerprint.afterSha256;
           const changed = beforeSha256 !== afterSha256;
@@ -693,7 +692,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         if (!ctx.config.allowWrite) {
           throw new SecurityError("Filesystem writes are disabled (--read-only mode)");
         }
-        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt) => {
+        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt, findDuplicate) => {
           const safePath = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
             configDir: ctx.configDir,
           });
@@ -718,7 +717,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             replacementSha256: sha256(Buffer.from(replacement, "utf16le")),
             replaceAll,
           } as const;
-          const duplicate = findDuplicateFileReceipt(ctx.configDir, { path: safePath, afterSha256: beforeSha256, request });
+          const duplicate = findDuplicate({ path: safePath, afterSha256: beforeSha256, request });
           let occurrences = 0;
           let bytes = originalBytes.byteLength;
           let afterSha256 = beforeSha256;

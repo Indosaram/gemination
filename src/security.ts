@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { getAccountsBaseDir } from "./accounts.ts";
 import { ensureDirSecure, expandTilde } from "./config.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import type { AuditEntry } from "./types.ts";
@@ -106,6 +107,7 @@ export function getSensitiveDeniedPaths(
     join(home, ".netrc"),
     join(home, ".git-credentials"),
     configDir,
+    getAccountsBaseDir(configDir),
   ];
 
   if (targetPlatform === "darwin") {

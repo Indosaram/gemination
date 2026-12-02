@@ -130,6 +130,24 @@ describe("resolveSafePath", () => {
       }),
     ).toThrow(SecurityError);
   });
+
+  test("a named profile cannot read shared receipts or another profile's files through an approved parent", () => {
+    const accounts = join(workspaceDir, "accounts");
+    const named = join(accounts, "profiles", "current");
+    const protectedFiles = [
+      join(accounts, "file-receipts.jsonl"),
+      join(accounts, "file-receipts.jsonl.lock"),
+      join(accounts, "profiles", "other", "file-receipts.jsonl"),
+    ];
+    mkdirSync(named, { recursive: true });
+    mkdirSync(join(accounts, "profiles", "other"), { recursive: true });
+    for (const path of protectedFiles) {
+      writeFileSync(path, "private\n");
+      expect(() => resolveSafePath(path, [workspaceDir], workspaceDir, {
+        configDir: named,
+      })).toThrow(SecurityError);
+    }
+  });
 });
 
 describe("checkCommandSafety", () => {
