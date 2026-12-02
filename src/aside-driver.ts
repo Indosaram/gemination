@@ -29,7 +29,7 @@ const resendFrame = "GEMINATION_RESEND/1";
 const continueFrame = "GEMINATION_CONTINUE/1";
 const submitPrefix = "GEMINATION_SUBMIT/1 ";
 const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
-const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|web_model_mismatch)$/;
+const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|google_sorry_cooldown|web_model_mismatch)$/;
 // Errors thrown outside submit arrive as Aside error results.
 const pageError = /^Error: Error: ([a-z_]+)(?:\n|$)/;
 
@@ -55,7 +55,9 @@ const sorryExit = 75;
 const networkCooldownExit = 76;
 // Exit status when the page could not check the requested web model and sent nothing.
 const modelMismatchExit = 65;
-const exitCodes: Record<string, number> = { browser_timeout: timeoutExit, google_sorry: sorryExit, web_model_mismatch: modelMismatchExit };
+const exitCodes: Record<string, number> = {
+  browser_timeout: timeoutExit, google_sorry: sorryExit, google_sorry_cooldown: networkCooldownExit, web_model_mismatch: modelMismatchExit,
+};
 
 class BrowserDriverError extends Error {
   constructor(message: string, readonly exitCode = 1) {
@@ -136,10 +138,13 @@ async function runDriver(): Promise<void> {
     let sends = 1;
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
     if (lines.includes(resendFrame)) {
-      if (await sharedCooldownActive(cooldownPath)) throw new BrowserDriverError("google_sorry_cooldown", networkCooldownExit);
-      const submitted = await submit("");
-      if (!submitted.includes(continueFrame)) sends++;
-      lines = await repl("await gemination.finish();");
+      if (await sharedCooldownActive(cooldownPath)) {
+        lines = await repl("await gemination.finish(true);");
+      } else {
+        const submitted = await submit("");
+        if (!submitted.includes(continueFrame)) sends++;
+        lines = await repl("await gemination.finish();");
+      }
     }
     const replies = lines.filter(line => line.startsWith(replyPrefix));
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");

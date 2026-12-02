@@ -384,11 +384,13 @@ globalThis.gemination = {
     }
   },
 
-  // Waits for the reply, prints it as one GEMINATION_REPLY/1 frame and closes the tab.
-  async finish() {
+  // Waits for the reply, prints one GEMINATION_REPLY/1 frame and closes the tab.
+  // A shared cooldown lets a started reply finish but closes a stalled chat.
+  async finish(cooldown = false) {
     let resend = false;
     let failed = false;
     try {
+      if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
       // Use the response toolbar and the composer's generation state before reading the answer.
       const completed = tab.locator("model-response message-actions copy-button button");
       const decideAt = sentAt + resendDecisionDelay;

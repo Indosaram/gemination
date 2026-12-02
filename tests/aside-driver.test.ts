@@ -9,7 +9,7 @@ const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");
 const pageScript = new Script("(async () => {\n" + readFileSync(pagePath, "utf8") + "\n})()");
 
-type PageState = Record<string, unknown> & { gemination?: { submit(): Promise<void>; finish(): Promise<void> } };
+type PageState = Record<string, unknown> & { gemination?: { submit(): Promise<void>; finish(cooldown?: boolean): Promise<void> } };
 
 // Runs the page program and its phases as the driver's REPL calls do.
 async function runPage(state: PageState): Promise<void> {
@@ -470,7 +470,9 @@ test.each([
   { stage: "between calls", progress: "response element", extraTab: false },
   { stage: "while opening the second tab", progress: "chat ID", extraTab: true },
   { stage: "while opening the second tab", progress: "response element", extraTab: true },
-] as const)("reads the first reply when a $progress appears $stage", async ({ progress, extraTab }) => {
+  { stage: "as a network cooldown stops the resend", progress: "chat ID", extraTab: false, cooldown: true },
+] as const)("reads the first reply when a $progress appears $stage", async scenario => {
+  const { progress, extraTab } = scenario;
   const page = resendPage({ answers: [undefined, "answer from tab-2"], progressOnOpen: extraTab ? progress : undefined });
   await pageScript.runInNewContext(page.state);
   await page.state.gemination!.submit();
@@ -478,8 +480,8 @@ test.each([
   expect(page.frames).toEqual(["GEMINATION_RESEND/1"]);
 
   if (!extraTab) page.startFirst(progress);
-  await page.state.gemination!.submit();
-  await page.state.gemination!.finish();
+  if (!("cooldown" in scenario)) await page.state.gemination!.submit();
+  await page.state.gemination!.finish("cooldown" in scenario);
 
   expect({ opened: page.opened, closed: page.closed, presses: page.presses, reply: page.frames.at(-1) }).toEqual({
     opened: extraTab ? ["tab-1", "tab-2"] : ["tab-1"], closed: extraTab ? ["tab-2", "tab-1"] : ["tab-1"],
@@ -849,6 +851,19 @@ test("keeps the requested thinking level through a resend and puts the account's
   });
 });
 
+test("restores the requested picker changes before closing a stalled chat during a cooldown", async () => {
+  const page = pickerPage({ webModel: { ...neon, thinking: "High" }, answers: [undefined] });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
+
+  await expect(page.state.gemination!.finish(true)).rejects.toThrow("google_sorry_cooldown");
+  expect({ sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[neon.id] }).toEqual({
+    sends: [neon.id], closed: ["tab-1 " + hydrogen.id], level: "Low",
+  });
+});
+
 // A stand-in for `aside mcp`: an MCP stdio server whose repl tool answers each
 // call with the result that handleRepl(code, profile, call) returns. The mock is
 // bundled with the MCP SDK because the Windows mock CLI dispatcher, a compiled
@@ -954,9 +969,10 @@ test.each([1, 2])("reports one send and %i navigations when the first reply star
 
 test.each([
   { scenario: "a shared cooldown starts", record: '{"until":"2099-12-31T23:59:59.123456789Z","code":"google_sorry"}', blocked: true },
+  { scenario: "a late first reply appears despite a shared cooldown", record: '{"until":"2099-12-31T23:59:59Z"}', blocked: true, lateReply: true },
   { scenario: "the shared record is unreadable", record: "{", blocked: true },
   { scenario: "the shared cooldown expires", record: '{"until":"2001-01-01T00:00:00Z","code":"google_sorry"}', blocked: false },
-])("checks whether a resend is allowed when $scenario as the first chat stalls", async ({ record, blocked }) => {
+])("checks whether a resend is allowed when $scenario as the first chat stalls", async ({ record, blocked, lateReply }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   const cooldownPath = join(dir, "network");
   try {
@@ -966,11 +982,17 @@ test.each([
         await Bun.write(${JSON.stringify(cooldownPath)}, ${JSON.stringify(record)});
         return text("GEMINATION_RESEND/1");
       }
+      if (call === 2 && code === "await gemination.finish(true);") {
+        return ${Boolean(lateReply)} ? text('GEMINATION_REPLY/1 {"text":"answer from tab-1"}')
+          : { ...text("Error: Error: google_sorry_cooldown"), isError: true };
+      }
       if (call === 3) return text('GEMINATION_REPLY/1 {"text":"answer from tab-2"}');
       return text(call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     const result = await runDriver(aside, "fixture", true, { cooldownPath });
-    if (blocked) {
+    if (lateReply) {
+      expect(result).toEqual({ raw: '{"text":"answer from tab-1","sends":1}', error: "navigations=1", code: 0 });
+    } else if (blocked) {
       expect(result).toEqual({ raw: "", error: "navigations=1\ngoogle_sorry_cooldown", code: 76 });
     } else {
       expect(result).toEqual({ raw: '{"text":"answer from tab-2","sends":2}', error: "navigations=2", code: 0 });
