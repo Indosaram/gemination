@@ -95,6 +95,8 @@ globalThis.gemination = {
   // session's last tab would end the REPL session.
   async submit() {
     const stalled = tab;
+    // The program's only navigation: a new tab at this account's chat root.
+    // Every check and read after it uses this tab's address and DOM.
     tab = await openTab("https://gemini.google.com" + accountPath);
     attempts++;
     try {

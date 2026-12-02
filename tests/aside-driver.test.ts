@@ -191,6 +191,41 @@ test.each(["waitFor", "getAttribute"])("reports a final account %s past the repl
   expect({ closed, timeouts }).toEqual({ closed: 1, timeouts: [500] });
 });
 
+test("opens one chat tab at the account's chat root per request and moves no tab while reading the reply", async () => {
+  const opened: string[] = [];
+  const output: string[] = [];
+  const navigate = () => { throw new Error("unexpected_navigation"); };
+  const browserState: PageState = {
+    URL,
+    request: { email, prompt: "fixture" },
+    console: { log: (line: string) => output.push(line) },
+    googleAccounts: { list: () => [{ email, accountId: 2 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => {
+      opened.push(url);
+      let sent = false;
+      return {
+        url: () => url,
+        goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
+        locator: (selector: string) => ({
+          waitFor: () => {},
+          count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
+          nth: () => ({ evaluate: () => ({ href: url + "/c1", label: "Google Account: Example (" + email + ")", text: "answer" }) }),
+          getAttribute: () => "Google Account: Example (" + email + ")",
+        }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+      };
+    },
+    closeTab: () => {},
+  };
+
+  await pageScript.runInNewContext(browserState);
+  await browserState.gemination!.submit();
+  expect(opened).toEqual(["https://gemini.google.com/u/2/app"]);
+  await browserState.gemination!.finish();
+  expect({ opened, output }).toEqual({ opened: ["https://gemini.google.com/u/2/app"], output: ['GEMINATION_REPLY/1 {"text":"answer"}'] });
+});
+
 // A minimal element tree for the page's reply renderer, which runs in the tab.
 type FakeNode = FakeElement | { nodeType: 3; textContent: string };
 
@@ -491,6 +526,7 @@ test("writes only the verified return frame and sends quoted prompt data over st
     const result = await runDriver(aside, prompt);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.raw)).toEqual({ text: email + "\n" + prompt });
+    expect(result.error).toBe("navigations=1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -510,6 +546,7 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     const result = await runDriver(aside, "fixture");
     expect(result.code).toBe(0);
     expect(JSON.parse(result.raw)).toEqual({ text: "second chat" });
+    expect(result.error).toBe("navigations=2");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -522,7 +559,7 @@ test("exits 124 when the browser reply times out", async () => {
     const aside = await makeMockAside(dir, `(code, profile, call) => call === 0
       ? { content: [{ type: "text", text: "" }] }
       : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
-    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "browser_timeout", code: 124 });
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\nbrowser_timeout", code: 124 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -532,7 +569,7 @@ test("exits 75 when Google shows its unusual-traffic page", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "Error: Error: google_sorry\\n    at <eval> (repl.js:1:1)" }], isError: true })`);
-    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "google_sorry", code: 75 });
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\ngoogle_sorry", code: 75 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

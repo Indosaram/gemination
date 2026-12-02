@@ -67,15 +67,22 @@ async function runDriver(): Promise<void> {
     }
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
+  // Each submit opens exactly one new chat tab, the page program's only
+  // navigation, so the driver counts navigations here and reports them on stderr.
+  let navigations = 0;
+  function submit(code: string): Promise<string[]> {
+    navigations++;
+    return repl(code + "await gemination.submit();");
+  }
 
   try {
     await client.connect(transport, options);
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
-    await repl("const request = " + input + ";\n" + pageProgram + "\nawait gemination.submit();");
+    await submit("const request = " + input + ";\n" + pageProgram + "\n");
     let lines = await repl("await gemination.finish();");
     // The page asks for a resend in a new chat when Gemini never started replying, and bounds the attempts.
     while (lines.includes(resendFrame)) {
-      await repl("await gemination.submit();");
+      await submit("");
       lines = await repl("await gemination.finish();");
     }
     const replies = lines.filter(line => line.startsWith(replyPrefix));
@@ -87,6 +94,7 @@ async function runDriver(): Promise<void> {
     throw error;
   } finally {
     clearTimeout(deadline);
+    console.error("navigations=" + navigations);
     // Ending aside mcp closes the tabs its session opened.
     await client.close();
     process.off("SIGINT", cancel);
