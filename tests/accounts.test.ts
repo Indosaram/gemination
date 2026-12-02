@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -25,6 +25,7 @@ import {
   writeAccountsFile,
   type AccountsFile,
   type RotationPolicy,
+  WORK_CONTEXT_FILENAME,
 } from "../src/accounts.ts";
 import { ensureRotationCore, RotationCoreClient } from "../src/rotation-client.ts";
 
@@ -509,6 +510,50 @@ describe("work-scoped context across account switches", () => {
     }]);
   });
 
+  test("imports saved profile work into the shared context with recent progress and unique history", async () => {
+    const base = makeBase(["a", "b", "c"]);
+    const profile = join(base, "profiles", "a");
+    const destination = join(base, "profiles", "b");
+    const olderHandoff = { from: "default", to: "a", at: FIXED_NOW - 1 };
+    const old = {
+      workKey: "resume", updatedAt: FIXED_NOW, lastSuccessAt: FIXED_NOW, lastAccount: "a",
+      lastProgressSummary: "old progress", openFiles: ["legacy.ts", "common.ts"], threadId: "original-thread", handoffs: [olderHandoff],
+    };
+    const recent = {
+      ...old, updatedAt: FIXED_NOW + 2, lastSuccessAt: 0, lastAccount: "b",
+      lastProgressSummary: "newer progress", openFiles: ["common.ts", "shared.ts"], threadId: "",
+    };
+    const legacyPath = join(profile, WORK_CONTEXT_FILENAME);
+    const legacyBytes = JSON.stringify({ version: 1, contexts: { resume: old, ["__proto__"]: { ...old, workKey: "__proto__" } } });
+    writeFileSync(legacyPath, legacyBytes);
+    const intermediate = { ...old, updatedAt: FIXED_NOW + 1, openFiles: ["middle.ts"], threadId: "mid-thread" };
+    writeFileSync(join(base, "profiles", "c", WORK_CONTEXT_FILENAME), JSON.stringify({ version: 1, contexts: { resume: intermediate } }));
+    writeFileSync(join(base, WORK_CONTEXT_FILENAME), JSON.stringify({ version: 1, contexts: { resume: recent } }));
+
+    // A linked profile from a different accounts base must never be imported.
+    const foreign = join(makeBase(["foreign"]), "profiles", "foreign");
+    writeFileSync(join(foreign, WORK_CONTEXT_FILENAME), JSON.stringify({ version: 1, contexts: { foreign: { ...old, workKey: "foreign" } } }));
+    symlinkSync(foreign, join(base, "profiles", "foreign"), "junction");
+
+    const before = await listWorkContexts(destination);
+    const combined = {
+      ...recent, lastSuccessAt: FIXED_NOW, openFiles: ["legacy.ts", "common.ts", "middle.ts", "shared.ts"], threadId: "mid-thread",
+    };
+    expect(before).toEqual([combined, { ...old, workKey: "__proto__" }]);
+
+    const client = coreClient();
+    const now = FIXED_NOW + 3;
+    await buildHandoffContext(base, "resume", "a", "b", { now, client });
+    await client.close();
+    expect(readFileSync(legacyPath, "utf8")).toBe(legacyBytes);
+    rmSync(legacyPath);
+
+    expect(await getWorkContext(destination, "resume", { client: coreClient() })).toEqual({
+      ...combined, updatedAt: now, handoffs: [olderHandoff, { from: "a", to: "b", at: now }],
+    });
+    expect(await getWorkContext(base, "__proto__")).toEqual({ ...old, workKey: "__proto__" });
+  });
+
   test("concurrent processes preserve independent work keys and merge updates to the same key", async () => {
     const base = makeBase([]);
     const binary = ensureRotationCore();
@@ -564,7 +609,7 @@ describe("work-scoped context across account switches", () => {
     });
   });
 
-  test("work keys are isolated by profile when the sidecar is shared", async () => {
+  test("work keys are isolated by accounts base when the sidecar is shared", async () => {
     const first = makeBase([]);
     const second = makeBase([]);
     const client = coreClient();

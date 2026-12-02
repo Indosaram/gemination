@@ -246,8 +246,9 @@ bun run src/cli.ts profiles open work             # 해당 계정 브라우저�
 실패 신호는 실제 응답에서만 판단합니다: 한도/쿼터 초과, 429, 로그인 만료, 캡차·차단. 성공한 계정에
 머물며, 실패가 아닌 이유로는 전환하지 않습니다. 모든 계정이 쿨다운이면 60초부터 지수 백오프(상한
 15분)로 회복을 폴링하고, 대기 상한을 넘으면 `retry_after`와 함께 명확한 오류를 돌려줍니다
-(MCP: `accounts_wait_ready`). 계정이 바뀌어도 작업 컨텍스트는 작업 키 단위로 유지됩니다
-(MCP: `work_context`).
+(MCP: `accounts_wait_ready`). 같은 설정 폴더의 계정은 `work_context`에서 같은 작업 키를 공유합니다.
+CLI에서 `profiles failure <계정> --work-key <작업 키>`로 인계한 뒤 새 프로필의 MCP에서 그 키로 이어갈 수 있습니다.
+이전 버전이 각 프로필에 저장한 기록도 공용 기록에 이어집니다.
 
 자세한 아키텍처와 UI 설계는 [docs/architecture.md](docs/architecture.md) 및 [docs/design.md](docs/design.md)를 참고하세요.
 
