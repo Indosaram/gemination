@@ -1507,6 +1507,68 @@ test.each(["unchanged", "other chat", "other account"] as const)("uses the picke
 });
 
 test.each([
+  { stage: "mode list", suffix: "#section", thinking: false, includeConversation: true },
+  { stage: "mode list", suffix: "?view=chat", thinking: true, includeConversation: false },
+  { stage: "level list", suffix: "#section", thinking: true, includeConversation: true },
+  { stage: "interrupted read", suffix: "?view=chat#section", thinking: true, includeConversation: true },
+])("restores the fresh chat's preferences across $suffix during the $stage", async ({ stage, suffix, thinking, includeConversation }) => {
+  let changed = false;
+  function decorate(at: string) {
+    if (changed || at !== stage || page.view.href !== savedRoot + "/" + savedId) return;
+    changed = true;
+    page.view.href += suffix;
+    if (stage === "interrupted read") page.setPickerOpen(false);
+  }
+  const page = historyPage({
+    fresh: true, reportedHref: savedRoot, includeConversation,
+    webModel: thinking ? { ...quick, thinking: "High" } : quick,
+    onSavedModeRead: () => decorate("mode list"),
+    onSavedLevelRead: () => decorate("level list"),
+    onCheckedModeRead: () => decorate("interrupted read"),
+  });
+  await runPage(page.state);
+  expect(changed).toBe(true);
+  expect(page.view.href).toBe(savedRoot + "/" + savedId + suffix);
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+  expect(page.thinking.choices).toEqual(thinking ? ["High", "Low"] : []);
+  const reply = JSON.parse(page.trace.frames.at(-1)!.slice("GEMINATION_REPLY/1 ".length));
+  expect(reply.conversation).toEqual(includeConversation ? { id: savedId, turns: 1 } : undefined);
+});
+
+test.each(["same chat", "different chat", "different account", "different origin", "invalid chat path"] as const)("checks the assigned fresh chat again at the preference action: %s", async destination => {
+  let restoring = false;
+  let openings = 0;
+  const page = historyPage({
+    fresh: true, reportedHref: savedRoot, webModel: { ...quick, thinking: "High" },
+    onPickerOpen() {
+      if (!restoring || ++openings !== 2) return;
+      if (destination === "same chat") page.view.href += "?view=chat#section";
+      if (destination === "different chat") page.view.href = savedRoot + "/different-chat";
+      if (destination === "different account") page.view.email = "second@example.org";
+      if (destination === "different origin") page.view.href = "https://example.org/u/1/app/" + savedId;
+      if (destination === "invalid chat path") page.view.href = savedRoot + "/folder/" + savedId;
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  restoring = true;
+  await page.state.gemination!.finish();
+  expect(openings).toBeGreaterThanOrEqual(2);
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.trace.closed).toEqual(["tab-1 " + (destination === "same chat" ? primary.id : quick.id)]);
+  expect(page.thinking.selected[quick.id]).toBe(destination === "same chat" ? "Low" : "High");
+});
+
+test.each(["?view=chat", "#section"])("requires the exact saved-chat address before dispatch if the picker gains %s", async suffix => {
+  const page = historyPage({ onSavedModeRead(view) { view.href += suffix; } });
+  await pageScript.runInNewContext(page.state);
+  await expect(page.state.gemination!.prepare()).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.fills).toEqual([]);
+  expect(page.trace.sends).toEqual([]);
+});
+
+test.each([
   { tab: "tab-1", elapsed: 109_000, error: "browser_timeout" },
   { tab: "tab-2", elapsed: 109_000, error: "browser_timeout" },
   { tab: "tab-2", elapsed: 0, error: "locator.waitFor" },

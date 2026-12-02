@@ -111,15 +111,19 @@ function checkGooglePage(href) {
   }
 }
 
-// Throws account_mismatch unless href is this account's Gemini chat. A fresh
-// chat must be the chat root itself.
-function checkAddress(href, freshChat, expectedHref = savedHref) {
+// Exact URLs bind saved chats and editors. Fresh preference restoration
+// may instead pass the observed chat ID for this account.
+function checkAddress(href, freshChat, expectedLocation = savedHref) {
   checkGooglePage(href);
   const url = new URL(href);
   const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
-  const correctPath = url.pathname === chatRoot || ((!freshChat || expectedHref) && url.pathname.startsWith(chatRoot + "/"));
+  const correctPath = url.pathname === chatRoot || ((!freshChat || expectedLocation) && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
-  if (expectedHref && href !== expectedHref) throw new Error("conversation_mismatch");
+  if (!expectedLocation) return;
+  const matchesLocation = typeof expectedLocation === "string"
+    ? href === expectedLocation
+    : chatIdFromPath(url) === expectedLocation.chatId;
+  if (!matchesLocation) throw new Error("conversation_mismatch");
 }
 
 function chatIdFromPath(url) {
@@ -176,12 +180,12 @@ async function verifyAccount(freshChat, expectedHref = savedHref) {
 }
 
 // Read the active document and account without waiting for a locator.
-async function verifyDispatchAccount(freshChat = true, expectedHref = savedHref, deadline = actionDeadline) {
+async function verifyDispatchAccount(freshChat = true, expectedLocation = savedHref, deadline = actionDeadline) {
   const current = await beforeDeadline(() => tab.evaluate(() => {
     const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
     return { href: location.href, label: account?.getAttribute("aria-label") };
   }), deadline);
-  checkAddress(current.href, freshChat, expectedHref);
+  checkAddress(current.href, freshChat, expectedLocation);
   checkLabel(current.label);
   return current.href;
 }
@@ -284,15 +288,16 @@ function readMode(node, includeDocument) {
 // Opens the picker, reads the checked mode ID and the listed modes in menu
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
-async function readPicker(levelsOf = () => false, original, deadline) {
+async function readPicker(levelsOf = () => false, options = {}) {
+  const { deadline } = options;
   try {
-    const first = await readPickerOnce(levelsOf, original, deadline);
+    const first = await readPickerOnce(levelsOf, options);
     if (first.picker) return first.picker;
 
     // The tab handle can lag behind the document. Reopen only in the chat
     // that owned the checked row, without attributing new choices to navigation.
-    await verifyDispatchAccount(false, first.href, deadline);
-    const second = await readPickerOnce(levelsOf, undefined, deadline, first.href);
+    await verifyDispatchAccount(false, first.location, deadline);
+    const second = await readPickerOnce(levelsOf, { deadline, expectedLocation: first.location });
     remainingTime(deadline);
     if (second.picker) return second.picker;
     throw new Error("web_model_mismatch");
@@ -303,12 +308,12 @@ async function readPicker(levelsOf = () => false, original, deadline) {
   }
 }
 
-async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
+async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, restoreTab }) {
   const checked = tab.locator(checkedMode);
   if (!(await checked.isVisible())) await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
-  const requiredHref = expectedHref ?? (original ? savedHref : null);
-  const freshRoot = Boolean(continuation && !savedHref && !expectedHref);
-  let href;
+  const requiredLocation = expectedLocation ?? (original ? savedHref : null);
+  const freshRoot = Boolean(continuation && !savedHref && !expectedLocation);
+  let location;
   let dismissed;
   let id;
   let levels;
@@ -317,9 +322,12 @@ async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
     await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
     // Navigation may change the saved preference before the menu finishes loading.
     const selected = await checked.evaluate(readMode, true);
-    checkAddress(selected.href, freshRoot, requiredHref);
+    checkAddress(selected.href, freshRoot, requiredLocation);
     checkLabel(selected.account);
-    href = selected.href;
+    location = expectedLocation ?? selected.href;
+    if (restoreTab && (replyChatIds.has(restoreTab) || chatIdFromPath(new URL(selected.href)))) {
+      location = { chatId: observeReplyAddress(restoreTab, selected.href, true) };
+    }
     id = selected.id;
     if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
       savedPreference = { mode: { original: original.id, selected: id, applied: true } };
@@ -336,7 +344,7 @@ async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
         // The checked mode's levels stay unknown.
       }
       if (observed) {
-        checkAddress(observed.href, false, href);
+        checkAddress(observed.href, false, location);
         checkLabel(observed.label);
         if (observed.mode !== id) throw new Error("web_model_mismatch");
       }
@@ -350,22 +358,22 @@ async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
       }
     }
     const current = await checked.evaluate(readMode, true);
-    checkAddress(current.href, false, href);
+    checkAddress(current.href, false, location);
     checkLabel(current.account);
     if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
       throw new Error("web_model_mismatch");
     }
-    if (original || expectedHref) await verifyDispatchAccount(false, href, deadline);
+    if (original || expectedLocation) await verifyDispatchAccount(false, location, deadline);
   } finally {
     const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + pickerDismissalGrace, restorationDeadline);
     dismissed = await closePicker(closeDeadline);
   }
-  if (!dismissed) return { href };
+  if (!dismissed) return { location };
   const ids = new Set(listed.map(mode => mode.id));
   if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
     throw new Error("web_model_mismatch");
   }
-  return { href, picker: { id, listed, levels } };
+  return { location, picker: { id, listed, levels } };
 }
 
 function selectedLevel(picker) {
@@ -396,10 +404,15 @@ async function clickPickerOption(option, restoring, levelTarget) {
     const label = item => (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim();
     return { ...state, level: selected.length === 1 ? label(selected[0]) : undefined, target: label(node) };
   });
-  const expectedHref = restoring ? null : savedHref;
-  checkAddress(current.href, !restoring, expectedHref);
+  if (restoring && replyChatIds.has(tab)) {
+    observeReplyAddress(tab, tab.url(), false);
+    observeReplyAddress(tab, current.href, true);
+  } else {
+    const expectedHref = restoring ? null : savedHref;
+    checkAddress(current.href, !restoring, expectedHref);
+    checkAddress(tab.url(), !restoring, expectedHref);
+  }
   checkLabel(current.account);
-  checkAddress(tab.url(), !restoring, expectedHref);
   const expectedMode = restoring?.mode ?? (levelTarget === undefined ? undefined : wanted.id);
   if ((expectedMode !== undefined && current.mode !== expectedMode) ||
       (levelTarget !== undefined && current.target !== levelTarget) ||
@@ -462,7 +475,7 @@ function listsMode(picker, wanted) {
 async function verifyWebModel(deadline = actionDeadline) {
   let picker;
   try {
-    picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined, undefined, deadline);
+    picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined, { deadline });
   } catch (error) {
     checkGooglePage(tab.url());
     if (isIdentityFailure(error)) throw error;
@@ -527,16 +540,17 @@ function putBack() {
 
 async function restorePreferences() {
   if (!cancelled) actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
+  const restoreTab = !continuation && sentAt !== undefined ? tab : undefined;
   try {
     for (const pending of [restore, savedPreference]) {
       if (!pending) continue;
       await verifyAccount(false, null);
-      let picker = await readPicker(id => pending.level?.mode === id);
+      let picker = await readPicker(id => pending.level?.mode === id, { restoreTab });
       if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
         await chooseLevel(pending.level.original, { mode: picker.id, level: pending.level });
         if (!pending.mode) continue;
         await verifyAccount(false, null);
-        picker = await readPicker();
+        picker = await readPicker(undefined, { restoreTab });
       }
       if (pending.mode) {
         if (picker.id === pending.mode.selected) {
@@ -701,7 +715,7 @@ async function openSavedChat() {
   tab = await openTab(savedHref);
   navigations++;
   await verifyAccount(false);
-  const opened = await readPicker(() => true, original);
+  const opened = await readPicker(() => true, { original });
   canResume &&= opened.levels !== undefined;
 }
 
