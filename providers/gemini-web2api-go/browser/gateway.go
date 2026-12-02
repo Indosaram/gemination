@@ -149,8 +149,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	if reply.models != nil {
 		g.rememberWebModels(reply.models)
 	}
-	text, calls, valid := request.tools.parseReply(reply.text)
-	if valid && len(calls) == 0 && geminiErrorReplies[strings.TrimSpace(text)] {
+	if geminiErrorReplies[strings.TrimSpace(reply.text)] {
 		g.errorReplies++
 		g.lastErrorReply = g.now()
 		// A prompt the driver already resent may not be sent a third time.
@@ -169,6 +168,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	// Gemini answered, so earlier error turns are no longer consecutive.
 	g.errorReplies = 0
+	text, calls, valid := request.tools.parseReply(reply.text)
 	if !valid {
 		refuseRetry(w, 0)
 		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})

@@ -122,6 +122,36 @@ func TestGeminiErrorSentenceIsARetryableUpstreamError(t *testing.T) {
 	}
 }
 
+func TestRequiredToolsDoNotHideGeminiErrorReplies(t *testing.T) {
+	tests := []struct {
+		name, choice, sentence string
+	}{
+		{"required", `"required"`, geminiErrorSentences[0]},
+		{"named", `{"type":"function","function":{"name":"lookup"}}`, geminiErrorSentences[1]},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(errorReplyRetryDelayEnv, "0s")
+			clock := newTestClock()
+			g := launchTestGateway(t, driverPlan{Reply: test.sentence + "\n"}, clock.now)
+			input := strings.TrimSuffix(toolChat(lookupDefinition, "Use the lookup tool."), "}") + `,"tool_choice":` + test.choice + `}`
+
+			response, body := g.chat(t, input)
+			assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+			assertRetryHeaders(t, response, "", "")
+			response, body = g.chat(t, input)
+			assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+			assertRetryHeaders(t, response, "", "false")
+			response, body = g.chat(t, input)
+			assertAPIError(t, response, body, http.StatusTooManyRequests, "gemini_error_cooldown")
+			assertRetryHeaders(t, response, "900", "false")
+			if runs := g.runs(t); runs != 2 {
+				t.Fatalf("3 requests ran the driver %d times, want 2", runs)
+			}
+		})
+	}
+}
+
 func TestChatSendsTheSamePromptAgainAfterAGeminiErrorSentence(t *testing.T) {
 	clock := newTestClock()
 	g := launchTestGateway(t, driverPlan{Reply: geminiErrorSentences[1]}, clock.now)
