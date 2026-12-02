@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -364,6 +365,28 @@ func TestGoogleSorryPageStopsEverySlotOnTheMachine(t *testing.T) {
 	if runs, err := os.ReadFile(g.scriptPath + ".runs"); err != nil || string(runs) != "run "+testProfile+"\nrun "+otherProfile+"\n" {
 		t.Fatalf("driver runs = %q, error = %v", runs, err)
 	}
+}
+
+func TestResendBlockedBySharedCooldownKeepsTheDeadline(t *testing.T) {
+	clock := newTestClock()
+	record := googleCooldownRecord{Until: clock.now().Add(15 * time.Minute), Code: "google_sorry"}
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := writeGoogleCooldown(googleCooldownPath(os.Getenv("XDG_STATE_HOME")), record); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(gate.Close)
+	// The driver sees the new record and refuses the resend. It did not see a new Google page.
+	g := launchTestGateway(t, driverPlan{GateURL: gate.URL, ExitCode: driverNetworkCooldownExit}, clock.now)
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+	assertRetryHeaders(t, response, "900", "false")
+	clock.advance(15 * time.Minute)
+	g.replan(t, driverPlan{Reply: "An answer."})
+	response, body = g.chat(t, validChat)
+	readCompletion(t, response, body)
 }
 
 func TestAnUnreadableGoogleCooldownRecordStopsSending(t *testing.T) {

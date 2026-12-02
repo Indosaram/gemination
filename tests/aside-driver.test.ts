@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Script } from "node:vm";
 import { makeMockCli } from "./helpers/mock-cli.ts";
 
@@ -756,7 +756,7 @@ async function makeMockAside(dir: string, handleRepl: string): Promise<string> {
 
 async function runDriver(aside: string, prompt: string, allowResend = true, options: Record<string, unknown> = {}) {
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/aside-driver.ts")], {
-    stdin: new Blob([JSON.stringify({ prompt, allowResend, ...options })]), stdout: "pipe", stderr: "pipe",
+    stdin: new Blob([JSON.stringify({ prompt, allowResend, cooldownPath: join(dirname(aside), "network"), ...options })]), stdout: "pipe", stderr: "pipe",
     env: { ...process.env, GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email, GEMINATION_PROVIDER_ADMIN_TOKEN: "private-fixture", API_KEY: "private-fixture" },
   });
   const [raw, error, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -808,6 +808,34 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2 });
     expect(result.error).toBe("navigations=2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { scenario: "a shared cooldown starts", record: '{"until":"2099-12-31T23:59:59.123456789Z","code":"google_sorry"}', blocked: true },
+  { scenario: "the shared record is unreadable", record: "{", blocked: true },
+  { scenario: "the shared cooldown expires", record: '{"until":"2001-01-01T00:00:00Z","code":"google_sorry"}', blocked: false },
+])("checks whether a resend is allowed when $scenario as the first chat stalls", async ({ record, blocked }) => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  const cooldownPath = join(dir, "network");
+  try {
+    const aside = await makeMockAside(dir, `async (code, profile, call) => {
+      const text = value => ({ content: [{ type: "text", text: value }] });
+      if (call === 1) {
+        await Bun.write(${JSON.stringify(cooldownPath)}, ${JSON.stringify(record)});
+        return text("GEMINATION_RESEND/1");
+      }
+      if (call === 3) return text('GEMINATION_REPLY/1 {"text":"answer from tab-2"}');
+      return text("");
+    }`);
+    const result = await runDriver(aside, "fixture", true, { cooldownPath });
+    if (blocked) {
+      expect(result).toEqual({ raw: "", error: "navigations=1\ngoogle_sorry_cooldown", code: 76 });
+    } else {
+      expect(result).toEqual({ raw: '{"text":"answer from tab-2","sends":2}', error: "navigations=2", code: 0 });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

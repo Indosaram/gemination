@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -11,6 +12,7 @@ const webMode = { id: z.string().regex(/^[a-f0-9]{16}$/), label: z.string().min(
 const requestSchema = z.object({
   prompt: z.string().min(1),
   allowResend: z.boolean(),
+  cooldownPath: z.string().min(1),
   webModel: z.object({ ...webMode, thinking: z.string().min(1).optional() }).strict().optional(),
   listModels: z.boolean().optional(),
 });
@@ -33,6 +35,8 @@ const driverTimeout = 115_000;
 const timeoutExit = 124;
 // Exit status when Google showed its unusual-traffic page; the gateway stops the account for a cooldown.
 const sorryExit = 75;
+// Exit status when another gateway's shared cooldown blocks a resend.
+const networkCooldownExit = 76;
 // Exit status when the page could not check the requested web model and sent nothing.
 const modelMismatchExit = 65;
 const exitCodes: Record<string, number> = { browser_timeout: timeoutExit, google_sorry: sorryExit, web_model_mismatch: modelMismatchExit };
@@ -43,9 +47,22 @@ class BrowserDriverError extends Error {
   }
 }
 
+// Go owns the record and the HTTP retry deadline. Read the record again
+// before a second chat because another gateway may have written it meanwhile.
+async function sharedCooldownActive(path: string): Promise<boolean> {
+  try {
+    const { until } = z.object({ until: z.iso.datetime({ offset: true }) }).parse(JSON.parse(await readFile(path, "utf8")));
+    const expiry = Date.parse(until);
+    return !Number.isFinite(expiry) || expiry > Date.now();
+  } catch (error) {
+    // An absent record permits the resend. An unreadable record stops it.
+    return !(error instanceof Error && "code" in error && error.code === "ENOENT");
+  }
+}
+
 async function runDriver(): Promise<void> {
   const target = asideBinding.parse(process.env);
-  const { prompt, allowResend, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
+  const { prompt, allowResend, cooldownPath, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
   const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, webModel, listModels });
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
 
@@ -96,6 +113,7 @@ async function runDriver(): Promise<void> {
     let sends = 1;
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
     if (lines.includes(resendFrame)) {
+      if (await sharedCooldownActive(cooldownPath)) throw new BrowserDriverError("google_sorry_cooldown", networkCooldownExit);
       await submit("");
       sends++;
       lines = await repl("await gemination.finish();");

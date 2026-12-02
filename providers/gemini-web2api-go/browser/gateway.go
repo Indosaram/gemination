@@ -130,10 +130,11 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	g.webModelsMu.Lock()
 	listModels := len(g.webModels) == 0
 	g.webModelsMu.Unlock()
-	reply, err := g.driver.run(ctx, driverInput{Prompt: request.prompt, AllowResend: g.errorReplies == 0, WebModel: choice, ListModels: listModels})
-	if errors.Is(err, errDriverSorry) {
-		refuseRetry(w, g.recordGoogleSorry())
-		writeAPIError(w, googleSorryCooldown)
+	reply, err := g.driver.run(ctx, driverInput{
+		Prompt: request.prompt, AllowResend: g.errorReplies == 0, CooldownPath: g.sorryPath,
+		WebModel: choice, ListModels: listModels,
+	})
+	if g.refuseAfterBrowserCooldown(w, err) {
 		return
 	}
 	if errors.Is(err, errDriverModelMismatch) {

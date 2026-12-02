@@ -27,6 +27,8 @@ const (
 	// driverSorryExit is the driver's exit status when Google showed its
 	// unusual-traffic page instead of Gemini.
 	driverSorryExit = 75
+	// driverNetworkCooldownExit refuses a resend under an existing cooldown.
+	driverNetworkCooldownExit = 76
 	// driverModelMismatchExit is the driver's exit status when the page could
 	// not check the requested web mode and sent nothing.
 	driverModelMismatchExit = 65
@@ -80,11 +82,12 @@ func driverFromEnv() (browserDriver, error) {
 }
 
 var (
-	errDriverOutputLimit   = errors.New("browser driver output exceeded its limit")
-	errDriverReply         = errors.New("invalid browser driver reply")
-	errDriverTimeout       = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
-	errDriverSorry         = errors.New("google showed its unusual-traffic page")
-	errDriverModelMismatch = errors.New("the browser could not check the requested web model")
+	errDriverOutputLimit     = errors.New("browser driver output exceeded its limit")
+	errDriverReply           = errors.New("invalid browser driver reply")
+	errDriverTimeout         = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
+	errDriverNetworkCooldown = errors.New("browser resend blocked by network cooldown")
+	errDriverSorry           = errors.New("google showed its unusual-traffic page")
+	errDriverModelMismatch   = errors.New("the browser could not check the requested web model")
 )
 
 // webMode is a Gemini web mode as the account's model picker lists it. Thinking
@@ -135,10 +138,11 @@ type driverReply struct {
 // WebModel is the mode to check before sending; without it the page sends with
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
-	Prompt      string         `json:"prompt"`
-	AllowResend bool           `json:"allowResend"`
-	WebModel    *webModeChoice `json:"webModel,omitempty"`
-	ListModels  bool           `json:"listModels,omitempty"`
+	Prompt       string         `json:"prompt"`
+	AllowResend  bool           `json:"allowResend"`
+	CooldownPath string         `json:"cooldownPath"`
+	WebModel     *webModeChoice `json:"webModel,omitempty"`
+	ListModels   bool           `json:"listModels,omitempty"`
 }
 
 // run sends one request through the browser driver.
@@ -171,6 +175,8 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 		return driverReply{}, errDriverTimeout
 	case errors.As(err, &exit) && exit.ExitCode() == driverSorryExit:
 		return driverReply{}, errDriverSorry
+	case errors.As(err, &exit) && exit.ExitCode() == driverNetworkCooldownExit:
+		return driverReply{}, errDriverNetworkCooldown
 	case errors.As(err, &exit) && exit.ExitCode() == driverModelMismatchExit:
 		return driverReply{}, errDriverModelMismatch
 	case err != nil:

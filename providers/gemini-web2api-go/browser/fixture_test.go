@@ -81,12 +81,16 @@ func runDriverFixture() int {
 		return 1
 	}
 	var input struct {
-		Prompt      string         `json:"prompt"`
-		AllowResend *bool          `json:"allowResend"`
-		WebModel    *webModeChoice `json:"webModel"`
-		ListModels  bool           `json:"listModels"`
+		Prompt       string         `json:"prompt"`
+		AllowResend  *bool          `json:"allowResend"`
+		CooldownPath string         `json:"cooldownPath"`
+		WebModel     *webModeChoice `json:"webModel"`
+		ListModels   bool           `json:"listModels"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil || strings.TrimSpace(input.Prompt) == "" || input.AllowResend == nil {
+		return 1
+	}
+	if input.CooldownPath != googleCooldownPath(os.Getenv("XDG_STATE_HOME")) {
 		return 1
 	}
 	resends, err := os.OpenFile(scriptPath+".allow-resend", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
