@@ -863,11 +863,14 @@ test("passes the requested web model to the page and reports the modes its picke
           data = JSON.parse(code.split("\\n", 1)[0].slice("const request = ".length, -1));
           return text("");
         }
-        return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: [{ id: "2222222222222222", label: "Neon" }] }));
+        return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: ${JSON.stringify([hydrogen, { ...neon, thinking: ["Low", "High"] }])} }));
       };
     })()`);
-    const result = await runDriver(aside, "fixture", true, { webModel: neon, listModels: true });
-    expect(result).toEqual({ raw: JSON.stringify({ text: JSON.stringify([neon, true]), sends: 1, models: [neon] }), error: "navigations=1", code: 0 });
+    const result = await runDriver(aside, "fixture", true, { webModel: { ...neon, thinking: "High" }, listModels: true });
+    expect(result).toEqual({
+      raw: JSON.stringify({ text: JSON.stringify([{ ...neon, thinking: "High" }, true]), sends: 1, models: [hydrogen, { ...neon, thinking: ["Low", "High"] }] }),
+      error: "navigations=1", code: 0,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -887,6 +890,9 @@ test.each([
   { scenario: "a web model without a mode ID", options: { webModel: { label: "Neon" } } },
   { scenario: "a mode ID that is not one", options: { webModel: { id: "2222", label: "Neon" } } },
   { scenario: "a web model without a label", options: { webModel: { id: neon.id, label: "" } } },
+  { scenario: "a blank thinking level", options: { webModel: { ...neon, thinking: "" } } },
+  { scenario: "a list of thinking levels", options: { webModel: { ...neon, thinking: ["High"] } } },
+  { scenario: "an unknown web model field", options: { webModel: { ...neon, level: "High" } } },
 ])("refuses $scenario before starting Aside", async ({ options }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
@@ -897,11 +903,16 @@ test.each([
   }
 });
 
-test("refuses a listed mode the reply frame does not describe", async () => {
+test.each([
+  { scenario: "a mode ID that is not one", models: [{ id: "zz", label: "Neon" }] },
+  { scenario: "a blank thinking level", models: [{ ...neon, thinking: ["Low", ""] }] },
+  { scenario: "a single thinking level", models: [{ ...neon, thinking: "Low" }] },
+  { scenario: "an unknown mode field", models: [{ ...neon, selected: "Low" }] },
+])("refuses a listed mode the reply frame does not describe for $scenario", async ({ models }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
-    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text",
-      text: call ? 'GEMINATION_REPLY/1 {"text":"answer","models":[{"id":"zz","label":"Neon"}]}' : "" }] })`);
+    const frame = "GEMINATION_REPLY/1 " + JSON.stringify({ text: "answer", models });
+    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text", text: call ? ${JSON.stringify(frame)} : "" }] })`);
     expect(await runDriver(aside, "fixture", true, { listModels: true })).toEqual({ raw: "", error: "navigations=1\nbrowser_driver_failed", code: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });

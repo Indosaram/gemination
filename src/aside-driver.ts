@@ -5,15 +5,19 @@ import { z } from "zod";
 import { version } from "../package.json";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 
-// A Gemini web mode as the account's model picker lists it.
-const webModel = z.object({ id: z.string().regex(/^[a-f0-9]{16}$/), label: z.string().min(1) }).strict();
+// A Gemini web mode as the account's model picker lists it. A request may name
+// one of its thinking levels; a reply lists the levels of the mode it checked.
+const webMode = { id: z.string().regex(/^[a-f0-9]{16}$/), label: z.string().min(1) };
 const requestSchema = z.object({
   prompt: z.string().min(1),
   allowResend: z.boolean(),
-  webModel: webModel.optional(),
+  webModel: z.object({ ...webMode, thinking: z.string().min(1).optional() }).strict().optional(),
   listModels: z.boolean().optional(),
 });
-const replySchema = z.object({ text: z.string().min(1), models: z.array(webModel).min(1).optional() });
+const replySchema = z.object({
+  text: z.string().min(1),
+  models: z.array(z.object({ ...webMode, thinking: z.array(z.string().min(1)).optional() }).strict()).min(1).optional(),
+});
 const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
   isError: z.boolean().optional(),
