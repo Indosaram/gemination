@@ -115,7 +115,9 @@ function isTimeout(error) {
 // instead of a generic failure.
 async function beforeDeadline(run) {
   try {
-    return await run(Math.max(1, replyDeadline - Date.now()));
+    const remaining = replyDeadline - Date.now();
+    if (remaining <= 0) throw new Error("browser_timeout");
+    return await run(remaining);
   } catch (error) {
     if (isTimeout(error)) {
       checkGooglePage(tab.url());
@@ -369,7 +371,7 @@ globalThis.gemination = {
       }
       sentHref = tab.url();
       checkAddress(sentHref, true);
-      await editor.press("Enter");
+      await beforeDeadline(timeout => editor.press("Enter", { timeout }));
       sentAt = Date.now();
     } catch (error) {
       let failure = error;

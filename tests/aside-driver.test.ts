@@ -390,10 +390,11 @@ test.each([
 // sets it as the second chat opens.
 type LateProgress = "chat ID" | "response element";
 
-function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen }: {
+function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, firstFillAt = 0, pressDelay = 0 }: {
   allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
   progressOnOpen?: LateProgress;
+  firstFillAt?: number; pressDelay?: number;
 }) {
   let now = 0;
   let lateProgress: LateProgress | undefined;
@@ -440,8 +441,17 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         }),
         getByRole: () => ({
           waitFor: () => {},
-          fill: () => {},
-          press: () => { sent = true; presses.push(id); now = Math.max(now, sendAt); pressTimes.push(now); },
+          fill: () => { if (id === "tab-1") now = firstFillAt; },
+          press: (_key: string, options?: { timeout: number }) => {
+            if (options && pressDelay > options.timeout) {
+              now += options.timeout;
+              throw new Error(`locator.press: timed out after ${options.timeout}ms`);
+            }
+            sent = true;
+            presses.push(id);
+            now = Math.max(now + pressDelay, sendAt);
+            pressTimes.push(now);
+          },
         }),
       };
     },
@@ -449,6 +459,17 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   };
   return { state, opened, closed, frames, presses, pressTimes, timeouts, startFirst: (progress: LateProgress) => { lateProgress = progress; } };
 }
+
+test.each([
+  { scenario: "prompt fill reaches the deadline", firstFillAt: 110_000, pressDelay: 0 },
+  { scenario: "prompt fill passes the deadline", firstFillAt: 110_001, pressDelay: 0 },
+  { scenario: "the editor still needs more time to press Enter", firstFillAt: 109_500, pressDelay: 501 },
+])("reports browser_timeout without a first send when $scenario", async ({ firstFillAt, pressDelay }) => {
+  const page = resendPage({ firstFillAt, pressDelay });
+  await pageScript.runInNewContext(page.state);
+  await expect(page.state.gemination!.submit()).rejects.toThrow("browser_timeout");
+  expect({ sends: page.presses, closed: page.closed }).toEqual({ sends: [], closed: ["tab-1"] });
+});
 
 test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s after sending it", async () => {
   const page = resendPage({ answers: [undefined, "answer from tab-2"] });
