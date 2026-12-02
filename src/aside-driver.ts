@@ -5,7 +5,7 @@ import { z } from "zod";
 import { version } from "../package.json";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 
-const requestSchema = z.object({ prompt: z.string().min(1) });
+const requestSchema = z.object({ prompt: z.string().min(1), allowResend: z.boolean() });
 const replySchema = z.object({ text: z.string().min(1) });
 const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
@@ -32,8 +32,8 @@ class BrowserDriverError extends Error {
 
 async function runDriver(): Promise<void> {
   const target = asideBinding.parse(process.env);
-  const { prompt } = requestSchema.parse(await Bun.stdin.json());
-  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt });
+  const { prompt, allowResend } = requestSchema.parse(await Bun.stdin.json());
+  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend });
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
 
   const stop = new AbortController();
@@ -80,15 +80,17 @@ async function runDriver(): Promise<void> {
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
     await submit("const request = " + input + ";\n" + pageProgram + "\n");
     let lines = await repl("await gemination.finish();");
-    // The page asks for a resend in a new chat when Gemini never started replying, and bounds the attempts.
-    while (lines.includes(resendFrame)) {
+    let sends = 1;
+    // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
+    if (lines.includes(resendFrame)) {
       await submit("");
+      sends++;
       lines = await repl("await gemination.finish();");
     }
     const replies = lines.filter(line => line.startsWith(replyPrefix));
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
-    process.stdout.write(JSON.stringify(reply));
+    process.stdout.write(JSON.stringify({ text: reply.text, sends }));
   } catch (error) {
     if (timedOut) throw new BrowserDriverError("browser_timeout", timeoutExit);
     throw error;

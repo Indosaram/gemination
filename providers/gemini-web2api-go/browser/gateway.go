@@ -126,7 +126,9 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
 	defer cancel()
-	text, err := g.driver.run(ctx, request.prompt)
+	// A request sent again after an error turn may not be resent in a new chat,
+	// so with the default limit one client request reaches Gemini at most twice.
+	reply, err := g.driver.run(ctx, request.prompt, g.errorReplies == 0)
 	if errors.Is(err, errDriverSorry) {
 		refuseRetry(w, g.recordGoogleSorry())
 		writeAPIError(w, googleSorryCooldown)
@@ -137,14 +139,19 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, browserError(err))
 		return
 	}
-	text, calls, valid := request.tools.parseReply(text)
+	text, calls, valid := request.tools.parseReply(reply.text)
 	if valid && len(calls) == 0 && geminiErrorReplies[strings.TrimSpace(text)] {
 		g.errorReplies++
 		g.lastErrorReply = g.now()
+		// A prompt the driver already resent may not be sent a third time.
+		final := reply.sends > 1
 		// Only the first error turns may be sent again; the last one starts the cooldown.
 		if g.errorReplies >= g.policy.limit {
 			g.errorReplies = 0
 			g.errorCooldownUntil = g.lastErrorReply.Add(g.policy.cooldown)
+			final = true
+		}
+		if final {
 			refuseRetry(w, 0)
 		}
 		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})

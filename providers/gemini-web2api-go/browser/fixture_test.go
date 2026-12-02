@@ -39,6 +39,8 @@ type driverPlan struct {
 	GateURL  string
 	Overflow bool
 	ExitCode int
+	// Sends is the number of sends the driver reports; 0 means 1.
+	Sends int
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([^"]+)"`)
@@ -77,9 +79,17 @@ func runDriverFixture() int {
 		return 1
 	}
 	var input struct {
-		Prompt string `json:"prompt"`
+		Prompt      string `json:"prompt"`
+		AllowResend *bool  `json:"allowResend"`
 	}
-	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil || strings.TrimSpace(input.Prompt) == "" {
+	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil || strings.TrimSpace(input.Prompt) == "" || input.AllowResend == nil {
+		return 1
+	}
+	resends, err := os.OpenFile(scriptPath+".allow-resend", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return 1
+	}
+	if _, err := fmt.Fprintln(resends, *input.AllowResend); err != nil || resends.Close() != nil {
 		return 1
 	}
 	if err := os.WriteFile(scriptPath+".prompt", []byte(input.Prompt), 0o600); err != nil {
@@ -117,7 +127,7 @@ func runDriverFixture() int {
 	if match := promptNonce.FindStringSubmatch(input.Prompt); match != nil {
 		plan.Reply = strings.ReplaceAll(plan.Reply, "{{NONCE}}", match[1])
 	}
-	if json.NewEncoder(os.Stdout).Encode(map[string]string{"text": plan.Reply}) != nil {
+	if json.NewEncoder(os.Stdout).Encode(map[string]any{"text": plan.Reply, "sends": max(plan.Sends, 1)}) != nil {
 		return 1
 	}
 	return 0
@@ -263,6 +273,16 @@ func (g testGateway) runs(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return strings.Count(string(data), "\n")
+}
+
+// allowResend lists the allowResend value of each driver run, one per line.
+func (g testGateway) allowResend(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(g.scriptPath + ".allow-resend")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 // replan makes later driver runs follow plan.

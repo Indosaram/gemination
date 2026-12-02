@@ -79,6 +79,8 @@ func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
 		plan driverPlan
 	}{
 		{"malformed driver output", driverPlan{RawReply: privateReply}},
+		{"driver output with three sends", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":3}`}},
+		{"driver output without sends", driverPlan{RawReply: `{"text":"` + privateReply + `"}`}},
 		{"oversized driver output", driverPlan{Overflow: true}},
 	}
 	for _, test := range tests {

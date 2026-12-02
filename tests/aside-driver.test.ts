@@ -79,16 +79,17 @@ test("stops without sending when Google shows its unusual-traffic page instead o
 });
 
 test.each([
-  { stage: "in the reply start window", sentAt: 0 },
-  // Too little budget remains for a resend, so the page waits with beforeDeadline.
+  { stage: "at the resend decision", sentAt: 0 },
+  // Too little budget remains for a resend decision, so the page waits with beforeDeadline.
   { stage: "for the rest of the reply", sentAt: 50_000 },
 ])("reports google_sorry when the chat turns into Google's unusual-traffic page while waiting $stage", async ({ sentAt }) => {
   let now = 0;
   let closed = 0;
+  let waits = 0;
   const browserState: PageState = {
     URL,
     Date: { now: () => now },
-    request: { email, prompt: "fixture" },
+    request: { email, prompt: "fixture", allowResend: true },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
@@ -98,6 +99,7 @@ test.each([
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (sent && selector.includes("copy-button")) {
+              waits++;
               throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
             }
           },
@@ -111,44 +113,8 @@ test.each([
   };
 
   await expect(runPage(browserState)).rejects.toThrow("google_sorry");
-  expect(closed).toBe(1);
-});
-
-test("reports a reply that starts but does not finish in time as browser_timeout", async () => {
-  let closed = 0;
-  const timeouts: number[] = [];
-  const browserState: PageState = {
-    URL,
-    request: { email, prompt: "fixture" },
-    googleAccounts: { list: () => [{ email, accountId: 1 }] },
-    snapshot: () => ({ tree: "", diff: "" }),
-    openTab: (url: string) => {
-      let sent = false;
-      return {
-        url: () => url,
-        locator: (selector: string) => ({
-          waitFor: ({ timeout }: { timeout: number }) => {
-            if (!selector.includes("copy-button")) return;
-            timeouts.push(timeout);
-            // The message Aside's locator.waitFor raises when it times out.
-            throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
-          },
-          // Once sent, the reply has started, so the page waits for it instead of resending.
-          count: () => Number(sent && selector === "model-response"),
-          getAttribute: () => "Google Account: Example (" + email + ")",
-        }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
-      };
-    },
-    closeTab: () => { closed++; },
-  };
-
-  await expect(runPage(browserState)).rejects.toThrow("browser_timeout");
-  expect(closed).toBe(1);
-  expect(timeouts).toHaveLength(2);
-  expect(timeouts[0]).toBe(25_000);
-  expect(timeouts[1]).toBeGreaterThan(0);
-  expect(timeouts[1]).toBeLessThanOrEqual(110_000);
+  // The page stops at the first wait that ends on Google's page.
+  expect({ closed, waits }).toEqual({ closed: 1, waits: 1 });
 });
 
 test.each(["waitFor", "getAttribute"])("reports a final account %s past the reply deadline as browser_timeout", async step => {
@@ -380,92 +346,111 @@ test.each([
   expect(output).toEqual([]);
 });
 
-test("resends once in a new chat when Gemini never starts replying", async () => {
+// A Gemini page for the resend decision. Each chat answers with its entry in
+// answers or never shows a reply. Time moves only when the page sends, when a
+// reply wait times out (by its timeout plus overrun) and when resendOpenAt
+// sets it as the second chat opens.
+function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt }: {
+  allowResend?: boolean; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
+  answers?: (string | undefined)[]; resendOpenAt?: number;
+}) {
+  let now = 0;
   const opened: string[] = [];
   const closed: string[] = [];
-  const output: string[] = [];
-  const browserState: PageState = {
-    URL,
-    request: { email, prompt: "fixture" },
-    console: { log: (line: string) => output.push(line) },
-    googleAccounts: { list: () => [{ email, accountId: 1 }] },
-    snapshot: () => ({ tree: "", diff: "" }),
-    openTab: (url: string) => {
-      const id = "tab-" + (opened.length + 1);
-      let sent = false;
-      opened.push(id);
-      return {
-        id,
-        url: () => url,
-        locator: (selector: string) => ({
-          waitFor: ({ timeout }: { timeout: number }) => {
-            // The first chat never shows a reply; the second answers at once.
-            if (id === "tab-1" && selector.includes("copy-button")) {
-              throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
-            }
-          },
-          count: () => Number(sent && id !== "tab-1" && (selector === "model-response" || selector.endsWith(".markdown"))),
-          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: "answer from " + id }) }),
-          getAttribute: () => "Google Account: Example (" + email + ")",
-        }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
-      };
-    },
-    closeTab: (tab: { id: string }) => { closed.push(tab.id); },
-  };
-
-  await pageScript.runInNewContext(browserState);
-  await browserState.gemination!.submit();
-  await browserState.gemination!.finish();
-  const frames = () => output.filter(line => line.startsWith("GEMINATION_"));
-  expect({ frames: frames(), opened, closed }).toEqual({ frames: ["GEMINATION_RESEND/1"], opened: ["tab-1"], closed: [] });
-
-  output.length = 0;
-  await browserState.gemination!.submit();
-  await browserState.gemination!.finish();
-  expect(frames()).toEqual(['GEMINATION_REPLY/1 {"text":"answer from tab-2"}']);
-  expect({ opened, closed }).toEqual({ opened: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"] });
-});
-
-test("stops resending after the third attempt and reports browser_timeout", async () => {
-  let opened = 0;
-  let closed = 0;
   const frames: string[] = [];
-  const browserState: PageState = {
+  const presses: string[] = [];
+  const timeouts: number[] = [];
+  const state: PageState = {
     URL,
-    request: { email, prompt: "fixture" },
+    Date: { now: () => now },
+    request: { email, prompt: "fixture", allowResend },
     console: { log: (line: string) => { if (line.startsWith("GEMINATION_")) frames.push(line); } },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
-      opened++;
+      const id = "tab-" + (opened.length + 1);
+      const answer = answers[opened.length];
+      opened.push(id);
+      if (id === "tab-2" && resendOpenAt !== undefined) now = resendOpenAt;
+      let sent = false;
       return {
-        url: () => url,
+        id,
+        url: () => sent && chatId ? url + "/c" + id : url,
         locator: (selector: string) => ({
-          // No chat ever starts replying.
           waitFor: ({ timeout }: { timeout: number }) => {
-            if (selector === "model-response" || selector.includes("copy-button")) {
-              throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
-            }
+            if (!selector.includes("copy-button") || answer !== undefined) return;
+            timeouts.push(timeout);
+            now += timeout + overrun;
+            throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
           },
-          count: () => 0,
-          evaluate: () => ({}),
+          count: () => Number(sent && (answer !== undefined
+            ? selector === "model-response" || selector.endsWith(".markdown")
+            : response && selector === "model-response")),
+          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => {} }),
+        getByRole: () => ({
+          waitFor: () => {},
+          fill: () => {},
+          press: () => { sent = true; presses.push(id); now = Math.max(now, sendAt); },
+        }),
       };
     },
-    closeTab: () => { closed++; },
+    closeTab: (tab: { id: string }) => { closed.push(tab.id); },
   };
+  return { state, opened, closed, frames, presses, timeouts };
+}
 
-  await pageScript.runInNewContext(browserState);
-  for (let resend = 0; resend < 2; resend++) {
-    await browserState.gemination!.submit();
-    await browserState.gemination!.finish();
-  }
-  await browserState.gemination!.submit();
-  await expect(browserState.gemination!.finish()).rejects.toThrow("browser_timeout");
-  expect({ frames, opened, closed }).toEqual({ frames: ["GEMINATION_RESEND/1", "GEMINATION_RESEND/1"], opened: 3, closed: 3 });
+test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s after sending it", async () => {
+  const page = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect({ frames: page.frames, opened: page.opened, closed: page.closed, timeouts: page.timeouts })
+    .toEqual({ frames: ["GEMINATION_RESEND/1"], opened: ["tab-1"], closed: [], timeouts: [40_000] });
+
+  page.frames.length = 0;
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect(page.frames).toEqual(['GEMINATION_REPLY/1 {"text":"answer from tab-2"}']);
+  expect({ opened: page.opened, closed: page.closed, presses: page.presses })
+    .toEqual({ opened: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"] });
+});
+
+test.each([
+  { scenario: "the chat has an ID", options: { chatId: true }, timeouts: [40_000, 70_000] },
+  { scenario: "the chat shows a response", options: { response: true }, timeouts: [40_000, 70_000] },
+  { scenario: "the request allows no resend", options: { allowResend: false }, timeouts: [110_000] },
+  // The decision would come 40 s before the reply deadline, too late for a resend to answer.
+  { scenario: "the prompt was sent too late for a resend", options: { sendAt: 30_000 }, timeouts: [80_000] },
+  { scenario: "the decision comes too late for a resend", options: { overrun: 30_000 }, timeouts: [40_000, 40_000] },
+])("keeps waiting in the first chat when $scenario", async ({ options, timeouts }) => {
+  const page = resendPage(options);
+  await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
+  expect({ frames: page.frames, opened: page.opened, closed: page.closed, timeouts: page.timeouts })
+    .toEqual({ frames: [], opened: ["tab-1"], closed: ["tab-1"], timeouts: [...timeouts] });
+});
+
+test("sends the prompt at most twice and reports browser_timeout when the second chat does not answer either", async () => {
+  const page = resendPage({});
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  await page.state.gemination!.submit();
+  await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
+  expect({ frames: page.frames, closed: page.closed, presses: page.presses, timeouts: page.timeouts }).toEqual({
+    frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"], timeouts: [40_000, 70_000],
+  });
+});
+
+test("does not send the prompt again when less than 30 s remain before the reply deadline", async () => {
+  const page = resendPage({ resendOpenAt: 85_000 });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  await expect(page.state.gemination!.submit()).rejects.toThrow("browser_timeout");
+  expect({ frames: page.frames, closed: page.closed, presses: page.presses })
+    .toEqual({ frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1"] });
 });
 
 // A stand-in for `aside mcp`: an MCP stdio server whose repl tool answers each
@@ -493,16 +478,16 @@ async function makeMockAside(dir: string, handleRepl: string): Promise<string> {
   return makeMockCli(dir, "aside", await output!.text());
 }
 
-async function runDriver(aside: string, prompt: string) {
+async function runDriver(aside: string, prompt: string, allowResend = true) {
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/aside-driver.ts")], {
-    stdin: new Blob([JSON.stringify({ prompt })]), stdout: "pipe", stderr: "pipe",
+    stdin: new Blob([JSON.stringify({ prompt, allowResend })]), stdout: "pipe", stderr: "pipe",
     env: { ...process.env, GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email, GEMINATION_PROVIDER_ADMIN_TOKEN: "private-fixture", API_KEY: "private-fixture" },
   });
   const [raw, error, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { raw, error: error.trim(), code };
 }
 
-test("writes only the verified return frame and sends quoted prompt data over stdin", async () => {
+test.each([true, false])("writes only the verified return frame and sends quoted prompt data over stdin (allowResend %p)", async allowResend => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   const prompt = 'Here are quotes, Unicode and a newline: "안녕"\n$HOME';
   try {
@@ -518,14 +503,14 @@ test("writes only the verified return frame and sends quoted prompt data over st
           return text("");
         }
         if (call === 1 && code === "await gemination.finish();") {
-          return text("driver-log\\nGEMINATION_REPLY/1 " + JSON.stringify({ text: data.email + "\\n" + data.prompt }) + "\\ncleanup");
+          return text("driver-log\\nGEMINATION_REPLY/1 " + JSON.stringify({ text: data.email + "\\n" + data.prompt + "\\n" + data.allowResend }) + "\\ncleanup");
         }
         return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
       };
     })()`);
-    const result = await runDriver(aside, prompt);
+    const result = await runDriver(aside, prompt, allowResend);
     expect(result.code).toBe(0);
-    expect(JSON.parse(result.raw)).toEqual({ text: email + "\n" + prompt });
+    expect(JSON.parse(result.raw)).toEqual({ text: email + "\n" + prompt + "\n" + allowResend, sends: 1 });
     expect(result.error).toBe("navigations=1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -545,8 +530,23 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     }`);
     const result = await runDriver(aside, "fixture");
     expect(result.code).toBe(0);
-    expect(JSON.parse(result.raw)).toEqual({ text: "second chat" });
+    expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2 });
     expect(result.error).toBe("navigations=2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("asks the page for one resend at most", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `(code, profile, call) => {
+      const text = (value) => ({ content: [{ type: "text", text: value }] });
+      const expected = [/\\nawait gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/, /^await gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/];
+      if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
+      return text(call % 2 ? "GEMINATION_RESEND/1" : "");
+    }`);
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=2\nmissing_verified_browser_reply", code: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

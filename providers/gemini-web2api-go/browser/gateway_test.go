@@ -142,6 +142,17 @@ func TestChatSendsTheSamePromptAgainAfterAGeminiErrorSentence(t *testing.T) {
 	if prompt := g.prompt(t); prompt != "What is next?" {
 		t.Fatalf("retry prompt = %q", prompt)
 	}
+	// The request sent again after the error turn may not be resent in a new chat.
+	if resends := g.allowResend(t); resends != "true\nfalse\n" {
+		t.Fatalf("allowResend per run = %q, want true then false", resends)
+	}
+}
+
+func TestAPromptTheDriverResentIsNotSentAgainAfterAGeminiErrorSentence(t *testing.T) {
+	g := startTestGateway(t, driverPlan{Reply: geminiErrorSentences[0], Sends: 2})
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+	assertRetryHeaders(t, response, "", "false")
 }
 
 func TestGeminiErrorRepliesAreSpacedOutAndCapped(t *testing.T) {

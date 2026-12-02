@@ -10,15 +10,17 @@
 // it and close the tab before the driver deadline.
 //
 // Gemini Web sometimes accepts a prompt and shows its stop button without ever
-// starting a reply. When a chat has no reply after the start window and enough
-// budget remains for another attempt, finish prints GEMINATION_RESEND/1 and
-// keeps the tab open, and the driver runs submit and finish again in a new chat.
-// A resend cannot repeat a tool's effect: the gateway receives only the reply
-// of the attempt that answered.
+// starting a reply. When the first chat still has no chat ID and no response
+// 40 s after the prompt was sent, 45 s remain before the reply deadline and
+// request.allowResend is true, finish prints GEMINATION_RESEND/1 and keeps the
+// tab open, and the driver runs submit and finish once more in a new chat. The
+// resend presses Enter only with 30 s left. The page sends a prompt at most
+// twice, and a resend cannot repeat a tool's effect: the gateway receives only
+// the reply of the attempt that answered.
 const replyDeadline = Date.now() + 110_000;
-const replyStartWindow = 25_000;
-const resendBudget = 45_000;
-const maxAttempts = 3;
+const resendDecisionDelay = 40_000;
+const resendDecisionMargin = 45_000;
+const resendSendMargin = 30_000;
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
 const matches = (await googleAccounts.list()).filter(
   account => account.email.trim().toLowerCase() === request.email,
@@ -28,7 +30,9 @@ if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || match
 }
 const accountPath = "/u/" + matches[0].accountId + "/app";
 let tab;
-let attempts = 0;
+// The address the tab showed and the time when the latest prompt was sent.
+let sentHref;
+let sentAt;
 
 // Google answers unusual traffic from a network with its /sorry/ page instead
 // of Gemini. The program never interacts with that page: it throws
@@ -98,7 +102,6 @@ globalThis.gemination = {
     // The program's only navigation: a new tab at this account's chat root.
     // Every check and read after it uses this tab's address and DOM.
     tab = await openTab("https://gemini.google.com" + accountPath);
-    attempts++;
     try {
       if (stalled) await closeTab(stalled);
       await snapshot(tab, { interactive: true });
@@ -108,7 +111,10 @@ globalThis.gemination = {
       if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
       await editor.fill(request.prompt);
       await verifyAccount(true);
+      if (stalled && replyDeadline - Date.now() < resendSendMargin) throw new Error("browser_timeout");
+      sentHref = tab.url();
       await editor.press("Enter");
+      sentAt = Date.now();
     } catch (error) {
       await closeTab(tab);
       throw error;
@@ -121,14 +127,19 @@ globalThis.gemination = {
     try {
       // Use the response toolbar and the composer's generation state before reading the answer.
       const completed = tab.locator("model-response message-actions copy-button button");
-      if (attempts < maxAttempts && replyDeadline - Date.now() >= replyStartWindow + resendBudget) {
+      const decideAt = sentAt + resendDecisionDelay;
+      // A resend is sent at least 40 s after the start, so its own decision would
+      // leave less than the margin: the page resends a prompt at most once.
+      if (request.allowResend === true && replyDeadline - decideAt >= resendDecisionMargin) {
         let started = true;
         try {
-          await completed.waitFor({ state: "visible", timeout: replyStartWindow });
+          await completed.waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
         } catch (error) {
           if (!isTimeout(error)) throw error;
           checkGooglePage(tab.url());
-          started = await tab.locator("model-response").count() > 0;
+          // Gemini gives an accepted prompt a chat ID in the address and a response element.
+          started = replyDeadline - Date.now() < resendDecisionMargin || tab.url() !== sentHref ||
+            await tab.locator("model-response").count() > 0;
         }
         if (!started) {
           resend = true;

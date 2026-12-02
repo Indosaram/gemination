@@ -97,12 +97,22 @@ func (out *driverOutput) Write(data []byte) (int, error) {
 	return out.buffer.Write(data)
 }
 
-func (d browserDriver) run(ctx context.Context, prompt string) (string, error) {
+// driverReply is the browser driver's answer and the number of times it sent
+// the prompt to Gemini: 2 when it resent the prompt in a new chat.
+type driverReply struct {
+	text  string
+	sends int
+}
+
+// run sends prompt through the browser driver. allowResend lets the driver send
+// it once more in a new chat when Gemini keeps no trace of the first send.
+func (d browserDriver) run(ctx context.Context, prompt string, allowResend bool) (driverReply, error) {
 	input, err := json.Marshal(struct {
-		Prompt string `json:"prompt"`
-	}{Prompt: prompt})
+		Prompt      string `json:"prompt"`
+		AllowResend bool   `json:"allowResend"`
+	}{Prompt: prompt, AllowResend: allowResend})
 	if err != nil {
-		return "", fmt.Errorf("encode driver input: %w", err)
+		return driverReply{}, fmt.Errorf("encode driver input: %w", err)
 	}
 
 	childCtx, cancel := context.WithCancel(ctx)
@@ -121,23 +131,25 @@ func (d browserDriver) run(ctx context.Context, prompt string) (string, error) {
 	var exit *exec.ExitError
 	switch {
 	case output.overflow:
-		return "", errDriverOutputLimit
+		return driverReply{}, errDriverOutputLimit
 	case ctx.Err() != nil:
-		return "", ctx.Err()
+		return driverReply{}, ctx.Err()
 	case errors.As(err, &exit) && exit.ExitCode() == driverTimeoutExit:
-		return "", errDriverTimeout
+		return driverReply{}, errDriverTimeout
 	case errors.As(err, &exit) && exit.ExitCode() == driverSorryExit:
-		return "", errDriverSorry
+		return driverReply{}, errDriverSorry
 	case err != nil:
-		return "", fmt.Errorf("run browser driver: %w", err)
+		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
 	}
 
 	var reply struct {
-		Text *string `json:"text"`
+		Text  *string `json:"text"`
+		Sends int     `json:"sends"`
 	}
 	data := output.buffer.Bytes()
-	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" {
-		return "", errDriverReply
+	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
+		reply.Sends < 1 || reply.Sends > 2 {
+		return driverReply{}, errDriverReply
 	}
-	return *reply.Text, nil
+	return driverReply{text: *reply.Text, sends: reply.Sends}, nil
 }
