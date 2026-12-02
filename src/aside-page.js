@@ -36,6 +36,9 @@
 // puts the account's previous level back, then its previous mode, each only
 // while the request's choice is still in place.
 const restorationBudget = 4_000;
+// A late Escape may use part of the cleanup window. Reserve the rest for
+// restoring the account’s original thinking level and model.
+const pickerDismissalGrace = 500;
 const restorationDeadline = request.driverDeadline - 1_000;
 const replyDeadline = restorationDeadline - restorationBudget;
 let actionDeadline = replyDeadline;
@@ -221,8 +224,14 @@ function pickerTimeout(deadline = actionDeadline) {
 async function closePicker(deadline) {
   checkGooglePage(tab.url());
   const checked = tab.locator(checkedMode);
-  await checked.press("Escape", { timeout: pickerTimeout(deadline) });
-  await checked.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
+  if (!(await checked.isVisible())) return;
+  try {
+    await checked.press("Escape", { timeout: pickerTimeout(deadline) });
+    await checked.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
+  } catch (error) {
+    checkGooglePage(tab.url());
+    if (!isTimeout(error) || await checked.isVisible()) throw error;
+  }
 }
 
 // Opens the thinking level submenu of the checked mode in the open picker and
@@ -233,11 +242,12 @@ async function openLevels(deadline) {
   if (!(await row.count())) return { levels: [] };
   const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout(deadline) });
   if (!/^[\w-]+$/.test(menu ?? "")) throw new Error("web_model_mismatch");
-  await row.click({ timeout: pickerTimeout(deadline) });
   const items = tab.locator('[id="' + menu + '"] [role="menuitem"]');
-  await items.nth(0).waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
+  const first = items.nth(0);
+  if (!(await first.isVisible())) await row.click({ timeout: pickerTimeout(deadline) });
+  await first.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
   // Bind all levels, the owning mode and the account to the same DOM read.
-  const observed = await items.nth(0).evaluate((node, menuId) => {
+  const observed = await first.evaluate((node, menuId) => {
     const page = node.ownerDocument;
     const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
     const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
@@ -269,8 +279,8 @@ function readMode(node) {
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
 async function readPicker(levelsOf = () => false, original, deadline) {
-  await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
   const checked = tab.locator(checkedMode);
+  if (!(await checked.isVisible())) await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
   const captureOwner = original || (continuation && !savedHref);
   let id;
   let levels;
@@ -325,8 +335,7 @@ async function readPicker(levelsOf = () => false, original, deadline) {
     }
     if (original) await verifyDispatchAccount();
   } finally {
-    // Dismiss the menu even if verification just exhausted its send budget.
-    const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + restorationBudget, restorationDeadline);
+    const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + pickerDismissalGrace, restorationDeadline);
     await closePicker(closeDeadline);
   }
   const ids = new Set(listed.map(mode => mode.id));

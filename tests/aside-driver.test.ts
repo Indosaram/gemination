@@ -733,7 +733,7 @@ function pickerPage({
   checkedMode = primary, levels = { [quick.id]: quickLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
-  onPickerOpen, visiblePage,
+  onPickerOpen, onPickerEscape, visiblePage,
   onModeRead,
   onLevelRead,
   allowResend = true, elapsedBeforePage = 0,
@@ -748,6 +748,7 @@ function pickerPage({
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
   onPickerOpen?: (tab: string) => void;
+  onPickerEscape?: () => void;
   visiblePage?: (tab: string) => { href: string; email: string };
   onModeRead?: () => void;
   onLevelRead?: () => void;
@@ -869,9 +870,10 @@ function pickerPage({
         }
         if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
           return {
+            isVisible: () => open,
             waitFor: ({ state: wanted, timeout }: { state: string; timeout: number }) => {
               if (open === (wanted === "visible")) return;
-              if (sent && open && !levelClickCloses) now += timeout;
+              if (!open || (sent && !levelClickCloses)) now += timeout;
               timedOut("waitFor");
             },
             getAttribute: (name: string) => {
@@ -884,7 +886,15 @@ function pickerPage({
               if (!open || !selected) return timedOut("evaluate");
               return read({ ...item(selected), ownerDocument: pickerDocument });
             },
-            press: (key: string) => { if (!open || key !== "Escape") timedOut("press"); closeMenu(); },
+            press: (key: string, { timeout }: { timeout: number }) => {
+              onPickerEscape?.();
+              if (!open) {
+                now += timeout;
+                return timedOut("press");
+              }
+              if (key !== "Escape") throw new Error(`unexpected picker key ${key}`);
+              closeMenu();
+            },
           };
         }
         if (selector === '[role="menuitemradio"][data-mode-id]') {
@@ -912,6 +922,7 @@ function pickerPage({
           return {
             count: () => shown().length,
             nth: (i: number) => ({
+              isVisible: () => shown()[i] !== undefined,
               waitFor: ({ state: wanted }: { state: string }) => { if ((shown()[i] !== undefined) !== (wanted === "visible")) timedOut("waitFor"); },
               evaluate: <T>(read: (node: unknown, argument?: string) => T, argument?: string) => {
                 const label = shown()[i];
@@ -1017,7 +1028,11 @@ function pickerPage({
     },
   };
   const state: PageState = browser;
-  return { state, openTab: browser.openTab, trace, thinking, changeSelection, elapsed: () => now, advance: (ms: number) => { now += ms; }, startFirst: (answer: string) => { lateFirstReply = answer; } };
+  return { state, openTab: browser.openTab, trace, thinking, changeSelection,
+    elapsed: () => now, advance: (ms: number) => { now += ms; },
+    startFirst: (answer: string) => { lateFirstReply = answer; },
+    setPickerOpen(value: boolean, levelsVisible = false) { open = value; submenuOpen = value && levelsVisible; },
+  };
 }
 
 const savedId = "fixture_saved-1";
@@ -1044,6 +1059,7 @@ type HistoryFixture = {
   readonly loadAfterMs?: number;
   readonly busyUntilMs?: number;
   readonly onPickerOpen?: (tab: string) => void;
+  readonly onPickerEscape?: () => void;
   readonly onSavedModeRead?: (view: HistoryState["view"]) => void;
   readonly onSavedLevelRead?: (view: HistoryState["view"]) => void;
   readonly failOpenedModeRead?: boolean;
@@ -1332,6 +1348,63 @@ test.each(["ready control", "picker read"] as const)("reports timeout if the del
   await expect(api.submit(false)).rejects.toThrow("browser_timeout");
   expect(page.trace.frames).toEqual(["GEMINATION_WAIT_FOR_SEND/1"]);
   expect(page.trace.sends).toEqual([]);
+  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+});
+
+test.each([false, true])("verifies the user's already open picker without toggling it closed (level menu open %p)", async levelOpen => {
+  const page = historyPage({ fresh: true, webModel: { ...quick, thinking: "High" } });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  page.advance(108_000 - page.elapsed());
+  page.setPickerOpen(true, levelOpen);
+  page.view.sendEnabled = true;
+  const clicks = page.trace.menuClicks;
+  const levelOpens = page.thinking.opens;
+  expect(await api.submit(false)).toBe(false);
+  expect(page.trace.menuClicks).toBe(clicks);
+  expect(page.thinking.opens).toBe(levelOpens + Number(!levelOpen));
+  expect(await api.submit(false)).toBe(true);
+  await api.finish();
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.thinking.selected[quick.id]).toBe("Low");
+  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+});
+
+test.each(["before the visibility wait", "during Escape"] as const)("preserves account restoration when the delayed picker closes %s", async stage => {
+  let delayedCheck = false;
+  let closeOnEscape = false;
+  const page = historyPage({
+    fresh: true, webModel: { ...quick, thinking: "High" },
+    onPickerOpen() {
+      if (!delayedCheck) return;
+      delayedCheck = false;
+      if (stage === "before the visibility wait") page.setPickerOpen(false);
+      else {
+        page.advance(1_999);
+        closeOnEscape = true;
+      }
+    },
+    onPickerEscape() {
+      if (!closeOnEscape) return;
+      closeOnEscape = false;
+      page.setPickerOpen(false);
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  page.advance(108_000 - page.elapsed());
+  page.view.sendEnabled = true;
+  delayedCheck = true;
+  await expect(api.submit(false)).rejects.toThrow("browser_timeout");
+  expect(page.elapsed()).toBeLessThan(114_000);
+  expect(page.trace.sends).toEqual([]);
+  expect(page.thinking.selected[quick.id]).toBe("Low");
   expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
 });
 
