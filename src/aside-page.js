@@ -375,9 +375,10 @@ async function putBack() {
   }
 }
 
-async function resumeFirstChat() {
+async function resumeFirstChat(verifyReplacement = false) {
   if (sentAt === undefined || !(await chatStarted(stalled?.tab ?? tab))) return false;
   if (!stalled) return true;
+  if (verifyReplacement) await verifyDispatchAccount();
   const replacement = tab;
   ({ tab, models } = stalled);
   stalled = undefined;
@@ -410,7 +411,7 @@ async function failSubmit(error, recoverFirst = false) {
   if (recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
     try {
       if (stalled) checkAddress(tab.url(), true);
-      if (await resumeFirstChat()) return false;
+      if (await resumeFirstChat(true)) return false;
     } catch (recoveryError) {
       if (isIdentityFailure(recoveryError)) failure = recoveryError;
     }

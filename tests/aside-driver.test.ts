@@ -727,7 +727,7 @@ function pickerPage({
   onModeRead,
   onLevelRead,
   allowResend = true, elapsedBeforePage = 0,
-  replacementHrefOnFill, slowPreparation,
+  replacementHrefOnFill, replacementAccountOnFill, slowPreparation,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -745,6 +745,7 @@ function pickerPage({
   allowResend?: boolean;
   elapsedBeforePage?: number;
   replacementHrefOnFill?: string;
+  replacementAccountOnFill?: string;
   slowPreparation?: "fill" | "account visibility" | "account label";
 } = {}) {
   let now = elapsedBeforePage;
@@ -981,7 +982,10 @@ function pickerPage({
             if (fillError) throw new Error(fillError);
             trace.fills.push(open ? "menu open" : checked);
             if (afterFill) changeSelection(afterFill);
-            if (id === "tab-2" && replacementHrefOnFill) visibleHref = replacementHrefOnFill;
+            if (id === "tab-2") {
+              visibleHref = replacementHrefOnFill ?? visibleHref;
+              visibleAccount = replacementAccountOnFill ?? visibleAccount;
+            }
             onFill?.(id);
           },
           press: () => {
@@ -1283,10 +1287,12 @@ test.each([
   { scenario: "the replacement editor fails" },
   { scenario: "Google blocks the replacement", replacementHrefOnFill: sorryPage, error: "google_sorry" },
   { scenario: "the replacement shows another account", replacementHrefOnFill: "https://gemini.google.com/u/2/app", error: "account_mismatch" },
-])("handles a late first reply when $scenario during the fill", async ({ replacementHrefOnFill, error }) => {
+  { scenario: "the replacement account label changes at the same URL", replacementAccountOnFill: "other@example.org", error: "account_mismatch" },
+])("handles a late first reply when $scenario during the fill", async ({ replacementHrefOnFill, replacementAccountOnFill, error }) => {
   const page = pickerPage({
     webModel: { ...neon, thinking: "High" }, answers: [undefined],
     replacementHrefOnFill,
+    replacementAccountOnFill,
     onFill: tab => {
       if (tab !== "tab-2") return;
       page.startFirst("the first reply arrived");
