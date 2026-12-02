@@ -919,6 +919,13 @@ const workContextFile = z.object({
 const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(z.tuple([z.string(), storedWorkContext.nullable()]))]));
 type LegacyProfileContexts = Map<string, Map<string, WorkContext | null>>;
 
+class InvalidWorkContextFileError extends Error {
+  constructor(readonly path: string) {
+    super(`작업 컨텍스트 파일이 손상되었습니다 (${path})`);
+    this.name = "InvalidWorkContextFileError";
+  }
+}
+
 function readWorkContextFile(path: string) {
   try {
     const file = workContextFile.safeParse(JSON.parse(readFileSync(path, "utf8")));
@@ -995,14 +1002,25 @@ function collectLegacyProfiles(root: string, pending: LegacyProfileContexts): bo
   return complete;
 }
 
-async function readWorkContexts(path: string, client?: RotationCoreClient, workKey?: string) {
+async function readWorkContexts(
+  path: string,
+  { client, workKey, writing }: {
+    readonly client?: RotationCoreClient;
+    readonly workKey?: string;
+    readonly writing?: boolean;
+  } = {},
+) {
   const shared = readWorkContextFile(path);
+  if (writing && shared === null) throw new InvalidWorkContextFileError(path);
+  const raw = shared?.contexts;
   const stored = new Map<string, WorkContext>();
-  for (const [key, value] of Object.entries(shared?.contexts ?? {})) {
+  const malformedKeys: string[] = [];
+  for (const [key, value] of Object.entries(raw ?? {})) {
     const record = parseStoredWorkContext(key, value);
     if (record) stored.set(key, record);
+    else malformedKeys.push(key);
   }
-  if (shared?.legacyProfilesImported) return { contexts: stored, stored };
+  if (shared?.legacyProfilesImported) return { contexts: stored, stored, raw };
 
   // Retain each profile's position in the merge until all eligible sources are imported.
   const pending: LegacyProfileContexts = new Map();
@@ -1012,7 +1030,7 @@ async function readWorkContexts(path: string, client?: RotationCoreClient, workK
       for (const [profile, records] of cached.data) pending.set(profile, new Map(records));
     }
   }
-  const complete = collectLegacyProfiles(getProfilesRoot(dirname(path)), pending);
+  const profilesComplete = collectLegacyProfiles(getProfilesRoot(dirname(path)), pending);
   const updates = new Map(shared?.pendingSharedUpdates);
   const imported = new Map<string, WorkContext[]>();
   for (const [, records] of [...pending].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
@@ -1023,6 +1041,8 @@ async function readWorkContexts(path: string, client?: RotationCoreClient, workK
       else imported.set(key, [record]);
     }
   }
+  // Keep both copies until the shared record can be repaired and merged.
+  const complete = profilesComplete && !malformedKeys.some(key => imported.has(key) || updates.has(key));
   const contexts = complete || (imported.size === 0 && updates.size === 0) ? stored : new Map(stored);
   for (const [key, history] of imported) {
     // On equal timestamps, the shared store wins over the profile copies.
@@ -1040,7 +1060,7 @@ async function readWorkContexts(path: string, client?: RotationCoreClient, workK
     }
     if (previous) contexts.set(key, previous);
   }
-  return { contexts, stored, pending: complete ? undefined : { profiles: pending, updates } };
+  return { contexts, stored, raw, pending: complete ? undefined : { profiles: pending, updates } };
 }
 
 /** Record progress for a work key. The merge (file de-dup, tail trimming, handoff log) runs in Rust. */
@@ -1080,7 +1100,7 @@ async function updateWorkContext(
     await Bun.sleep(10);
   }
 
-  const { contexts, stored, pending } = await readWorkContexts(path, options.client);
+  const { contexts, stored, raw, pending } = await readWorkContexts(path, { client: options.client, writing: true });
   const previous = contexts.get(key);
   const now = options.now ?? Date.now();
   const update = { now, account: options.account, patch: { ...options.patchFor(previous, now) } };
@@ -1095,7 +1115,7 @@ async function updateWorkContext(
   const file = {
     version: 1,
     legacyProfilesImported: pending === undefined,
-    contexts: Object.fromEntries(stored),
+    contexts: { ...raw, ...Object.fromEntries(stored) },
     legacyProfileContexts: pending?.profiles.size ? Array.from(pending.profiles, ([profile, records]) => [profile, [...records]]) : undefined,
     pendingSharedUpdates: pending ? [...pending.updates] : undefined,
   };
@@ -1110,7 +1130,7 @@ export async function getWorkContext(
 ): Promise<WorkContext | null> {
   const key = workKey.trim();
   if (!key) return null;
-  const { contexts } = await readWorkContexts(getWorkContextPath(configDir), options.client, key);
+  const { contexts } = await readWorkContexts(getWorkContextPath(configDir), { ...options, workKey: key });
   return contexts.get(key) ?? null;
 }
 
@@ -1138,6 +1158,6 @@ export async function listWorkContexts(
   configDir: string,
   options: { client?: RotationCoreClient } = {},
 ): Promise<WorkContext[]> {
-  const { contexts } = await readWorkContexts(getWorkContextPath(configDir), options.client);
+  const { contexts } = await readWorkContexts(getWorkContextPath(configDir), options);
   return [...contexts.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }

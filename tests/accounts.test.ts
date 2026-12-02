@@ -658,6 +658,72 @@ describe("work-scoped context across account switches", () => {
     expect(await getWorkContext(base, "resume")).toMatchObject({ ...shared, openFiles: [] });
   });
 
+  test("unrelated writes preserve a repairable shared record through and after migration", async () => {
+    const base = makeBase(["a"]);
+    const client = coreClient();
+    const sharedPath = join(base, WORK_CONTEXT_FILENAME);
+    const legacyPath = join(base, "profiles", "a", WORK_CONTEXT_FILENAME);
+    const stable = { workKey: "stable", updatedAt: FIXED_NOW, lastProgressSummary: "unchanged", openFiles: ["stable.ts"] };
+    const recoverable = { workKey: "recoverable", updatedAt: "invalid", lastProgressSummary: "saved", openFiles: ["saved.ts"] };
+    const imported = { workKey: "imported", updatedAt: FIXED_NOW, lastProgressSummary: "imported" };
+    writeFileSync(sharedPath, JSON.stringify({ contexts: { stable, recoverable } }));
+    writeFileSync(legacyPath, JSON.stringify({ contexts: { imported } }));
+
+    await recordWorkContext(base, "first", { openFiles: ["first.ts"] }, { now: FIXED_NOW + 1, client });
+    writeFileSync(legacyPath, JSON.stringify({ contexts: { late: { workKey: "late" } } }));
+    await recordWorkContext(base, "second", { threadId: "new-thread" }, { now: FIXED_NOW + 2, client });
+
+    const saved: { contexts: { recoverable: { updatedAt: number | string } } } = JSON.parse(readFileSync(sharedPath, "utf8"));
+    expect(saved.contexts.recoverable).toEqual(recoverable);
+    expect(await getWorkContext(base, "recoverable", { client })).toBeNull();
+    saved.contexts.recoverable.updatedAt = FIXED_NOW;
+    writeFileSync(sharedPath, JSON.stringify(saved));
+
+    expect(await getWorkContext(base, "recoverable", { client })).toMatchObject({ ...recoverable, updatedAt: FIXED_NOW });
+    expect(await getWorkContext(base, "stable", { client })).toMatchObject(stable);
+    expect(await getWorkContext(base, "imported", { client })).toMatchObject(imported);
+    expect((await listWorkContexts(base, { client })).map(({ workKey }) => workKey).sort()).toEqual([
+      "first", "imported", "recoverable", "second", "stable",
+    ]);
+  });
+
+  test("an unrelated write preserves both a malformed shared record and the legacy context for its key", async () => {
+    const base = makeBase(["a"]);
+    const client = coreClient();
+    const sharedPath = join(base, WORK_CONTEXT_FILENAME);
+    const legacyPath = join(base, "profiles", "a", WORK_CONTEXT_FILENAME);
+    const legacy = { workKey: "resume", updatedAt: FIXED_NOW, openFiles: ["legacy.ts"] };
+    const recoverable = { workKey: "resume", updatedAt: "invalid", openFiles: ["shared.ts"], threadId: "shared-thread" };
+    writeFileSync(legacyPath, JSON.stringify({ contexts: { resume: legacy } }));
+    writeFileSync(sharedPath, JSON.stringify({ contexts: { resume: recoverable } }));
+
+    await recordWorkContext(base, "unrelated", { threadId: "other-thread" }, { now: FIXED_NOW + 2, client });
+    rmSync(legacyPath);
+    expect(await getWorkContext(base, "resume", { client })).toMatchObject({ ...legacy, threadId: "" });
+    const saved: { contexts: { resume: { updatedAt: number | string } } } = JSON.parse(readFileSync(sharedPath, "utf8"));
+    expect(saved.contexts.resume).toEqual(recoverable);
+    saved.contexts.resume.updatedAt = FIXED_NOW + 1;
+    writeFileSync(sharedPath, JSON.stringify(saved));
+
+    expect(await getWorkContext(base, "resume", { client })).toMatchObject({
+      ...recoverable, updatedAt: FIXED_NOW + 1, openFiles: ["legacy.ts", "shared.ts"],
+    });
+  });
+
+  test.each([
+    { damage: "invalid JSON", bytes: "{" },
+    { damage: "an invalid contexts map", bytes: '{"version":1,"contexts":[]}' },
+  ])("a write keeps the original shared file when it has $damage", async ({ bytes }) => {
+    const base = makeBase([]);
+    const client = coreClient();
+    const path = join(base, WORK_CONTEXT_FILENAME);
+    writeFileSync(path, bytes);
+
+    await expect(recordWorkContext(base, "unrelated", { openFiles: ["new.ts"] }, { now: FIXED_NOW, client }))
+      .rejects.toThrow(WORK_CONTEXT_FILENAME);
+    expect(readFileSync(path, "utf8")).toBe(bytes);
+  });
+
   test("concurrent processes preserve independent work keys and merge updates to the same key", async () => {
     const base = makeBase([]);
     const binary = ensureRotationCore();
