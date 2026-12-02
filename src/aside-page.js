@@ -213,32 +213,73 @@ function described(picker) {
     : mode);
 }
 
+async function clickPickerOption(option, restoring) {
+  if (restoring) {
+    // Read ownership and the checked choices from the option's current document.
+    const current = await option.evaluate(node => {
+      const page = node.ownerDocument;
+      const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+      const modes = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
+      const mode = modes.length === 1 ? modes[0].getAttribute("data-mode-id") : undefined;
+      const state = { href: page.location.href, account: account?.getAttribute("aria-label"), mode };
+      if (node.getAttribute("role") !== "menuitem") return state;
+      const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+      const menu = page.getElementById(row?.getAttribute("aria-controls") ?? "");
+      if (!menu?.contains(node)) return state;
+      const selected = Array.from(menu.querySelectorAll('[role="menuitem"]')).filter(item =>
+        item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
+      const label = item => (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim();
+      return { ...state, level: selected.length === 1 ? label(selected[0]) : undefined, target: label(node) };
+    });
+    checkAddress(current.href, false);
+    checkLabel(current.account);
+    checkAddress(tab.url(), false);
+    if (current.mode !== restoring.mode || (restoring.level &&
+        (current.level !== restoring.level.selected || current.target !== restoring.level.original))) return false;
+  }
+  await option.click({ timeout: pickerTimeout() });
+  return true;
+}
+
 // Clicks a listed mode, which also closes the picker.
-async function chooseMode(id) {
+async function chooseMode(id, restoring) {
   await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
   const option = tab.locator('[role="menuitemradio"][data-mode-id="' + id + '"]');
-  await option.click({ timeout: pickerTimeout() });
-  await option.waitFor({ state: "hidden", timeout: pickerTimeout() });
+  try {
+    if (await clickPickerOption(option, restoring)) {
+      await option.waitFor({ state: "hidden", timeout: pickerTimeout() });
+      return;
+    }
+  } catch (error) {
+    if (restoring) await closePicker();
+    throw error;
+  }
+  await closePicker();
 }
 
 // Clicks a thinking level of the checked mode and closes the picker when the
 // click leaves it open.
-async function chooseLevel(label) {
+async function chooseLevel(label, restoring) {
   await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
+  let clicked;
   try {
     const { items, levels } = await openLevels();
     const index = levels.findIndex(level => level.label === label);
     if (index < 0) throw new Error("web_model_mismatch");
-    await items.nth(index).click({ timeout: pickerTimeout() });
+    clicked = await clickPickerOption(items.nth(index), restoring);
   } catch (error) {
     await closePicker();
     throw error;
   }
-  try {
-    await tab.locator(checkedMode).waitFor({ state: "hidden", timeout: pickerTimeout() });
-  } catch {
-    await closePicker();
+  if (clicked) {
+    try {
+      await tab.locator(checkedMode).waitFor({ state: "hidden", timeout: pickerTimeout() });
+      return;
+    } catch {
+      // Some level choices leave the picker open.
+    }
   }
+  await closePicker();
 }
 
 function listsMode(picker, wanted) {
@@ -299,12 +340,14 @@ async function putBack() {
     await verifyAccount(false);
     let picker = await readPicker(id => Boolean(pending.level) && id === request.webModel.id);
     if (pending.level && picker.id === request.webModel.id && selectedLevel(picker) === pending.level.selected) {
-      await chooseLevel(pending.level.original);
+      await chooseLevel(pending.level.original, { mode: request.webModel.id, level: pending.level });
       if (!pending.mode) return;
       await verifyAccount(false);
       picker = await readPicker();
     }
-    if (pending.mode && picker.id === pending.mode.selected) await chooseMode(pending.mode.original);
+    if (pending.mode && picker.id === pending.mode.selected) {
+      await chooseMode(pending.mode.original, { mode: pending.mode.selected });
+    }
   } catch {
     // The request's outcome stands; the account keeps the request's choice.
   }

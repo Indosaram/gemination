@@ -590,11 +590,19 @@ const listedReply = (text: string, checkedMode?: { id: string }, thinking?: stri
   text, models: pickerModes.map(mode => mode === checkedMode && thinking ? { ...mode, thinking } : mode),
 });
 
+type PickerChange = {
+  readonly during: "mode read" | "mode reopen" | "reopened level read";
+  readonly account?: string;
+  readonly href?: string;
+  readonly mode?: string;
+  readonly level?: string;
+};
+
 function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
   checkedMode = hydrogen, levels = { [neon.id]: neonLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
   levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
-  replacementFails, closeFails = false, onFill,
+  replacementFails, closeFails = false, onFill, pickerChange,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
   userChoice?: string; otherAccountAfterSend?: boolean; fillError?: string; answers?: readonly (string | undefined)[];
@@ -604,6 +612,7 @@ function pickerPage({
   levelClickCloses?: boolean; ariaLevels?: boolean; menuId?: string;
   replacementFails?: "first progress check" | "openTab" | "second progress check"; closeFails?: boolean;
   onFill?: (tab: string) => void;
+  pickerChange?: PickerChange;
 } = {}) {
   let now = 0;
   let checked = checkedMode.id;
@@ -652,9 +661,51 @@ function pickerPage({
       trace.opened.push(id);
       let sent = false;
       let visibleAccount = id === "tab-2" && replacementFails === "second progress check" ? "other@example.org" : undefined;
+      let visibleHref = url;
+      let restoreOpens = 0;
+      const changePicker = (during: PickerChange["during"]) => {
+        if (!sent || during !== pickerChange?.during) return;
+        if (pickerChange.account) visibleAccount = pickerChange.account;
+        if (pickerChange.href) visibleHref = pickerChange.href;
+        if (pickerChange.mode) checked = pickerChange.mode;
+        if (pickerChange.level) thinking.selected[checked] = pickerChange.level;
+      };
+      const accountLabel = () => "Google Account: Example (" +
+        (visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")";
+      const pickerDocument = {
+        location: { get href() { return visibleHref; } },
+        querySelector(selector: string) {
+          if (selector.startsWith("a.mavatar-footer-left")) return { getAttribute: accountLabel };
+          if (selector === '.cdk-overlay-pane [value="thinking_level"]' && open && checked in levels) {
+            return { getAttribute: () => menuId };
+          }
+          return null;
+        },
+        querySelectorAll(selector: string) {
+          const selected = pickerModes.find(mode => mode.id === checked);
+          return selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]' && open && selected ? [item(selected)] : [];
+        },
+        getElementById(id: string) {
+          if (id !== menuId || !submenuOpen) return null;
+          return {
+            contains: (node: { getAttribute(name: string): string | null }) => node.getAttribute("role") === "menuitem",
+            querySelectorAll: () => (levels[checked] ?? []).map(levelItem),
+          };
+        },
+      };
       const locator = (selector: string) => {
         if (selector === '[data-test-id="bard-mode-menu-button"]') {
-          return { click: () => { if (!picker) timedOut("click"); trace.menuClicks++; if (open) closeMenu(); else open = true; } };
+          return {
+            click: () => {
+              if (!picker) timedOut("click");
+              trace.menuClicks++;
+              if (open) closeMenu();
+              else {
+                open = true;
+                if (sent && ++restoreOpens === 2) changePicker("mode reopen");
+              }
+            },
+          };
         }
         if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
           return {
@@ -670,7 +721,11 @@ function pickerPage({
         if (selector === '[role="menuitemradio"][data-mode-id]') {
           return {
             count: () => open ? pickerModes.length : 0,
-            nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => read(item(pickerModes[i])) }),
+            nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => {
+              const result = read(item(pickerModes[i]));
+              if (i === pickerModes.length - 1) changePicker("mode read");
+              return result;
+            } }),
           };
         }
         if (selector === '.cdk-overlay-pane [value="thinking_level"]') {
@@ -686,7 +741,17 @@ function pickerPage({
             count: () => shown().length,
             nth: (i: number) => ({
               waitFor: ({ state: wanted }: { state: string }) => { if ((shown()[i] !== undefined) !== (wanted === "visible")) timedOut("waitFor"); },
-              evaluate: <T>(read: (node: unknown) => T) => shown()[i] === undefined ? timedOut("evaluate") : read(levelItem(shown()[i]!)),
+              evaluate: <T>(read: (node: unknown) => T) => {
+                const label = shown()[i];
+                if (label === undefined) return timedOut("evaluate");
+                const option = levelItem(label);
+                const result = read({
+                  ...option, ownerDocument: pickerDocument,
+                  getAttribute: (name: string) => name === "role" ? "menuitem" : option.getAttribute(name),
+                });
+                if (restoreOpens === 2 && i === shown().length - 1) changePicker("reopened level read");
+                return result;
+              },
               click: () => {
                 const label = shown()[i];
                 if (label === undefined) timedOut("click");
@@ -704,6 +769,11 @@ function pickerPage({
         const option = selector.match(/^\[role="menuitemradio"\]\[data-mode-id="(\w+)"\]$/)?.[1];
         if (option) {
           return {
+            evaluate: <T>(read: (node: unknown) => T) => {
+              const mode = pickerModes.find(mode => mode.id === option);
+              if (!open || !mode) return timedOut("evaluate");
+              return read({ ...item(mode), ownerDocument: pickerDocument });
+            },
             click: () => {
               if (!open || !pickerModes.some(mode => mode.id === option)) timedOut("click");
               trace.choices.push(option);
@@ -728,12 +798,11 @@ function pickerPage({
             return Number(sent && answer() !== undefined && (selector === "model-response" || selector.endsWith(".markdown")));
           },
           nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer() }) }),
-          getAttribute: () => "Google Account: Example (" +
-            (visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")",
+          getAttribute: accountLabel,
         };
       };
       return {
-        id, url: () => url, locator,
+        id, url: () => visibleHref, locator,
         getByRole: () => ({
           waitFor: () => {},
           fill: () => {
@@ -884,6 +953,29 @@ test.each([
   await runPage(page.state);
   expect({ closed: page.trace.closed, choices: page.trace.choices, frames: page.trace.frames, levels: page.thinking.choices })
     .toEqual({ closed: ["tab-1 " + final], choices: [neon.id], frames: [listedReply("answer", neon, neonLevels)], levels: ["High", "Low"] });
+});
+
+test.each([
+  { scenario: "the account changes during the mode read", pickerChange: { during: "mode read", account: "other@example.org" }, thinking: false, finalMode: neon.id, finalLevel: "Low" },
+  { scenario: "the address changes while reopening the mode picker", pickerChange: { during: "mode reopen", href: "https://gemini.google.com/u/2/app" }, thinking: false, finalMode: neon.id, finalLevel: "Low" },
+  { scenario: "the user changes mode while reopening the mode picker", pickerChange: { during: "mode reopen", mode: carbon.id }, thinking: false, finalMode: carbon.id, finalLevel: "Low" },
+  { scenario: "the account changes during the reopened level read", pickerChange: { during: "reopened level read", account: "other@example.org" }, thinking: true, finalMode: neon.id, finalLevel: "High" },
+  { scenario: "the address changes during the reopened level read", pickerChange: { during: "reopened level read", href: "https://gemini.google.com/u/2/app" }, thinking: true, finalMode: neon.id, finalLevel: "High" },
+  { scenario: "the user changes mode during the reopened level read", pickerChange: { during: "reopened level read", mode: carbon.id }, thinking: true, finalMode: carbon.id, finalLevel: "High" },
+  { scenario: "the user changes level during the reopened level read", pickerChange: { during: "reopened level read", level: "Medium" }, thinking: true, finalMode: hydrogen.id, finalLevel: "Medium" },
+] as const)("avoids stale restoration when $scenario", async ({ pickerChange, thinking, finalMode, finalLevel }) => {
+  const page = pickerPage({
+    webModel: thinking ? { ...neon, thinking: "High" } : neon, pickerChange,
+    levels: { [neon.id]: neonLevels, [carbon.id]: neonLevels },
+  });
+  await runPage(page.state);
+  expect({
+    opened: page.trace.opened, closed: page.trace.closed, sends: page.trace.sends, frames: page.trace.frames,
+    choices: page.trace.choices, levels: page.thinking.choices, finalLevel: page.thinking.selected[neon.id],
+  }).toEqual({
+    opened: ["tab-1"], closed: ["tab-1 " + finalMode], sends: [neon.id], frames: [listedReply("answer", neon, neonLevels)],
+    choices: finalMode === hydrogen.id ? [neon.id, hydrogen.id] : [neon.id], levels: thinking ? ["High"] : [], finalLevel,
+  });
 });
 
 // Each picker read, mode choice and level choice opens the picker once.
