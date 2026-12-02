@@ -920,8 +920,10 @@ const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(z.tuple([z.st
 type LegacyProfileContexts = Map<string, Map<string, WorkContext | null>>;
 
 class InvalidWorkContextFileError extends Error {
-  constructor(readonly path: string) {
-    super(`작업 컨텍스트 파일이 손상되었습니다 (${path})`);
+  constructor(readonly path: string, readonly workKey?: string) {
+    super(workKey === undefined
+      ? `작업 컨텍스트 파일이 손상되었습니다 (${path})`
+      : `작업 컨텍스트 레코드 ${JSON.stringify(workKey)}가 손상되었습니다 (${path})`);
     this.name = "InvalidWorkContextFileError";
   }
 }
@@ -1004,20 +1006,21 @@ function collectLegacyProfiles(root: string, pending: LegacyProfileContexts): bo
 
 async function readWorkContexts(
   path: string,
-  { client, workKey, writing }: {
+  { client, workKey, writeKey }: {
     readonly client?: RotationCoreClient;
     readonly workKey?: string;
-    readonly writing?: boolean;
+    readonly writeKey?: string;
   } = {},
 ) {
   const shared = readWorkContextFile(path);
-  if (writing && shared === null) throw new InvalidWorkContextFileError(path);
+  if (writeKey !== undefined && shared === null) throw new InvalidWorkContextFileError(path);
   const raw = shared?.contexts;
   const stored = new Map<string, WorkContext>();
   const malformedKeys: string[] = [];
   for (const [key, value] of Object.entries(raw ?? {})) {
     const record = parseStoredWorkContext(key, value);
     if (record) stored.set(key, record);
+    else if (key === writeKey) throw new InvalidWorkContextFileError(path, key);
     else malformedKeys.push(key);
   }
   if (shared?.legacyProfilesImported) return { contexts: stored, stored, raw };
@@ -1100,7 +1103,7 @@ async function updateWorkContext(
     await Bun.sleep(10);
   }
 
-  const { contexts, stored, raw, pending } = await readWorkContexts(path, { client: options.client, writing: true });
+  const { contexts, stored, raw, pending } = await readWorkContexts(path, { client: options.client, writeKey: key });
   const previous = contexts.get(key);
   const now = options.now ?? Date.now();
   const update = { now, account: options.account, patch: { ...options.patchFor(previous, now) } };

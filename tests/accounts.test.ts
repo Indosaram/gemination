@@ -687,6 +687,32 @@ describe("work-scoped context across account switches", () => {
     ]);
   });
 
+  test("a partial update to a malformed shared record preserves the file until repair", async () => {
+    const base = makeBase([]);
+    const path = join(base, WORK_CONTEXT_FILENAME);
+    const saved = {
+      workKey: "resume", updatedAt: FIXED_NOW, lastSuccessAt: FIXED_NOW - 1, lastAccount: "b",
+      lastProgressSummary: "saved progress", openFiles: ["saved.ts"], threadId: "saved-thread",
+      handoffs: [{ from: "a", to: "b", at: FIXED_NOW - 2, note: "saved handoff" }],
+    };
+    const shared = { version: 1, legacyProfilesImported: true, contexts: { resume: saved } };
+    const bytes = Buffer.from(`${JSON.stringify({
+      ...shared, contexts: { resume: { ...saved, updatedAt: "invalid" } },
+    }, null, 2)}\n`);
+    writeFileSync(path, bytes);
+
+    const patch = { openFiles: ["next.ts"] };
+    const options = { now: FIXED_NOW + 1, client: coreClient() };
+    await expect(recordWorkContext(base, "resume", patch, options)).rejects.toThrow(WORK_CONTEXT_FILENAME);
+    expect(readFileSync(path)).toEqual(bytes);
+
+    writeFileSync(path, JSON.stringify(shared));
+    await recordWorkContext(base, "resume", patch, options);
+    expect(await getWorkContext(base, "resume", { client: options.client })).toEqual({
+      ...saved, updatedAt: options.now, openFiles: ["saved.ts", "next.ts"],
+    });
+  });
+
   test("an unrelated write preserves both a malformed shared record and the legacy context for its key", async () => {
     const base = makeBase(["a"]);
     const client = coreClient();
