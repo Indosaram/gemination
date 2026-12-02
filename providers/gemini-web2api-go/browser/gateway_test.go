@@ -214,6 +214,57 @@ func TestAnAnswerResetsTheGeminiErrorReplyCount(t *testing.T) {
 	}
 }
 
+func TestSendsStartTheMinimumIntervalApart(t *testing.T) {
+	const interval = time.Second
+	t.Setenv(minSendIntervalEnv, interval.String())
+	clock := newTestClock()
+	g := launchTestGateway(t, driverPlan{Reply: "An answer."}, clock.now)
+	response, body := g.chat(t, validChat)
+	readCompletion(t, response, body)
+
+	started := time.Now()
+	response, body = g.chat(t, validChat)
+	readCompletion(t, response, body)
+	if held := time.Since(started); held < interval {
+		t.Fatalf("the second send reached the browser after %v, want at least %v", held, interval)
+	}
+	// The interval runs from the start of the last send, which the clock has now passed.
+	clock.advance(interval)
+	started = time.Now()
+	response, body = g.chat(t, validChat)
+	readCompletion(t, response, body)
+	if held := time.Since(started); held >= interval {
+		t.Fatalf("a send the interval after the last one was held for %v", held)
+	}
+	if runs := g.runs(t); runs != 3 {
+		t.Fatalf("the driver ran %d times, want 3", runs)
+	}
+}
+
+func TestASendHeldForTheIntervalStopsWhenGooglesPageAppearsMeanwhile(t *testing.T) {
+	const interval = time.Second
+	t.Setenv(minSendIntervalEnv, interval.String())
+	clock := newTestClock()
+	g := launchTestGateway(t, driverPlan{Reply: "An answer."}, clock.now)
+	response, body := g.chat(t, validChat)
+	readCompletion(t, response, body)
+
+	// Another gateway using the same state directory meets Google's page while this send waits.
+	path := googleCooldownPath(os.Getenv("XDG_STATE_HOME"))
+	record := googleCooldownRecord{Until: clock.now().Add(time.Hour), Code: "google_sorry"}
+	recorded := make(chan error, 1)
+	time.AfterFunc(interval/4, func() { recorded <- writeGoogleCooldown(path, record) })
+	response, body = g.chat(t, validChat)
+	if err := <-recorded; err != nil {
+		t.Fatal(err)
+	}
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+	assertRetryHeaders(t, response, "3600", "false")
+	if runs := g.runs(t); runs != 1 {
+		t.Fatalf("the driver ran %d times, want 1", runs)
+	}
+}
+
 func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
 	tests := []struct{ name, value string }{
 		{errorReplyRetryDelayEnv, "15"},
@@ -224,6 +275,8 @@ func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
 		{errorReplyCooldownEnv, "15"},
 		{googleSorryCooldownEnv, "0s"},
 		{googleSorryCooldownEnv, "1h-"},
+		{minSendIntervalEnv, "20"},
+		{minSendIntervalEnv, "-1s"},
 	}
 	for _, test := range tests {
 		t.Run(test.name+"="+test.value, func(t *testing.T) {
@@ -235,7 +288,7 @@ func TestTrafficPolicyRejectsInvalidValues(t *testing.T) {
 	}
 	t.Setenv("XDG_STATE_HOME", "/state")
 	policy, err := trafficPolicyFromEnv()
-	want := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour, stateDir: "/state"}
+	want := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour, minInterval: 20 * time.Second, stateDir: "/state"}
 	if err != nil || policy != want {
 		t.Fatalf("default policy = %+v, error = %v", policy, err)
 	}

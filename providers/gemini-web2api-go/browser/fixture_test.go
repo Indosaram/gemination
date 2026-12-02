@@ -170,6 +170,10 @@ func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) test
 	t.Setenv("GEMINATION_ASIDE_BIN", filepath.Join(dir, "aside"))
 	t.Setenv("GEMINATION_ASIDE_PROFILE", testProfile)
 	t.Setenv("GEMINATION_GOOGLE_ACCOUNT", testAccount)
+	// Tests send back to back; a test of the send interval sets it first.
+	if _, set := os.LookupEnv(minSendIntervalEnv); !set {
+		t.Setenv(minSendIntervalEnv, "0s")
+	}
 	driver, err := driverFromEnv()
 	if err != nil {
 		t.Fatal(err)

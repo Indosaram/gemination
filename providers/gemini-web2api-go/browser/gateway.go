@@ -36,6 +36,7 @@ type gateway struct {
 	lastErrorReply     time.Time
 	errorCooldownUntil time.Time
 	sorryUntil         time.Time
+	lastSendStart      time.Time
 }
 
 func newGateway(apiKey string, driver browserDriver, policy trafficPolicy, now func() time.Time) *gateway {
@@ -110,19 +111,14 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	// The client may send the request again after Gemini ended a turn with an
 	// error sentence; space that send out.
-	if g.errorReplies > 0 {
-		if wait := g.lastErrorReply.Add(g.policy.retryDelay).Sub(g.now()); wait > 0 {
-			select {
-			case <-time.After(wait):
-			case <-r.Context().Done():
-				return
-			}
-			// Another gateway on this machine may have met Google's page meanwhile.
-			if g.refuseDuringCooldown(w) {
-				return
-			}
-		}
+	if g.errorReplies > 0 && !g.holdUntil(w, r, g.lastErrorReply.Add(g.policy.retryDelay)) {
+		return
 	}
+	// The slot's sends start at least the minimum interval apart.
+	if !g.holdUntil(w, r, g.lastSendStart.Add(g.policy.minInterval)) {
+		return
+	}
+	g.lastSendStart = g.now()
 
 	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
 	defer cancel()
@@ -183,6 +179,22 @@ func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
 		return true
 	}
 	return false
+}
+
+// holdUntil keeps the request from Gemini until the time until. It reports
+// false when the client went away or a cooldown began meanwhile, because
+// another gateway on this machine may have met Google's page.
+func (g *gateway) holdUntil(w http.ResponseWriter, r *http.Request, until time.Time) bool {
+	wait := until.Sub(g.now())
+	if wait <= 0 {
+		return true
+	}
+	select {
+	case <-time.After(wait):
+	case <-r.Context().Done():
+		return false
+	}
+	return !g.refuseDuringCooldown(w)
 }
 
 type completionMessage struct {

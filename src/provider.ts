@@ -11,10 +11,11 @@ const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-g
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
 const goOsEnv = [...stockOsEnv, "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME", "GOCACHE"] as const;
-// The browser gateway's traffic limits; it validates them at startup.
+// The browser gateway's traffic limits; it validates them at startup. One
+// network (one router) should run one slot: Google judges traffic by network.
 const trafficEnv = [
   "GEMINATION_ERROR_REPLY_RETRY_DELAY", "GEMINATION_ERROR_REPLY_LIMIT", "GEMINATION_ERROR_REPLY_COOLDOWN",
-  "GEMINATION_GOOGLE_SORRY_COOLDOWN",
+  "GEMINATION_GOOGLE_SORRY_COOLDOWN", "GEMINATION_MIN_SEND_INTERVAL",
 ] as const;
 
 type BrowserBinding = {

@@ -18,6 +18,7 @@ const (
 	errorReplyLimitEnv      = "GEMINATION_ERROR_REPLY_LIMIT"
 	errorReplyCooldownEnv   = "GEMINATION_ERROR_REPLY_COOLDOWN"
 	googleSorryCooldownEnv  = "GEMINATION_GOOGLE_SORRY_COOLDOWN"
+	minSendIntervalEnv      = "GEMINATION_MIN_SEND_INTERVAL"
 )
 
 // trafficPolicy bounds the Gemini Web sends of the gateway's account after
@@ -33,11 +34,15 @@ type trafficPolicy struct {
 	// cooldown is recorded once under stateDir and stops every gateway, of any
 	// account, that uses the same state directory.
 	sorryCooldown time.Duration
-	stateDir      string
+	// minInterval is the least time between the starts of two Gemini sends.
+	// Google judges traffic by network, so one network should run one slot,
+	// and this spaces out that slot's sends.
+	minInterval time.Duration
+	stateDir    string
 }
 
 func trafficPolicyFromEnv() (trafficPolicy, error) {
-	policy := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour}
+	policy := trafficPolicy{retryDelay: 15 * time.Second, limit: 2, cooldown: 15 * time.Minute, sorryCooldown: time.Hour, minInterval: 20 * time.Second}
 	if value := strings.TrimSpace(os.Getenv(errorReplyRetryDelayEnv)); value != "" {
 		delay, err := time.ParseDuration(value)
 		if err != nil || delay < 0 {
@@ -65,6 +70,13 @@ func trafficPolicyFromEnv() (trafficPolicy, error) {
 			return policy, errors.New(googleSorryCooldownEnv + " must be a positive duration, such as 60m")
 		}
 		policy.sorryCooldown = cooldown
+	}
+	if value := strings.TrimSpace(os.Getenv(minSendIntervalEnv)); value != "" {
+		interval, err := time.ParseDuration(value)
+		if err != nil || interval < 0 {
+			return policy, errors.New(minSendIntervalEnv + " must be a duration of zero or more, such as 20s")
+		}
+		policy.minInterval = interval
 	}
 	if state := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(state) {
 		policy.stateDir = state
