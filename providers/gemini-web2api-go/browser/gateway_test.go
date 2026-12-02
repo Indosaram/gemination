@@ -284,7 +284,8 @@ func TestASendHeldForTheIntervalStopsWhenGooglesPageAppearsMeanwhile(t *testing.
 
 	// Another gateway using the same state directory meets Google's page while this send waits.
 	path := googleCooldownPath(os.Getenv("XDG_STATE_HOME"))
-	record := googleCooldownRecord{Until: clock.now().Add(time.Hour), Code: "google_sorry"}
+	until := clock.now().Add(time.Hour)
+	record := googleCooldownRecord{Until: &until, Code: "google_sorry"}
 	recorded := make(chan error, 1)
 	time.AfterFunc(interval/4, func() { recorded <- writeGoogleCooldown(path, record) })
 	response, body = g.chat(t, validChat)
@@ -369,7 +370,8 @@ func TestGoogleSorryPageStopsEverySlotOnTheMachine(t *testing.T) {
 
 func TestResendBlockedBySharedCooldownKeepsTheDeadline(t *testing.T) {
 	clock := newTestClock()
-	record := googleCooldownRecord{Until: clock.now().Add(15 * time.Minute), Code: "google_sorry"}
+	until := clock.now().Add(15 * time.Minute)
+	record := googleCooldownRecord{Until: &until, Code: "google_sorry"}
 	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := writeGoogleCooldown(googleCooldownPath(os.Getenv("XDG_STATE_HOME")), record); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -390,18 +392,26 @@ func TestResendBlockedBySharedCooldownKeepsTheDeadline(t *testing.T) {
 }
 
 func TestAnUnreadableGoogleCooldownRecordStopsSending(t *testing.T) {
-	g := startTestGateway(t, driverPlan{Reply: "unused"})
-	path := googleCooldownPath(os.Getenv("XDG_STATE_HOME"))
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
+	for _, scenario := range []struct{ name, record string }{
+		{"invalid JSON", "{"},
+		{"absent deadline", `{}`},
+		{"null deadline", `{"until":null}`},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			g := startTestGateway(t, driverPlan{Reply: "unused"})
+			path := googleCooldownPath(os.Getenv("XDG_STATE_HOME"))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(scenario.record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			response, body := g.chat(t, validChat)
+			assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
+			assertRetryHeaders(t, response, "3600", "false")
+			g.assertNoDriver(t)
+		})
 	}
-	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	response, body := g.chat(t, validChat)
-	assertAPIError(t, response, body, http.StatusTooManyRequests, "google_sorry_cooldown")
-	assertRetryHeaders(t, response, "3600", "false")
-	g.assertNoDriver(t)
 }
 
 func TestGoogleCooldownHoldsInMemoryWhenTheRecordCannotBeWritten(t *testing.T) {

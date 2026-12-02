@@ -106,8 +106,8 @@ func googleCooldownPath(stateDir string) string {
 }
 
 type googleCooldownRecord struct {
-	Until time.Time `json:"until"`
-	Code  string    `json:"code"`
+	Until *time.Time `json:"until"`
+	Code  string     `json:"code"`
 }
 
 // googleCooldown is the time left before any account may send again after
@@ -119,11 +119,11 @@ func (g *gateway) googleCooldown() time.Duration {
 	switch {
 	case err == nil:
 		var record googleCooldownRecord
-		if json.Unmarshal(data, &record) != nil {
+		if json.Unmarshal(data, &record) != nil || record.Until == nil {
 			return g.policy.sorryCooldown
 		}
 		if record.Until.After(until) {
-			until = record.Until
+			until = *record.Until
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return g.policy.sorryCooldown
@@ -153,7 +153,8 @@ func (g *gateway) refuseAfterBrowserCooldown(w http.ResponseWriter, err error) b
 // cannot write still stops this gateway.
 func (g *gateway) recordGoogleSorry() time.Duration {
 	g.sorryUntil = g.now().Add(g.policy.sorryCooldown)
-	if err := writeGoogleCooldown(g.sorryPath, googleCooldownRecord{Until: g.sorryUntil.UTC(), Code: "google_sorry"}); err != nil {
+	until := g.sorryUntil.UTC()
+	if err := writeGoogleCooldown(g.sorryPath, googleCooldownRecord{Until: &until, Code: "google_sorry"}); err != nil {
 		slog.Warn("The Google cooldown was not recorded for other gateways", "error", err)
 	}
 	return g.policy.sorryCooldown
