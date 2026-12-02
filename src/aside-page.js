@@ -319,9 +319,20 @@ globalThis.gemination = {
       await editor.press("Enter");
       sentAt = Date.now();
     } catch (error) {
+      let failure = error;
+      // A redirect during a DOM wait can look like a locator failure.
+      try {
+        checkGooglePage(tab.url());
+      } catch (pageError) {
+        if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
+      }
       await putBack();
-      await closeTab(tab);
-      throw error;
+      try {
+        await closeTab(tab);
+      } catch {
+        // Preserve the submit failure if the tab is already gone.
+      }
+      throw failure;
     }
   },
 

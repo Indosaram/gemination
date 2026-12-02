@@ -78,6 +78,33 @@ test("stops without sending when Google shows its unusual-traffic page instead o
   expect({ opened, closed, touched }).toEqual({ opened: 1, closed: 1, touched: 0 });
 });
 
+test.each(["account", "editor"])("preserves google_sorry when the $scenario wait redirects before send", async stage => {
+  let address = "https://gemini.google.com/u/1/app";
+  let sends = 0;
+  const closed: string[] = [];
+  const redirect = (waitingFor: string) => {
+    if (stage !== waitingFor) return;
+    address = sorryPage;
+    throw new Error("locator.waitFor: timed out");
+  };
+  await expect(runPage({
+    URL,
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: () => ({
+      url: () => address,
+      locator: () => ({ waitFor: () => redirect("account"), getAttribute: () => "Google Account (" + email + ")" }),
+      getByRole: () => ({ waitFor: () => redirect("editor"), press: () => { sends++; } }),
+    }),
+    closeTab: () => {
+      closed.push(address);
+      if (stage === "editor") throw new Error("the session already closed the tab");
+    },
+  })).rejects.toThrow("google_sorry");
+  expect({ sends, closed }).toEqual({ sends: 0, closed: [sorryPage] });
+});
+
 test.each([
   { stage: "at the resend decision", sentAt: 0 },
   // Too little budget remains for a resend decision, so the page waits with beforeDeadline.
