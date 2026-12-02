@@ -127,6 +127,29 @@ func checkCanceledDriver(t *testing.T, exitCode int, want error) {
 	}
 }
 
+func TestVerifiedToolReplyDoesNotRequireAnotherReceipt(t *testing.T) {
+	history := []requestMessage{{Role: "user", Content: "Inspect the fixture files"}}
+	g := startTestGateway(t, receiptPlan(1, boundCall("read", `{"path":"a.txt"}`)))
+	response, body := g.sendChat(t, receiptChat(history))
+	first := issuedCalls(t, response, body, 1)
+	history = append(history, first, requestMessage{Role: "tool", ToolCallID: first.ToolCalls[0].ID, Content: "first result"})
+	secondPlan := receiptPlan(2, boundCall("read", `{"path":"b.txt"}`))
+	secondPlan.UnavailableForNextTurn = true
+	g.replan(t, secondPlan)
+	response, body = g.sendChat(t, receiptChat(history))
+	second := issuedCalls(t, response, body, 1)
+	if g.continuation(t) == nil {
+		t.Fatal("expected the verified saved turn")
+	}
+	history = append(history, second, requestMessage{Role: "tool", ToolCallID: second.ToolCalls[0].ID, Content: "second result"})
+	g.replan(t, driverPlan{Reply: "Done."})
+	response, body = g.sendChat(t, receiptChat(history))
+	readCompletion(t, response, body)
+	if g.continuation(t) != nil || !strings.Contains(g.prompt(t), "first result") {
+		t.Fatal("next turn did not replay full public history")
+	}
+}
+
 func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
 	const privateReply = "private fixture browser reply"
 	tests := []struct {

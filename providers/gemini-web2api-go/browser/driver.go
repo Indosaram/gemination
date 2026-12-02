@@ -237,6 +237,7 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		LastSendAgeMS *int64               `json:"lastSendAgeMs"`
 		Models        []webMode            `json:"models"`
 		Conversation  *browserConversation `json:"conversation"`
+		Resumable     *bool                `json:"resumable"`
 	}
 	data := output.buffer.Bytes()
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
@@ -256,6 +257,14 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		if reply.Sends != 1 || c == nil || c.ID != prior.ID || c.Turns != prior.Turns+1 {
 			return driverReply{}, errDriverConversationMismatch
 		}
+	}
+	// A completed continuation still proves this reply even if its picker
+	// could not establish a safe starting point for another native turn.
+	if reply.Resumable != nil {
+		if *reply.Resumable || reply.Conversation == nil || request.Continuation == nil {
+			return driverReply{}, errDriverReply
+		}
+		reply.Conversation = nil
 	}
 	for _, mode := range reply.Models {
 		if !webModeID.MatchString(mode.ID) || strings.TrimSpace(mode.Label) == "" {

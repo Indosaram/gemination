@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
@@ -69,6 +70,63 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 		return nil, invalidRequest("Messages must contain text or tool calls.")
 	}
 	return formatted, nil
+}
+
+// Order complete batches for replay and return the trailing one, if any, for
+// native continuation. Receipt identity still uses history in arrival order.
+func orderToolResults(history []requestMessage, formatted []map[string]any) []map[string]any {
+	pending := make(map[string]string)
+	for i := 0; i < len(history); i++ {
+		message := history[i]
+		if message.Role == "tool" {
+			formatted[i]["name"] = pending[message.ToolCallID]
+			delete(pending, message.ToolCallID)
+			continue
+		}
+		if len(message.ToolCalls) == 0 {
+			continue
+		}
+		start := i + 1
+		if ordered := completedToolResults(message.ToolCalls, history[start:], formatted[start:]); ordered != nil {
+			end := start + len(ordered)
+			copy(formatted[start:end], ordered)
+			if end == len(history) {
+				return formatted[start:end]
+			}
+			i = end - 1
+			continue
+		}
+
+		// A partial or interleaved batch can't rely on position alone. Mark the
+		// assistant and its results without exposing client-controlled IDs.
+		formatted[i]["content"] = fmt.Sprintf("%s\n[Tool call batch %d]", formatted[i]["content"], start)
+		for j, call := range message.ToolCalls {
+			pending[call.ID] = fmt.Sprintf("%s (batch %d, call %d)", call.Function.Name, start, j+1)
+		}
+	}
+	return nil
+}
+
+func completedToolResults(calls []app.ToolCall, history []requestMessage, formatted []map[string]any) []map[string]any {
+	if len(history) < len(calls) {
+		return nil
+	}
+	byID := make(map[string]map[string]any, len(calls))
+	for i, result := range history[:len(calls)] {
+		if result.Role != "tool" {
+			return nil
+		}
+		byID[result.ToolCallID] = formatted[i]
+	}
+	ordered := make([]map[string]any, 0, len(calls))
+	for _, call := range calls {
+		result, found := byID[call.ID]
+		if !found {
+			return nil
+		}
+		ordered = append(ordered, result)
+	}
+	return ordered
 }
 
 func textContent(content any) (string, bool) {

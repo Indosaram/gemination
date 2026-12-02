@@ -62,6 +62,7 @@ let savedHref;
 let prepared = false;
 let wanted = request.webModel;
 let cancelled = false;
+let googleSorry = false;
 let cleanup;
 const closedTabs = new Set();
 let tab;
@@ -81,6 +82,7 @@ let restoring;
 let savedPreference;
 
 function active() {
+  if (googleSorry) throw new Error("google_sorry");
   if (cancelled) throw new Error("browser_cancelled");
 }
 
@@ -96,7 +98,10 @@ async function closeOwned(chat) {
 // cooldown.
 function checkGooglePage(href) {
   const url = new URL(href);
-  if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) throw new Error("google_sorry");
+  if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
 }
 
 // Throws account_mismatch unless href is this account's Gemini chat. A fresh
@@ -110,10 +115,24 @@ function checkAddress(href, freshChat, expectedHref = savedHref) {
   if (expectedHref && href !== expectedHref) throw new Error("conversation_mismatch");
 }
 
+function savedChatId(href) {
+  const url = new URL(href);
+  const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
+  const suffix = url.pathname.slice(root.length + 1);
+  return !url.search && !url.hash && url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
+}
+
 async function chatStarted(chat) {
   const href = chat.url();
   checkAddress(href, false);
-  if (bindEditor && !continuation) return (await inspectChat("progress", replyDeadline, chat)).started;
+  if (bindEditor && !continuation) {
+    const state = await inspectChat("progress", replyDeadline, chat);
+    const id = savedChatId(state.href);
+    if (!id) checkAddress(state.href, true);
+    if (id || state.turns) return true;
+    if (!state.sent) throw new Error("conversation_mismatch");
+    return false;
+  }
   return href !== sentHref || (await chat.locator("model-response").count()) > 0;
 }
 
@@ -175,6 +194,7 @@ const pickerTimeout = () => Math.min(5_000, remainingTime());
 
 // Closes the open picker.
 async function closePicker() {
+  checkGooglePage(tab.url());
   const checked = tab.locator(checkedMode);
   await checked.press("Escape", { timeout: pickerTimeout() });
   await checked.waitFor({ state: "hidden", timeout: pickerTimeout() });
@@ -191,18 +211,26 @@ async function openLevels() {
   await row.click({ timeout: pickerTimeout() });
   const items = tab.locator('[id="' + menu + '"] [role="menuitem"]');
   await items.nth(0).waitFor({ state: "visible", timeout: pickerTimeout() });
-  const levels = [];
-  for (let i = 0, count = await items.count(); i < count; i++) {
-    levels.push(await items.nth(i).evaluate(node => ({
-      label: (node.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim(),
-      selected: node.classList.contains("selected") || node.getAttribute("aria-checked") === "true",
-    })));
-  }
+  // Bind all levels, the owning mode and the account to the same DOM read.
+  const observed = await items.nth(0).evaluate((node, menuId) => {
+    const page = node.ownerDocument;
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
+    const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+    const menu = page.getElementById(menuId);
+    const levels = menu?.contains(node) ? Array.from(menu.querySelectorAll('[role="menuitem"]'), item => ({
+      label: (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+      selected: item.classList.contains("selected") || item.getAttribute("aria-checked") === "true",
+    })) : [];
+    const mode = row?.getAttribute("aria-controls") === menuId && checked.length === 1 ? checked[0].getAttribute("data-mode-id") : undefined;
+    return { href: page.location.href, label: account?.getAttribute("aria-label"), mode, levels };
+  }, menu);
+  const { levels } = observed;
   const labels = new Set(levels.map(level => level.label));
   if (labels.has("") || labels.size !== levels.length || levels.filter(level => level.selected).length !== 1) {
     throw new Error("web_model_mismatch");
   }
-  return { items, levels };
+  return { items, levels, observed };
 }
 
 function readMode(node) {
@@ -218,12 +246,13 @@ function readMode(node) {
 async function readPicker(levelsOf = () => false, original) {
   await tab.locator(modeMenu).click({ timeout: pickerTimeout() });
   const checked = tab.locator(checkedMode);
+  const captureOwner = original || (continuation && !savedHref);
   let id;
   let levels;
   const listed = [];
   try {
     await checked.waitFor({ state: "visible", timeout: pickerTimeout() });
-    if (original) {
+    if (captureOwner) {
       // Capture the native mode change before listing more options or closing
       // the menu. Either can fail after navigation has changed the preference.
       const observed = await checked.evaluate(node => {
@@ -231,10 +260,10 @@ async function readPicker(levelsOf = () => false, original) {
         const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
         return { id: node.getAttribute("data-mode-id"), href: page.location.href, label: account?.getAttribute("aria-label") };
       });
-      checkAddress(observed.href, false);
+      checkAddress(observed.href, !savedHref);
       checkLabel(observed.label);
       id = observed.id;
-      if (id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
+      if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
         savedPreference = { mode: { original: original.id, selected: id, applied: true } };
       }
     } else {
@@ -245,25 +274,31 @@ async function readPicker(levelsOf = () => false, original) {
       listed.push(await items.nth(i).evaluate(readMode));
     }
     if (levelsOf(id)) {
+      let observed;
       try {
-        ({ levels } = await openLevels());
+        ({ levels, observed } = await openLevels());
       } catch {
         // The checked mode's levels stay unknown.
+      }
+      if (captureOwner && observed) {
+        checkAddress(observed.href, !savedHref);
+        checkLabel(observed.label);
+        if (observed.mode !== id) throw new Error("web_model_mismatch");
+      }
+      if (original && original.id === id) {
+        const before = selectedLevel(original);
+        const selected = selectedLevel({ levels });
+        if (before !== selected) {
+          if (!before || !selected) throw new Error("web_model_mismatch");
+          savedPreference = { level: { mode: id, original: before, selected } };
+        }
       }
     }
     const current = await checked.evaluate(readMode);
     if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
       throw new Error("web_model_mismatch");
     }
-    if (original && original.id === id) {
-      const before = selectedLevel(original);
-      const selected = selectedLevel({ levels });
-      if (before !== selected) {
-        if (!before || !selected) throw new Error("web_model_mismatch");
-        await verifyDispatchAccount();
-        savedPreference = { level: { mode: id, original: before, selected } };
-      }
-    }
+    if (original) await verifyDispatchAccount();
   } finally {
     await closePicker();
   }
@@ -509,17 +544,8 @@ function inspectTurn(root, spec) {
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
   const binding = Symbol.for("gemination.verifiedTurn");
-  if (spec.action === "progress") {
-    const started = identity.href !== spec.sentHref || turns > 0;
-    if (!started && !document[binding]?.sent) return { ...identity, error: "conversation_mismatch" };
-    return { ...identity, started };
-  }
-  if (spec.action === "historyState") {
-    const complete = document.readyState === "complete" &&
-      !Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node => node.getClientRects().length) &&
-      Array.from(responses).every(response => response.querySelector("message-actions copy-button button"));
-    return { ...identity, turns, complete };
-  }
+  if (spec.action === "progress") return { ...identity, turns, sent: document[binding]?.sent === true };
+  if (spec.action === "historyState") return { ...identity, turns };
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
   const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
@@ -544,17 +570,16 @@ function inspectTurn(root, spec) {
   }
   if (spec.action === "send") {
     if (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root) return { ...identity, error: "conversation_mismatch" };
+    if ((root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n")) return { ...identity, error: "conversation_mismatch" };
     const buttons = document.querySelectorAll('[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])');
-    const button = buttons.length === 1 ? buttons[0] : undefined;
-    if (!button?.isConnected || button.ownerDocument !== document || button.closest('[aria-hidden="true"], [inert]') ||
-        !button.getClientRects().length || getComputedStyle(button).visibility !== "visible" ||
-        (root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n")) {
-      return { ...identity, error: "conversation_mismatch" };
-    }
+    const visible = Array.from(buttons).filter(button => button.isConnected && button.ownerDocument === document &&
+      !button.closest('[aria-hidden="true"], [inert]') && getComputedStyle(button).visibility === "visible" &&
+      Array.from(button.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    if (visible.length !== 1) return { ...identity, waitingForSend: true };
     // No await or live locator between this document's checks and its UI action.
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     bound.sent = true;
-    button.click();
+    visible[0].click();
     return identity;
   }
   return { ...identity, turns, text: read(responses[spec.turns]) };
@@ -563,7 +588,7 @@ function inspectTurn(root, spec) {
 async function inspectChat(action, deadline = replyDeadline, chat = tab) {
   const root = action === "reply" || action === "progress" ? chat.locator("body") : chat.getByRole("textbox", { name: /Gemini/i });
   const result = await beforeDeadline(() => root.evaluate(inspectTurn, {
-    action, href: savedHref ?? chat.url(), email: request.email, turns: continuation?.turns ?? 0, sentHref,
+    action, href: savedHref ?? (action === "progress" ? undefined : chat.url()), email: request.email, turns: continuation?.turns ?? 0,
     replyHash: continuation?.replyHash, prompt: action === "send" ? request.prompt : undefined, deadline,
   }), deadline);
   checkAddress(result.href, action === "history" || action === "send");
@@ -574,22 +599,14 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab) {
 
 async function verifySavedHistory() {
   const previous = tab.locator("model-response").nth(continuation.turns - 1).locator("message-actions copy-button button");
-  let sawEmpty = false;
-  for (;;) {
+  try {
+    await previous.waitFor({ state: "visible", timeout: Math.min(12_000, remainingTime()) });
+  } catch (error) {
+    if (!isTimeout(error)) throw error;
+    checkGooglePage(tab.url());
     const state = await inspectChat("historyState");
-    // A completed response distinguishes a loaded transcript from the initially
-    // empty editor. Give an empty document an interval to mount its history.
-    if (state.complete && state.turns !== continuation.turns && (state.turns || sawEmpty)) {
-      throw new Error("conversation_mismatch");
-    }
-    sawEmpty = state.complete && state.turns === 0;
-    try {
-      await previous.waitFor({ state: "visible", timeout: Math.min(1_000, remainingTime()) });
-      break;
-    } catch (error) {
-      if (!isTimeout(error)) throw error;
-      checkGooglePage(tab.url());
-    }
+    if (state.turns !== continuation.turns) throw new Error("conversation_mismatch");
+    throw new Error("browser_timeout");
   }
   await inspectChat("history");
 }
@@ -642,7 +659,7 @@ function isIdentityFailure(error) {
 }
 
 async function failSubmit(error, recoverFirst = false) {
-  let failure = error;
+  let failure = googleSorry ? new Error("google_sorry") : error;
   const owned = [tab, stalled?.tab];
   // A redirect during a DOM wait can look like a locator failure.
   for (const chat of owned) {
@@ -678,6 +695,7 @@ async function failSubmit(error, recoverFirst = false) {
 
 globalThis.gemination = {
   get navigations() { return navigations; },
+  get googleSorry() { return googleSorry; },
   cancel() {
     cancelled = true;
     if (!cleanup) {
@@ -701,10 +719,8 @@ globalThis.gemination = {
       canResume = request.includeConversation === true;
       tab = candidate;
       active();
-      if (stalled) {
-        checkGooglePage(tab.url());
-        if (await resumeFirstChat()) return false;
-      }
+      checkGooglePage(tab.url());
+      if (stalled && await resumeFirstChat()) return false;
       await snapshot(tab, { interactive: true });
       await verifyAccount(true);
       if (continuation) {
@@ -774,8 +790,13 @@ globalThis.gemination = {
       // On a resend, Enter must leave the full reply margin even if the editor waits.
       const sendDeadline = stalled ? replyDeadline - resendSendMargin : replyDeadline;
       active();
-      if (bindEditor) await inspectChat("send", sendDeadline);
-      else await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
+      if (bindEditor) {
+        if ((await inspectChat("send", sendDeadline)).waitingForSend) {
+          prepared = true;
+          console.log("GEMINATION_WAIT_FOR_SEND/1");
+          return false;
+        }
+      } else await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
       sentAt = Date.now();
       return true;
     } catch (error) {
@@ -824,12 +845,10 @@ globalThis.gemination = {
       if (continuation || request.includeConversation) {
         const result = await inspectChat("reply");
         if (!result.text) throw new Error("empty_response");
-        const url = new URL(result.href);
-        const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
-        const suffix = url.pathname.slice(root.length + 1);
-        const id = !url.search && !url.hash && url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
-        const conversation = canResume && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
-        console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation }));
+        const id = savedChatId(result.href);
+        const conversation = (continuation || canResume) && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
+        const resumable = continuation && conversation && !canResume ? false : undefined;
+        console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation, resumable }));
         return;
       }
       const responses = tab.locator("model-response");

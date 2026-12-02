@@ -96,6 +96,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		return submission{}, problem
 	}
 	tools.nonce = app.NewToolNonce()
+	results := orderToolResults(history, messages)
 	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce)
 	if strings.TrimSpace(prompt) == "" {
 		return submission{}, invalidRequest("Messages must contain text or tool calls.")
@@ -104,7 +105,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if len(tools.allowed) > 0 {
 		if scope, ok := continuationScope(data); ok {
 			s.scope, s.history = scope, history
-			s.results = completedToolResults(history, messages)
+			s.results = results
 		}
 	}
 	// Only a complete batch could replace the full prompt with a shorter one.

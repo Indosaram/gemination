@@ -248,26 +248,57 @@ func TestContinuationMismatchClosesTheTurnWithoutRetry(t *testing.T) {
 }
 
 func TestContinuationPreservesMixedToolRejection(t *testing.T) {
-	const task = "Read the fixture file."
+	const task = "Read both fixture files."
 	history := []requestMessage{{Role: "user", Content: task}}
-	reply := boundCall("read", `{"path":"index.html"}`) + "\n\n" + boundCall("write", `{"path":"secret-rejected-path"}`)
+	reply := strings.Join([]string{
+		boundCall("read", `{"path":"first.txt"}`),
+		boundCall("write", `{"path":"secret-rejected-path"}`),
+		boundCall("read", `{"path":"second.txt"}`),
+	}, "\n\n")
 	g := startTestGateway(t, receiptPlan(1, reply))
 	response, body := g.sendChat(t, receiptChat(history))
-	issued := issuedCalls(t, response, body, 1)
+	issued := issuedCalls(t, response, body, 2)
 	note := issued.Content.(*string)
-	if note == nil || !strings.Contains(*note, `did not run tool call "write"`) || issued.ToolCalls[0].Function.Name != "read" {
+	if note == nil || !strings.Contains(*note, `did not run tool call "write"`) ||
+		issued.ToolCalls[0].Function.Name != "read" || issued.ToolCalls[1].Function.Name != "read" {
 		t.Fatalf("unexpected mixed completion: %s", body)
 	}
 	firstNonce := requestNonce(t, g)
-	history = append(history, issued, requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[0].ID, Content: "fixture result"})
+	history = append(history, issued)
+	first := requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[0].ID, Content: "first result"}
+	second := requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[1].ID, Content: "second result"}
+	followUp := requestMessage{Role: "user", Content: "Summarize both."}
 	g.replan(t, driverPlan{Reply: "Done."})
-	response, body = g.sendChat(t, receiptChat(history))
-	prompt := g.prompt(t)
-	assertOrderedPromptParts(t, prompt, []string{task, *note, `{"path":"index.html"}`, "fixture result"})
-	for _, private := range []string{firstNonce, fixtureChatID, issued.ToolCalls[0].ID, "secret-rejected-path"} {
-		if strings.Contains(prompt, private) {
-			t.Fatal("mixed completion replay exposed an identifier or rejected argument")
-		}
+	for _, tc := range []struct {
+		name    string
+		after   []requestMessage
+		ordered []string
+	}{
+		{"latest batch", []requestMessage{second, first}, []string{"first result", "second result"}},
+		{
+			"earlier batch", []requestMessage{second, first, {Role: "assistant", Content: "Done."}, followUp},
+			[]string{"first result", "second result", "Done.", "Summarize both."},
+		},
+		{"partial batch", []requestMessage{second}, []string{"read (batch 2, call 2)]: second result"}},
+		{
+			"interleaved batch", []requestMessage{second, followUp, first},
+			[]string{"read (batch 2, call 2)]: second result", "Summarize both.", "read (batch 2, call 1)]: first result"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response, body := g.sendChat(t, receiptChat(append(history, tc.after...)))
+			readCompletion(t, response, body)
+			prompt := g.prompt(t)
+			prefix := []string{task, *note, `{"path":"first.txt"}`, `{"path":"second.txt"}`}
+			assertOrderedPromptParts(t, prompt, append(prefix, tc.ordered...))
+			if g.continuation(t) != nil {
+				t.Fatal("mixed completion selected a private conversation")
+			}
+			for _, private := range []string{firstNonce, fixtureChatID, issued.ToolCalls[0].ID, issued.ToolCalls[1].ID, "secret-rejected-path"} {
+				if strings.Contains(prompt, private) {
+					t.Fatal("mixed completion replay exposed an identifier or rejected argument")
+				}
+			}
+		})
 	}
-	readCompletion(t, response, body)
 }

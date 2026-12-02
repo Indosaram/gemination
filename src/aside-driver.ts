@@ -29,6 +29,7 @@ const replySchema = z.object({
   text: z.string().min(1),
   models: z.array(z.object({ ...webMode, thinking: z.array(z.string().min(1)).optional() }).strict()).min(1).optional(),
   conversation: conversation.optional(),
+  resumable: z.literal(false).optional(),
 });
 const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
@@ -37,6 +38,11 @@ const replResult = z.object({
 const replyPrefix = "GEMINATION_REPLY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
 const continueFrame = "GEMINATION_CONTINUE/1";
+const waitForSendFrame = "GEMINATION_WAIT_FOR_SEND/1";
+const cooldownFrame = "GEMINATION_COOLDOWN/1";
+const cleanupCode = `
+  try { await globalThis.gemination?.cancel(); }
+  finally { if (globalThis.gemination?.googleSorry === true) console.log(${JSON.stringify(cooldownFrame)}); }`;
 const submitPrefix = "GEMINATION_SUBMIT/1 ";
 const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
 const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|google_sorry_cooldown|web_model_mismatch|conversation_mismatch)$/;
@@ -137,23 +143,38 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
   let navigations = 0;
-  async function submitStep(step: string, program = ""): Promise<boolean> {
+  async function submitStep(step: string, program = ""): Promise<"done" | "resume" | "waiting"> {
     const lines = await repl(program + submitCode(step));
     const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
     if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
     navigations = Number(status[1]);
     if (status[2]) throw pageFailure(status[2]);
-    return !lines.includes(continueFrame);
+    if (lines.includes(waitForSendFrame)) {
+      if (!lines.includes(continueFrame)) throw new BrowserDriverError("missing_verified_browser_submit");
+      return "waiting";
+    }
+    return lines.includes(continueFrame) ? "resume" : "done";
   }
 
   async function send(program = ""): Promise<boolean> {
-    if (!(await submitStep("gemination.prepare()", program))) return false;
-    const cooldown = await sharedCooldownActive(cooldownPath);
-    return submitStep(`gemination.submit(${cooldown})`);
+    const prepared = await submitStep("gemination.prepare()", program);
+    if (prepared === "resume") return false;
+    if (prepared !== "done") throw new BrowserDriverError("missing_verified_browser_submit");
+    for (;;) {
+      stop.signal.throwIfAborted();
+      const cooldown = await sharedCooldownActive(cooldownPath);
+      const result = await submitStep(`gemination.submit(${cooldown})`);
+      if (result !== "waiting") return result === "done";
+      if (cooldown) throw pageFailure("google_sorry_cooldown");
+      // Keep the same editor. The next dispatch must re-read the machine-wide
+      // cooldown, since it may have changed while the button was unavailable.
+      await Bun.sleep(200);
+    }
   }
 
   let pageStarted = false;
   let pageSettled = false;
+  let confirmedSorry = false;
   try {
     await client.connect(transport, options);
     const input = JSON.stringify({
@@ -192,6 +213,7 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     if (error instanceof BrowserDriverError && error.exitCode === sorryExit) {
       // The page has already run its cleanup before returning this status.
       // Preserve the confirmed network cooldown even at the driver deadline.
+      confirmedSorry = true;
       pageSettled = true;
       throw error;
     }
@@ -206,12 +228,17 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
       // own deadline so it can also finish after a client disconnect.
       const cleanup = AbortSignal.timeout(6_000);
       try {
-        await repl("await globalThis.gemination?.cancel();", { signal: cleanup, timeout: 6_000 });
+        const status = await repl(cleanupCode, { signal: cleanup, timeout: 6_000 });
+        confirmedSorry = status.includes(cooldownFrame);
       } catch {
         // A disconnected Aside session can no longer accept a cleanup command.
       }
     }
-    await client.close();
+    try {
+      await client.close();
+    } finally {
+      if (confirmedSorry) throw pageFailure("google_sorry");
+    }
   }
 }
 

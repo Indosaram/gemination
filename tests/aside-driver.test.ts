@@ -14,7 +14,7 @@ const pageScript = new Script(`(async () => {
 })()`);
 
 type PageState = Record<string, unknown> & {
-  gemination?: { readonly navigations: number; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
+  gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
 function evaluateInPage<T>(read: () => T, href: string, label: string | null = "Google Account: Example (" + email + ")"): T {
@@ -83,11 +83,13 @@ test("stops without sending when Google shows its unusual-traffic page instead o
   let opened = 0;
   let closed = 0;
   let touched = 0;
+  const closing = Promise.withResolvers<void>();
+  const releaseClose = Promise.withResolvers<void>();
   const browserState: PageState = {
-    URL,
+    URL, setTimeout, clearTimeout,
     request: { email, prompt: "fixture" },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
-    snapshot: () => ({ tree: "", diff: "" }),
+    snapshot: () => { touched++; },
     openTab: () => {
       opened++;
       return {
@@ -96,10 +98,17 @@ test("stops without sending when Google shows its unusual-traffic page instead o
         getByRole: () => ({ waitFor: () => { touched++; }, fill: () => { touched++; }, press: () => { touched++; } }),
       };
     },
-    closeTab: () => { closed++; },
+    closeTab: () => { closed++; closing.resolve(); return releaseClose.promise; },
   };
 
-  await expect(runPage(browserState)).rejects.toThrow("google_sorry");
+  expect(browserState.gemination?.googleSorry).toBeUndefined();
+  const running = runPage(browserState);
+  await closing.promise;
+  expect(browserState.gemination?.googleSorry).toBe(true);
+  await browserState.gemination?.cancel();
+  releaseClose.resolve();
+  await expect(running).rejects.toThrow("google_sorry");
+  expect(browserState.gemination?.googleSorry).toBe(true);
   expect({ opened, closed, touched }).toEqual({ opened: 1, closed: 1, touched: 0 });
 });
 
@@ -811,6 +820,7 @@ function pickerPage({
       let visibleAccount = id === "tab-2" && replacementFails === "second progress check" ? "other@example.org" : undefined;
       let visibleHref = url;
       let restoreOpens = 0;
+      let levelListRead = false;
       const changePicker = (during: PickerChange["during"]) => {
         if (!sent || during !== pickerChange?.during) return;
         if (pickerChange.account) visibleAccount = pickerChange.account;
@@ -894,7 +904,7 @@ function pickerPage({
           return {
             count: () => Number(open && checked in levels),
             getAttribute: (name: string) => open && name === "aria-controls" ? menuId : timedOut("getAttribute"),
-            click: () => { if (!open) timedOut("click"); thinking.opens++; submenuOpen = submenu; },
+            click: () => { if (!open) timedOut("click"); thinking.opens++; submenuOpen = submenu; levelListRead = false; },
           };
         }
         if (selector === '[id="' + menuId + '"] [role="menuitem"]') {
@@ -903,15 +913,16 @@ function pickerPage({
             count: () => shown().length,
             nth: (i: number) => ({
               waitFor: ({ state: wanted }: { state: string }) => { if ((shown()[i] !== undefined) !== (wanted === "visible")) timedOut("waitFor"); },
-              evaluate: <T>(read: (node: unknown) => T) => {
+              evaluate: <T>(read: (node: unknown, argument?: string) => T, argument?: string) => {
                 const label = shown()[i];
                 if (label === undefined) return timedOut("evaluate");
                 const option = levelItem(label);
                 const result = read({
                   ...option, ownerDocument: pickerDocument,
                   getAttribute: (name: string) => name === "role" ? "menuitem" : option.getAttribute(name),
-                });
-                if (i === shown().length - 1) {
+                }, argument);
+                if (!levelListRead) {
+                  levelListRead = true;
                   if (restoreOpens === 2) changePicker("reopened level read");
                   onLevelRead?.();
                 }
@@ -1006,7 +1017,7 @@ function pickerPage({
     },
   };
   const state: PageState = browser;
-  return { state, openTab: browser.openTab, trace, thinking, changeSelection, elapsed: () => now, startFirst: (answer: string) => { lateFirstReply = answer; } };
+  return { state, openTab: browser.openTab, trace, thinking, changeSelection, elapsed: () => now, advance: (ms: number) => { now += ms; }, startFirst: (answer: string) => { lateFirstReply = answer; } };
 }
 
 const savedId = "fixture_saved-1";
@@ -1029,34 +1040,44 @@ type HistoryFixture = {
   readonly includeConversation?: boolean;
   readonly defaultModeId?: string;
   readonly expectedTurns?: number;
-  readonly loadAfterWait?: boolean;
+  readonly initialTurns?: number;
+  readonly loadAfterMs?: number;
+  readonly onSavedModeRead?: (view: HistoryState["view"]) => void;
+  readonly onSavedLevelRead?: (view: HistoryState["view"]) => void;
   readonly failOpenedModeRead?: boolean;
   readonly answers?: readonly (string | undefined)[];
 };
 
 type HistoryState = {
-  readonly view: { href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendVisible: boolean };
+  readonly view: { href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean; sendVisible: boolean };
   readonly transcript: FakeElement[];
 };
 
 function historyPage(options: HistoryFixture = {}) {
-  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendVisible: true };
+  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true };
   let nextDocumentAccount: string | undefined;
   let failOpenedRead = options.failOpenedModeRead;
+  let afterSavedMode = options.onSavedModeRead;
+  let afterSavedLevel = options.onSavedLevelRead;
   const page = pickerPage({ ...options, checkedMode: options.initialMode, visiblePage: () => view, onModeRead() {
     if (failOpenedRead && view.href !== savedRoot) {
       failOpenedRead = false;
       throw new Error("mode list disappeared");
     }
+    if (view.href !== savedRoot && afterSavedMode) { afterSavedMode(view); afterSavedMode = undefined; }
+  }, onLevelRead() {
+    if (view.href !== savedRoot && afterSavedLevel) { afterSavedLevel(view); afterSavedLevel = undefined; }
   } });
   const state: PageState = { ...page.state, setTimeout, clearTimeout, request: {
     email, prompt: "fixture", allowResend: true, includeConversation: options.includeConversation ?? true,
     webModel: options.webModel, defaultModeId: options.defaultModeId, listModels: options.listModels,
     continuation: options.fresh ? undefined : { id: savedId, turns: options.expectedTurns ?? 1, replyHash: options.hash ?? replyHash(quotedReply) },
   } };
-  const transcript = options.fresh ? [] : [element("div", element("blockquote", codeBlock(oldCall)))];
-  let loading = options.loadAfterWait;
+  const oldResponse = () => element("div", element("blockquote", codeBlock(oldCall)));
+  const transcript = Array.from({ length: options.initialTurns ?? (options.fresh ? 0 : 1) }, oldResponse);
+  let mountAt = options.loadAfterMs;
   const historyWaits: number[] = [];
+  let onProgress: (() => void) | undefined;
   state.openTab = (url: string) => {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
@@ -1070,12 +1091,12 @@ function historyPage(options: HistoryFixture = {}) {
     };
     const makeDocument = () => ({
       get defaultView(): { document: object } { return { document: doc }; },
-      get readyState() { return loading ? "loading" : "complete"; },
+      readyState: "complete",
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector),
       querySelectorAll(selector: string): object[] {
         if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block], querySelector: () => ({}) }));
-        if (selector.includes("send-button-container") && view.sendVisible) return [{
-          ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{}], click: send,
+        if (selector.includes("send-button-container") && (view.sendEnabled || !selector.includes(":enabled"))) return [{
+          ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send,
         }];
         return [];
       },
@@ -1101,16 +1122,23 @@ function historyPage(options: HistoryFixture = {}) {
         return snapshot;
       },
       locator(selector: string) {
-        if (selector === "body") return { evaluate };
+        if (selector === "body") return { evaluate(read: Parameters<typeof evaluate>[0], spec: { action: string }) {
+          if (spec.action === "progress") { onProgress?.(); onProgress = undefined; }
+          return evaluate(read, spec);
+        } };
         if (selector === "model-response") return {
           count: () => transcript.length,
           nth: (index: number) => ({ locator: () => ({ waitFor: ({ timeout }: { timeout: number }) => {
             historyWaits.push(timeout);
-            if (loading) {
-              transcript.push(element("div", element("blockquote", codeBlock(oldCall))));
-              loading = false;
+            if (transcript[index]) return;
+            if (mountAt !== undefined && mountAt - page.elapsed() <= timeout) {
+              page.advance(mountAt - page.elapsed());
+              while (transcript.length <= index) transcript.push(oldResponse());
+              mountAt = undefined;
+              return;
             }
-            if (!transcript[index]) throw new Error("timed out waiting for toolbar");
+            page.advance(timeout);
+            throw new Error("timed out waiting for toolbar");
           } }) }),
         };
         return tab.locator(selector);
@@ -1121,7 +1149,10 @@ function historyPage(options: HistoryFixture = {}) {
       }),
     };
   };
-  return { ...page, state, transcript, view, historyWaits, navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; } };
+  return { ...page, state, transcript, view, historyWaits,
+    duringProgress(action: () => void) { onProgress = action; },
+    navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; },
+  };
 }
 
 test.each([true, false])("emits only the new turn with its verified chat id (fresh %p)", async fresh => {
@@ -1159,6 +1190,36 @@ test("refuses a replaced draft in the prepared fresh editor", async () => {
   expect(page.trace.sends).toEqual([]);
 });
 
+test.each([
+  { scenario: "the fresh editor enables Send", fresh: true },
+  { scenario: "the saved editor enables Send", fresh: false },
+  { scenario: "the draft changes before Send enables", fresh: true, error: "conversation_mismatch", draft: "changed" },
+  { scenario: "the account changes before Send enables", fresh: false, error: "account_mismatch", account: "second@example.org" },
+  { scenario: "a shared cooldown starts before Send enables", fresh: true, error: "google_sorry_cooldown", cooldown: true },
+  { scenario: "the enabled control never appears", fresh: false, error: "browser_timeout", expires: true },
+])("waits for the actionable control and rechecks its document when $scenario", async ({ fresh, draft, account, cooldown, expires, error }) => {
+  const page = historyPage({ fresh });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  if (fresh) page.view.sendEnabled = false;
+  else page.view.sendVisible = false;
+  if (expires) page.advance(109_900);
+  await expect(api.submit(false)).resolves.toBe(false);
+  expect(page.trace.frames).toEqual(["GEMINATION_WAIT_FOR_SEND/1"]);
+  expect(page.trace.sends).toEqual([]);
+  page.advance(200);
+  page.view.sendEnabled = !expires;
+  page.view.sendVisible = !expires;
+  if (draft) page.view.prompt = draft;
+  if (account) page.view.email = account;
+  if (error) await expect(api.submit(Boolean(cooldown))).rejects.toThrow(error);
+  else await expect(api.submit(false)).resolves.toBe(true);
+  expect(page.trace.fills).toHaveLength(1);
+  expect(page.trace.opened).toHaveLength(fresh ? 1 : 2);
+  expect(page.trace.sends).toEqual(error ? [] : [fresh ? primary.id : quick.id]);
+});
+
 test.each([false, true])("checks the original account before authorizing a stalled fresh resend (account changed %p)", async changed => {
   const page = historyPage({ fresh: true, answers: [undefined] });
   page.view.answered = false;
@@ -1174,6 +1235,32 @@ test.each([false, true])("checks the original account before authorizing a stall
 });
 
 test.each([
+  { href: savedRoot + "/" + savedId },
+  { href: savedRoot + "/folder/other", error: "account_mismatch" },
+  { href: "https://example.org/u/1/app/other", error: "account_mismatch" },
+  { href: savedRoot + "/" + savedId, account: "other@example.org", error: "account_mismatch" },
+])("checks the DOM location when the first chat ID appears during the progress check %p", async ({ href, account, error }) => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.duringProgress(() => {
+    page.view.href = href;
+    if (account) page.view.email = account;
+    page.transcript.push(element("div", "late answer"));
+  });
+  const finish = page.state.gemination!.finish(true);
+  if (error) {
+    await expect(finish).rejects.toThrow(error);
+    expect(page.trace.frames).toEqual([]);
+  } else {
+    await finish;
+    expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length))).toEqual({ text: "late answer", conversation: { id: savedId, turns: 1 } });
+  }
+  expect(page.trace.sends).toHaveLength(1);
+});
+
+test.each([
   { picker: false, listModels: false },
   { initialMode: quick, submenu: false, listModels: true },
   { initialMode: quick, submenu: false, webModel: primary },
@@ -1183,7 +1270,17 @@ test.each([
   const frame = JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length));
   expect(frame.text).toBe("new answer");
   expect(frame.conversation).toBeUndefined();
+  expect(frame.resumable).toBeUndefined();
   expect(page.trace.sends).toHaveLength(1);
+});
+
+test("returns verified follow-up coordinates without another receipt when the saved picker's levels are unreadable", async () => {
+  const page = historyPage({ submenu: false });
+  await runPage(page.state);
+  expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length))).toEqual({
+    text: "new answer", conversation: { id: savedId, turns: 2 }, resumable: false,
+  });
+  expect(page.trace.sends).toEqual([quick.id]);
 });
 
 test("restores the observed saved-chat mode if enumerating its picker fails", async () => {
@@ -1192,17 +1289,40 @@ test("restores the observed saved-chat mode if enumerating its picker fails", as
   expect({ choices: page.trace.choices, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ choices: [primary.id], fills: [], sends: [] });
 });
 
+test.each([
+  { scenario: "the tab opens another chat on this account", expected: "Low", error: "conversation_mismatch" },
+  { scenario: "the user selects High in the other chat", userLevel: "High", expected: "High", error: "conversation_mismatch" },
+  { scenario: "the tab switches accounts after the read", newAccount: true, expected: "Medium", error: "account_mismatch" },
+  { scenario: "another account supplied the observed level", otherAtRead: true, expected: "Medium", error: "account_mismatch" },
+])("restores only the owned level recorded at the saved-chat read when $scenario", async ({ userLevel, newAccount, otherAtRead, expected, error }) => {
+  const page = historyPage({
+    initialMode: quick, savedMode: quick, savedLevel: "Medium",
+    onSavedModeRead(view) { if (otherAtRead) view.email = "second@example.org"; },
+    onSavedLevelRead(view) {
+      if (!newAccount) view.href = savedRoot + "/other";
+      view.email = newAccount ? "second@example.org" : email;
+      if (userLevel) page.changeSelection({ thinking: userLevel });
+    },
+  });
+  await expect(runPage(page.state)).rejects.toThrow(error);
+  expect(page.thinking.selected[quick.id]).toBe(expected);
+  expect(page.thinking.choices).toEqual(expected === "Low" ? ["Low"] : []);
+  expect(page.trace.sends).toEqual([]);
+});
+
 test("rejects a completed shortened history before the reply deadline", async () => {
   const page = historyPage({ expectedTurns: 2 });
   await expect(runPage(page.state)).rejects.toThrow("conversation_mismatch");
-  expect(page.historyWaits).toEqual([]);
+  expect(page.historyWaits).toEqual([12_000]);
+  expect(page.elapsed()).toBe(12_000);
   expect(page.trace.fills).toEqual([]);
   expect(page.trace.sends).toEqual([]);
 });
 
-test("waits for the remaining saved responses while the document loads", async () => {
-  const page = historyPage({ expectedTurns: 2, loadAfterWait: true });
+test.each([0, 1])("waits for saved history that mounts asynchronously after first paint with %i responses", async initialTurns => {
+  const page = historyPage({ expectedTurns: 2, initialTurns, loadAfterMs: 3_200 });
   await runPage(page.state);
+  expect(page.elapsed()).toBe(3_200);
   expect(page.trace.sends).toEqual([quick.id]);
   expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length)).conversation.turns).toBe(3);
 });
@@ -1215,7 +1335,6 @@ const dispatchChanges: { scenario: string; change: (page: HistoryState) => void;
   { scenario: "a parallel turn is appended", change: page => { page.transcript.push(element("div", "parallel reply")); } },
   { scenario: "the editor is detached", change: page => { page.view.attached = false; } },
   { scenario: "the editor draft is replaced", change: page => { page.view.prompt = "another draft"; } },
-  { scenario: "the enabled send control disappears", change: page => { page.view.sendVisible = false; } },
   { scenario: "a replacement editor contains the same draft", change: page => { page.view.replaced = true; } },
 ];
 
@@ -1690,7 +1809,9 @@ async function runDriver(aside: string, prompt: string, allowResend = true, opti
   return { raw, error: error.trim(), code };
 }
 
-test.each([true, false])("closes the page on parent pipe EOF and finishes normally with an open pipe (disconnect %p)", async disconnect => {
+test.each([
+  { disconnect: false, refused: false }, { disconnect: true, refused: false }, { disconnect: true, refused: true },
+])("closes the page on parent pipe EOF and recovers any observed Google refusal (disconnect $disconnect, refused $refused)", async ({ disconnect, refused }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-control-"));
   const ready = Promise.withResolvers<void>();
   const watcher = watch(dir, (_event, name) => { if (name === "waiting") ready.resolve(); });
@@ -1698,9 +1819,9 @@ test.each([true, false])("closes the page on parent pipe EOF and finishes normal
   try {
     const aside = await makeMockAside(dir, `async code => {
       const result = text => ({ content: [{ type: "text", text }] });
-      if (code === "await globalThis.gemination?.cancel();") {
+      if (code.includes("await globalThis.gemination?.cancel();")) {
         require("node:fs").appendFileSync(${JSON.stringify(cancelled)}, "cancelled");
-        return result("");
+        return result(${JSON.stringify(refused ? "GEMINATION_COOLDOWN/1" : "")});
       }
       if (code === "await gemination.finish();") {
         require("node:fs").writeFileSync(${JSON.stringify(join(dir, "waiting"))}, "");
@@ -1723,7 +1844,7 @@ test.each([true, false])("closes the page on parent pipe EOF and finishes normal
         await driver.stdin.end();
       }
       const [code, stdout] = await Promise.all([driver.exited, new Response(driver.stdout).text()]);
-      expect(code).toBe(disconnect ? 1 : 0);
+      expect(code).toBe(disconnect ? (refused ? 75 : 1) : 0);
       if (disconnect) {
         expect(stdout).toBe("");
         expect(readFileSync(cancelled, "utf8")).toBe("cancelled");

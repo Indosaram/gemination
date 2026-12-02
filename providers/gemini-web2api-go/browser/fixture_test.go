@@ -44,9 +44,10 @@ type driverPlan struct {
 	// LastSendAgeMS is measured from the most recent send to the driver's reply.
 	LastSendAgeMS int64
 	// Models are the web modes the driver reports its picker listed.
-	Models            []webMode
-	Conversation      *browserConversation
-	UntilParentCloses bool
+	Models                 []webMode
+	Conversation           *browserConversation
+	UnavailableForNextTurn bool
+	UntilParentCloses      bool
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([^"]+)"`)
@@ -167,6 +168,9 @@ func runDriverFixture() int {
 	}
 	if input.IncludeConversation && plan.Conversation != nil {
 		reply["conversation"] = plan.Conversation
+		if plan.UnavailableForNextTurn {
+			reply["resumable"] = false
+		}
 	}
 	if json.NewEncoder(os.Stdout).Encode(reply) != nil {
 		return 1
