@@ -50,6 +50,7 @@ if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || match
 }
 const accountPath = "/u/" + matches[0].accountId + "/app";
 let tab;
+let navigations = 0;
 // The address the tab showed and the time when the latest prompt was sent.
 let sentHref;
 let sentAt;
@@ -309,6 +310,8 @@ async function putBack() {
 }
 
 globalThis.gemination = {
+  get navigations() { return navigations; },
+
   // Opens a new chat and sends the prompt. The tab is closed only on failure.
   // A resend opens its tab before closing the stalled one, because closing the
   // session's last tab would end the REPL session.
@@ -320,6 +323,7 @@ globalThis.gemination = {
     }
     // The program's only navigation: a new tab at this account's chat root.
     tab = await openTab("https://gemini.google.com" + accountPath);
+    navigations++;
     try {
       if (stalled) {
         checkGooglePage(tab.url());

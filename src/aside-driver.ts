@@ -27,8 +27,23 @@ const replResult = z.object({
 const replyPrefix = "GEMINATION_REPLY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
 const continueFrame = "GEMINATION_CONTINUE/1";
-// Aside reports an error thrown by the page program as "Error: <error>" followed by its stack.
-const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|web_model_mismatch)(?:\n|$)/;
+const submitPrefix = "GEMINATION_SUBMIT/1 ";
+const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
+const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|web_model_mismatch)$/;
+// Errors thrown outside submit arrive as Aside error results.
+const pageError = /^Error: Error: ([a-z_]+)(?:\n|$)/;
+
+// Return the tab count with terminal submit errors, too. Aside may return
+// only the exception when a REPL call throws.
+const submitCode = `{
+  let failure;
+  try {
+    await gemination.submit();
+  } catch (error) {
+    failure = ${pageReason}.test(error?.message) ? error.message : "browser_session_failed";
+  }
+  console.log(${JSON.stringify(submitPrefix)} + gemination.navigations + (failure ? " " + failure : ""));
+}`;
 
 // The whole browser session must finish within this time. Aside stops each REPL call at 120 s.
 const driverTimeout = 115_000;
@@ -46,6 +61,11 @@ class BrowserDriverError extends Error {
   constructor(message: string, readonly exitCode = 1) {
     super(message);
   }
+}
+
+function pageFailure(reason = ""): BrowserDriverError {
+  const code = pageReason.test(reason) ? reason : "browser_session_failed";
+  return new BrowserDriverError(code, exitCodes[code] ?? 1);
 }
 
 // Go owns the record and the HTTP retry deadline. Read the record again
@@ -94,16 +114,18 @@ async function runDriver(): Promise<void> {
     }, undefined, options));
     if (result.isError) {
       const reason = result.content[0]?.text?.match(pageError)?.[1];
-      throw new BrowserDriverError(reason ?? "browser_session_failed", exitCodes[reason ?? ""] ?? 1);
+      throw pageFailure(reason);
     }
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
-  // A submit can open one new chat tab, the page program's only navigation.
-  // The driver reports the count on stderr.
   let navigations = 0;
-  function submit(code: string): Promise<string[]> {
-    navigations++;
-    return repl(code + "await gemination.submit();");
+  async function submit(code: string): Promise<string[]> {
+    const lines = await repl(code + submitCode);
+    const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
+    if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
+    navigations = Number(status[1]);
+    if (status[2]) throw pageFailure(status[2]);
+    return lines;
   }
 
   try {

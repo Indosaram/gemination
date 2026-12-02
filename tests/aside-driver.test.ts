@@ -870,10 +870,10 @@ test.each([true, false])("writes only the verified return frame and sends quoted
       return (code, profile, call) => {
         const text = (value) => ({ content: [{ type: "text", text: value }] });
         if (profile !== "profile-a") return { content: [{ type: "text", text: "Error: Error: wrong_profile" }], isError: true };
-        if (call === 0 && code.startsWith("const request = ") && code.endsWith("\\nawait gemination.submit();")) {
+        if (call === 0 && code.startsWith("const request = ") && code.includes("\\n    await gemination.submit();")) {
           const line = code.split("\\n", 1)[0];
           data = JSON.parse(line.slice("const request = ".length, -1));
-          return text("");
+          return text("GEMINATION_SUBMIT/1 1");
         }
         if (call === 1 && code === "await gemination.finish();") {
           return text("driver-log\\nGEMINATION_REPLY/1 " + JSON.stringify({ text: data.email + "\\n" + data.prompt + "\\n" + data.allowResend }) + "\\ncleanup");
@@ -895,11 +895,13 @@ test("submits again in a new chat when the page asks for a resend", async () => 
   try {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
-      const expected = [/\\nawait gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/, /^await gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/];
+      const submit = /\\n    await gemination\\.submit\\(\\);/;
+      const finish = /^await gemination\\.finish\\(\\);$/;
+      const expected = [submit, finish, submit, finish];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
       if (call === 1) return text("GEMINATION_RESEND/1");
       if (call === 3) return text('GEMINATION_REPLY/1 {"text":"second chat"}');
-      return text("");
+      return text(call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     const result = await runDriver(aside, "fixture");
     expect(result.code).toBe(0);
@@ -910,19 +912,18 @@ test("submits again in a new chat when the page asks for a resend", async () => 
   }
 });
 
-test("reports one send when the first reply starts before replacement", async () => {
+test.each([1, 2])("reports one send and %i navigations when the first reply starts before replacement", async expectedNavigations => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = value => ({ content: [{ type: "text", text: value }] });
       if (call === 1) return text("GEMINATION_RESEND/1");
-      if (call === 2) return text("GEMINATION_CONTINUE/1");
+      if (call === 2) return text("GEMINATION_CONTINUE/1\\nGEMINATION_SUBMIT/1 ${expectedNavigations}");
       if (call === 3) return text('GEMINATION_REPLY/1 {"text":"first chat"}');
-      return text("");
+      return text("GEMINATION_SUBMIT/1 1");
     }`);
     const result = await runDriver(aside, "fixture");
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.raw)).toEqual({ text: "first chat", sends: 1 });
+    expect(result).toEqual({ raw: '{"text":"first chat","sends":1}', error: `navigations=${expectedNavigations}`, code: 0 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -943,7 +944,7 @@ test.each([
         return text("GEMINATION_RESEND/1");
       }
       if (call === 3) return text('GEMINATION_REPLY/1 {"text":"answer from tab-2"}');
-      return text("");
+      return text(call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     const result = await runDriver(aside, "fixture", true, { cooldownPath });
     if (blocked) {
@@ -961,9 +962,11 @@ test("asks the page for one resend at most", async () => {
   try {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
-      const expected = [/\\nawait gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/, /^await gemination\\.submit\\(\\);$/, /^await gemination\\.finish\\(\\);$/];
+      const submit = /\\n    await gemination\\.submit\\(\\);/;
+      const finish = /^await gemination\\.finish\\(\\);$/;
+      const expected = [submit, finish, submit, finish];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
-      return text(call % 2 ? "GEMINATION_RESEND/1" : "");
+      return text(call % 2 ? "GEMINATION_RESEND/1" : call === 0 ? "GEMINATION_SUBMIT/1 1" : "GEMINATION_SUBMIT/1 2");
     }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=2\nmissing_verified_browser_reply", code: 1 });
   } finally {
@@ -976,7 +979,7 @@ test("exits 124 when the browser reply times out", async () => {
   try {
     // Aside reports the page's error as the first text of an error result.
     const aside = await makeMockAside(dir, `(code, profile, call) => call === 0
-      ? { content: [{ type: "text", text: "" }] }
+      ? { content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1" }] }
       : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\nbrowser_timeout", code: 124 });
   } finally {
@@ -984,11 +987,36 @@ test("exits 124 when the browser reply times out", async () => {
   }
 });
 
-test("exits 75 when Google shows its unusual-traffic page", async () => {
+test.each([
+  { scenario: "account discovery finds no match", accountIds: [], openFails: false, navigations: 0, error: "account_unavailable", code: 1 },
+  { scenario: "account discovery is ambiguous", accountIds: [1, 2], openFails: false, navigations: 0, error: "account_unavailable", code: 1 },
+  { scenario: "openTab fails", accountIds: [1], openFails: true, navigations: 0, error: "browser_session_failed", code: 1 },
+  { scenario: "the opened tab shows unusual traffic", accountIds: [1], openFails: false, navigations: 1, error: "google_sorry", code: 75 },
+])("reports observed navigations when $scenario", async ({ accountIds, openFails, navigations, error, code }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
-    const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "Error: Error: google_sorry\\n    at <eval> (repl.js:1:1)" }], isError: true })`);
-    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\ngoogle_sorry", code: 75 });
+    const aside = await makeMockAside(dir, `async code => {
+      const { Script } = await import("node:vm");
+      const frames = [];
+      const text = value => [{ type: "text", text: value }];
+      try {
+        await new Script("(async () => {\\n" + code + "\\n})()").runInNewContext({
+          URL,
+          console: { log: line => frames.push(line) },
+          googleAccounts: { list: () => ${JSON.stringify(accountIds)}.map(accountId => ({ email: ${JSON.stringify(email)}, accountId })) },
+          openTab: () => {
+            if (${openFails}) throw new Error("tab did not open");
+            return { url: () => ${JSON.stringify(sorryPage)} };
+          },
+          snapshot: () => ({ tree: "", diff: "" }),
+          closeTab: () => {},
+        });
+      } catch (error) {
+        return { content: text("Error: " + error), isError: true };
+      }
+      return { content: text(frames.join("\\n")) };
+    }`);
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: `navigations=${navigations}\n${error}`, code });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1004,7 +1032,7 @@ test("passes the requested web model to the page and reports the modes its picke
         const text = (value) => ({ content: [{ type: "text", text: value }] });
         if (call === 0) {
           data = JSON.parse(code.split("\\n", 1)[0].slice("const request = ".length, -1));
-          return text("");
+          return text("GEMINATION_SUBMIT/1 1");
         }
         return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: ${JSON.stringify([hydrogen, { ...neon, thinking: ["Low", "High"] }])} }));
       };
@@ -1022,7 +1050,7 @@ test("passes the requested web model to the page and reports the modes its picke
 test("exits 65 when the page cannot check the requested web model", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
-    const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "Error: Error: web_model_mismatch\\n    at <eval> (repl.js:1:1)" }], isError: true })`);
+    const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1 web_model_mismatch" }] })`);
     expect(await runDriver(aside, "fixture", true, { webModel: neon })).toEqual({ raw: "", error: "navigations=1\nweb_model_mismatch", code: 65 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1055,7 +1083,7 @@ test.each([
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     const frame = "GEMINATION_REPLY/1 " + JSON.stringify({ text: "answer", models });
-    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text", text: call ? ${JSON.stringify(frame)} : "" }] })`);
+    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text", text: call ? ${JSON.stringify(frame)} : "GEMINATION_SUBMIT/1 1" }] })`);
     expect(await runDriver(aside, "fixture", true, { listModels: true })).toEqual({ raw: "", error: "navigations=1\nbrowser_driver_failed", code: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
