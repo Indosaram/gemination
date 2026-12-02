@@ -372,6 +372,8 @@ export class OAuthServer {
     this.state.pinHash = hashPinScrypt(pinSalt, normalizePinInput(pin));
     this.globalPinFailures = [];
     this.persist();
+    // A consent that expired unseen before this PIN is recorded as cancelled before the rotation.
+    this.pruneExpiredConsents(Date.now());
     this.recordEvent("pin_rotated", "새 로컬 승인 코드(PIN) 발급됨");
     return pin;
   }

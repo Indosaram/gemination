@@ -233,6 +233,30 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     }
   });
 
+  test("shows a new PIN as waiting when a consent expired unseen before it was issued", () => {
+    const getUrl = new URL(`${BASE_URL}/oauth/authorize`);
+    getUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: oauth.getStaticClientId()!,
+      redirect_uri: "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      state: "expire-before-pin-test",
+    }).toString();
+    const context = { publicBaseUrl: BASE_URL, pinIssued: true };
+    const now = new Date("2026-01-01T00:00:00Z");
+    setSystemTime(now);
+    try {
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      // Nothing reads the status while the consent expires; the owner then issues a new PIN.
+      setSystemTime(new Date(now.getTime() + 5 * 60 * 1000 + 1));
+      oauth.resetPin();
+
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 0 });
+      expect(oauth.getRecentEvents().map(({ kind }) => kind).slice(0, 2)).toEqual(["pin_rotated", "cancelled"]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test("keeps an endpoint's denial after other endpoints fill the event history", async () => {
     const consent = new URLSearchParams({
       response_type: "code",
