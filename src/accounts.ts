@@ -1013,7 +1013,12 @@ async function readWorkContexts(
   } = {},
 ) {
   const shared = readWorkContextFile(path);
-  if (writeKey !== undefined && shared === null) throw new InvalidWorkContextFileError(path);
+  const cached = shared?.legacyProfileContexts === undefined
+    ? undefined
+    : pendingLegacyProfiles.safeParse(shared.legacyProfileContexts);
+  if (writeKey !== undefined && (shared === null || cached?.success === false)) {
+    throw new InvalidWorkContextFileError(path);
+  }
   const raw = shared?.contexts;
   const stored = new Map<string, WorkContext>();
   const malformedKeys: string[] = [];
@@ -1027,11 +1032,8 @@ async function readWorkContexts(
 
   // Retain each profile's position in the merge until all eligible sources are imported.
   const pending: LegacyProfileContexts = new Map();
-  if (shared?.legacyProfileContexts !== undefined) {
-    const cached = pendingLegacyProfiles.safeParse(shared.legacyProfileContexts);
-    if (cached.success) {
-      for (const [profile, records] of cached.data) pending.set(profile, new Map(records));
-    }
+  if (cached?.success) {
+    for (const [profile, records] of cached.data) pending.set(profile, new Map(records));
   }
   const profilesComplete = collectLegacyProfiles(getProfilesRoot(dirname(path)), pending);
   const updates = new Map(shared?.pendingSharedUpdates);

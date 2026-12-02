@@ -658,6 +658,43 @@ describe("work-scoped context across account switches", () => {
     expect(await getWorkContext(base, "resume")).toMatchObject({ ...shared, openFiles: [] });
   });
 
+  test("an unrelated write preserves cached profile history when one entry is malformed", async () => {
+    const base = makeBase([]);
+    const path = join(base, WORK_CONTEXT_FILENAME);
+    const cached = {
+      workKey: "resume", updatedAt: FIXED_NOW, lastProgressSummary: "cached progress",
+      openFiles: ["cached.ts"], threadId: "cached-thread",
+      handoffs: [{ from: "default", to: "a", at: FIXED_NOW }],
+    };
+    const damaged = { workKey: "later", updatedAt: "invalid timestamp", openFiles: ["later.ts"] };
+    const bytes = Buffer.from(`${JSON.stringify({
+      version: 1,
+      legacyProfilesImported: false,
+      contexts: {},
+      legacyProfileContexts: [
+        ["a", [[cached.workKey, cached]]],
+        ["b", [[damaged.workKey, damaged]]],
+      ],
+    }, null, 2)}\n`);
+    writeFileSync(path, bytes);
+
+    const patch = { openFiles: ["new.ts"] };
+    const options = { now: FIXED_NOW + 2, client: coreClient() };
+    const [attempt] = await Promise.allSettled([recordWorkContext(base, "unrelated", patch, options)]);
+    const persisted = readFileSync(path);
+    expect(persisted).toEqual(bytes);
+    expect(attempt).toMatchObject({ status: "rejected", reason: { name: "InvalidWorkContextFileError", path } });
+
+    const repairedAt = FIXED_NOW + 1;
+    writeFileSync(path, persisted.toString("utf8").replace(JSON.stringify(damaged.updatedAt), String(repairedAt)));
+    await recordWorkContext(base, "unrelated", patch, options);
+    expect(await listWorkContexts(base, { client: options.client })).toMatchObject([
+      { workKey: "unrelated", ...patch },
+      { ...damaged, updatedAt: repairedAt },
+      cached,
+    ]);
+  });
+
   test("unrelated writes preserve a repairable shared record through and after migration", async () => {
     const base = makeBase(["a"]);
     const client = coreClient();
