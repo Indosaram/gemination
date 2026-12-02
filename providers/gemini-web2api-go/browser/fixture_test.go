@@ -158,8 +158,7 @@ func startTestGateway(t *testing.T, plan driverPlan) testGateway {
 	return launchTestGateway(t, plan, time.Now)
 }
 
-// launchTestGateway starts a gateway whose traffic policy comes from the
-// test's environment and whose clock is now.
+// launchTestGateway uses the test's environment and clock.
 func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) testGateway {
 	t.Helper()
 	dir := t.TempDir()
@@ -193,11 +192,11 @@ func launchTestGateway(t *testing.T, plan driverPlan, now func() time.Time) test
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := trafficPolicyFromEnv()
+	settings, err := gatewaySettingsFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(newGateway(testAPIKey, driver, policy, now).handler())
+	server := httptest.NewServer(newGateway(testAPIKey, driver, settings, now).handler())
 	server.Client().Timeout = 10 * time.Second
 	t.Cleanup(server.Close)
 	return testGateway{server: server, scriptPath: scriptPath}
@@ -214,13 +213,13 @@ func (g testGateway) sibling(t *testing.T, now func() time.Time, profile, accoun
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := trafficPolicyFromEnv()
+	settings, err := gatewaySettingsFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GEMINATION_ASIDE_PROFILE", testProfile)
 	t.Setenv("GEMINATION_GOOGLE_ACCOUNT", testAccount)
-	server := httptest.NewServer(newGateway(testAPIKey, driver, policy, now).handler())
+	server := httptest.NewServer(newGateway(testAPIKey, driver, settings, now).handler())
 	server.Client().Timeout = 10 * time.Second
 	t.Cleanup(server.Close)
 	return testGateway{server: server, scriptPath: g.scriptPath}

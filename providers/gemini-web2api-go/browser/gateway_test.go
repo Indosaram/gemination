@@ -17,6 +17,8 @@ import (
 const validChat = `{"model":"gemini-web","messages":[{"role":"user","content":"What is next?"}]}`
 
 func TestHealthAndAuthenticatedModelDiscovery(t *testing.T) {
+	t.Setenv("GEMINATION_CONTEXT_WINDOW", "")
+	t.Setenv("GEMINATION_MAX_OUTPUT_TOKENS", "")
 	g := startTestGateway(t, driverPlan{})
 	health, _ := g.request(t, httpRequest{method: http.MethodGet, path: "/"})
 	if health.StatusCode != http.StatusOK {
@@ -36,8 +38,8 @@ func TestHealthAndAuthenticatedModelDiscovery(t *testing.T) {
 		Object string `json:"object"`
 		Data   []struct {
 			ID               string   `json:"id"`
-			Context          int      `json:"max_model_len"`
-			Output           int      `json:"max_output_tokens"`
+			Context          int64    `json:"max_model_len"`
+			Output           int64    `json:"max_output_tokens"`
 			Reasoning        *bool    `json:"reasoning"`
 			InputModalities  []string `json:"input_modalities"`
 			OutputModalities []string `json:"output_modalities"`
@@ -394,6 +396,7 @@ func assertRetryHeaders(t *testing.T, response *http.Response, retryAfter, shoul
 }
 
 func TestChatRejectsInvalidRequestsBeforeDriverStart(t *testing.T) {
+	t.Setenv("GEMINATION_CONTEXT_WINDOW", "1000000")
 	g := startTestGateway(t, driverPlan{Reply: "unexpected submission"})
 	tests := []struct {
 		name string

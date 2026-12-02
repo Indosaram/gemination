@@ -27,6 +27,7 @@ type gateway struct {
 	keyDigest [sha256.Size]byte
 	driver    browserDriver
 	policy    trafficPolicy
+	limits    modelLimits
 	now       func() time.Time
 	sorryPath string
 	active    chan struct{}
@@ -41,10 +42,10 @@ type gateway struct {
 	webModels   []listedModel
 }
 
-func newGateway(apiKey string, driver browserDriver, policy trafficPolicy, now func() time.Time) *gateway {
+func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, now func() time.Time) *gateway {
 	return &gateway{
-		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: policy, now: now,
-		sorryPath: googleCooldownPath(policy.stateDir),
+		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits, now: now,
+		sorryPath: googleCooldownPath(settings.traffic.stateDir),
 		active:    make(chan struct{}, 1),
 	}
 }

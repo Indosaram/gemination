@@ -20,17 +20,17 @@ func (g *gateway) listModels(w http.ResponseWriter, _ *http.Request) {
 	models := g.webModels // Published slices and their levels are immutable.
 	g.webModelsMu.Unlock()
 	data := make([]map[string]any, len(models)+1)
-	data[0] = modelMetadata(listedModel{id: modelID})
+	data[0] = g.modelMetadata(listedModel{id: modelID})
 	for i, model := range models {
-		data[i+1] = modelMetadata(model)
+		data[i+1] = g.modelMetadata(model)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
-func modelMetadata(model listedModel) map[string]any {
+func (g *gateway) modelMetadata(model listedModel) map[string]any {
 	return map[string]any{
 		"id": model.id, "object": "model", "created": 0, "owned_by": "gemination",
-		"max_model_len": 16384, "max_output_tokens": 4096, "reasoning": model.mode.supportsReasoning(),
+		"max_model_len": g.limits.contextWindow, "max_output_tokens": g.limits.outputTokens, "reasoning": model.mode.supportsReasoning(),
 		"input_modalities": []string{"text"}, "output_modalities": []string{"text"},
 	}
 }

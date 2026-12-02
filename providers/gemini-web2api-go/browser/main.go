@@ -39,7 +39,7 @@ func run(ctx context.Context, port int) error {
 	if err != nil {
 		return fmt.Errorf("configure browser driver: %w", err)
 	}
-	policy, err := trafficPolicyFromEnv()
+	settings, err := gatewaySettingsFromEnv()
 	if err != nil {
 		return err
 	}
@@ -47,10 +47,10 @@ func run(ctx context.Context, port int) error {
 	// interval before its browser session, never longer than the larger one.
 	server := &http.Server{
 		Addr:              net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		Handler:           newGateway(key, driver, policy, time.Now).handler(),
+		Handler:           newGateway(key, driver, settings, time.Now).handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second + max(policy.retryDelay, policy.minInterval),
+		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second + max(settings.traffic.retryDelay, settings.traffic.minInterval),
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
