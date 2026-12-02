@@ -906,15 +906,21 @@ const storedWorkContext = z.object({
 
 const workContextFile = z.object({
   legacyProfilesImported: z.boolean().optional(),
+  legacyProfileContexts: z.unknown().optional(),
   contexts: z.custom<Record<string, unknown>>(value => value !== null && typeof value === "object" && !Array.isArray(value)),
 });
+
+// A null entry was already folded into a shared update for its work key.
+const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(z.tuple([z.string(), storedWorkContext.nullable()]))]));
+type LegacyProfileContexts = Map<string, Map<string, WorkContext | null>>;
 
 function readWorkContextFile(path: string) {
   try {
     const file = workContextFile.safeParse(JSON.parse(readFileSync(path, "utf8")));
-    return file.success ? file.data : undefined;
+    return file.success ? file.data : null;
   } catch (cause) {
-    if (cause instanceof SyntaxError || (cause instanceof Error && "code" in cause && cause.code === "ENOENT")) {
+    if (cause instanceof SyntaxError) return null;
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
       return undefined;
     }
     throw cause;
@@ -938,33 +944,79 @@ function mergeLegacyWorkContext(older: WorkContext, newer: WorkContext): WorkCon
   };
 }
 
-function* storedContexts(entries: Record<string, unknown> = {}): Generator<[string, WorkContext]> {
-  for (const [key, value] of Object.entries(entries)) {
-    const record = storedWorkContext.safeParse(value);
-    if (record.success && record.data.workKey === key) yield [key, record.data];
+function parseStoredWorkContext(key: string, value: unknown): WorkContext | undefined {
+  const record = storedWorkContext.safeParse(value);
+  if (record.success && record.data.workKey === key) return record.data;
+}
+
+function tryReadLegacy<T>(read: () => T): T | null {
+  try {
+    return read();
+  } catch (cause) {
+    if (cause instanceof Error && "syscall" in cause) return null;
+    throw cause;
   }
 }
 
-function readWorkContexts(path: string): Map<string, WorkContext> {
-  const shared = readWorkContextFile(path);
-  const contexts = new Map(storedContexts(shared?.contexts));
-  // Until the first shared write, readers also see the older per-profile files.
-  if (shared?.legacyProfilesImported) return contexts;
-  const root = getProfilesRoot(dirname(path));
-  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return contexts;
-  const profiles = readdirSync(root, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && isValidAccountName(entry.name))
-    .map(entry => entry.name).sort();
-  const imported = new Map<string, WorkContext[]>();
+function collectLegacyProfiles(root: string, pending: LegacyProfileContexts): boolean {
+  const profiles = tryReadLegacy(() => lstatSync(root, { throwIfNoEntry: false })?.isDirectory()
+    ? readdirSync(root, { withFileTypes: true })
+    : []);
+  if (!profiles) return false;
+
+  let complete = true;
   for (const profile of profiles) {
-    const legacy = join(root, profile, WORK_CONTEXT_FILENAME);
-    if (!lstatSync(legacy, { throwIfNoEntry: false })?.isFile()) continue;
-    for (const [key, record] of storedContexts(readWorkContextFile(legacy)?.contexts)) {
+    if (!profile.isDirectory() || !isValidAccountName(profile.name)) continue;
+    const path = join(root, profile.name, WORK_CONTEXT_FILENAME);
+    const source = tryReadLegacy(() => lstatSync(path, { throwIfNoEntry: false })?.isFile()
+      ? readWorkContextFile(path)
+      : undefined);
+    if (source === null) {
+      complete = false;
+      continue;
+    }
+    if (!source) continue;
+
+    const records = pending.get(profile.name) ?? new Map<string, WorkContext | null>();
+    for (const [key, value] of Object.entries(source.contexts)) {
+      if (records.has(key)) continue;
+      const record = parseStoredWorkContext(key, value);
+      if (record) records.set(key, record);
+      else complete = false;
+    }
+    if (records.size) pending.set(profile.name, records);
+  }
+  return complete;
+}
+
+function readWorkContexts(path: string) {
+  const shared = readWorkContextFile(path);
+  const stored = new Map<string, WorkContext>();
+  for (const [key, value] of Object.entries(shared?.contexts ?? {})) {
+    const record = parseStoredWorkContext(key, value);
+    if (record) stored.set(key, record);
+  }
+  if (shared?.legacyProfilesImported) return { contexts: stored, stored };
+
+  // Retain each profile's position in the merge until all eligible sources are imported.
+  const pending: LegacyProfileContexts = new Map();
+  if (shared?.legacyProfileContexts !== undefined) {
+    const cached = pendingLegacyProfiles.safeParse(shared.legacyProfileContexts);
+    if (cached.success) {
+      for (const [profile, records] of cached.data) pending.set(profile, new Map(records));
+    }
+  }
+  const complete = collectLegacyProfiles(getProfilesRoot(dirname(path)), pending);
+  const imported = new Map<string, WorkContext[]>();
+  for (const [, records] of [...pending].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    for (const [key, record] of records) {
+      if (!record) continue;
       const history = imported.get(key);
       if (history) history.push(record);
       else imported.set(key, [record]);
     }
   }
+  const contexts = complete || imported.size === 0 ? stored : new Map(stored);
   for (const [key, history] of imported) {
     // On equal timestamps, the shared store wins over the profile copies.
     const current = contexts.get(key);
@@ -972,7 +1024,7 @@ function readWorkContexts(path: string): Map<string, WorkContext> {
     history.sort((a, b) => a.updatedAt - b.updatedAt);
     contexts.set(key, history.reduce(mergeLegacyWorkContext));
   }
-  return contexts;
+  return { contexts, stored, pending: complete ? undefined : pending };
 }
 
 /** Record progress for a work key. The merge (file de-dup, tail trimming, handoff log) runs in Rust. */
@@ -1012,7 +1064,7 @@ async function updateWorkContext(
     await Bun.sleep(10);
   }
 
-  const contexts = readWorkContexts(path);
+  const { contexts, stored, pending } = readWorkContexts(path);
   const previous = contexts.get(key);
   const now = options.now ?? Date.now();
   const merged = await core(options.client).contextMerge<WorkContext>({
@@ -1022,8 +1074,18 @@ async function updateWorkContext(
     account: options.account,
     now,
   });
-  contexts.set(key, merged);
-  const file = { version: 1, legacyProfilesImported: true, contexts: Object.fromEntries(contexts) };
+  stored.set(key, merged);
+  if (pending) {
+    for (const records of pending.values()) {
+      if (records.has(key)) records.set(key, null);
+    }
+  }
+  const file = {
+    version: 1,
+    legacyProfilesImported: pending === undefined,
+    contexts: Object.fromEntries(stored),
+    legacyProfileContexts: pending?.size ? Array.from(pending, ([profile, records]) => [profile, [...records]]) : undefined,
+  };
   atomicWriteFile(path, `${JSON.stringify(file, null, 2)}\n`, 0o600);
   return merged;
 }
@@ -1035,7 +1097,7 @@ export async function getWorkContext(
 ): Promise<WorkContext | null> {
   const key = workKey.trim();
   if (!key) return null;
-  return readWorkContexts(getWorkContextPath(configDir)).get(key) ?? null;
+  return readWorkContexts(getWorkContextPath(configDir)).contexts.get(key) ?? null;
 }
 
 /** Context to attach when work moves to another account. */
@@ -1062,5 +1124,5 @@ export async function listWorkContexts(
   configDir: string,
   _options: { client?: RotationCoreClient } = {},
 ): Promise<WorkContext[]> {
-  return [...readWorkContexts(getWorkContextPath(configDir)).values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...readWorkContexts(getWorkContextPath(configDir)).contexts.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
