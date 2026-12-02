@@ -81,6 +81,10 @@ func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
 		{"malformed driver output", driverPlan{RawReply: privateReply}},
 		{"driver output with three sends", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":3}`}},
 		{"driver output without sends", driverPlan{RawReply: `{"text":"` + privateReply + `"}`}},
+		{"driver output with a malformed mode ID", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"zz","label":"Neon"}]}`}},
+		{"driver output with a blank mode label", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":" "}]}`}},
+		{"driver output with an empty mode list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[]}`}},
+		{"driver output with an unknown mode field", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","extra":1}]}`}},
 		{"oversized driver output", driverPlan{Overflow: true}},
 	}
 	for _, test := range tests {
@@ -105,6 +109,7 @@ func TestDriverTimeoutExitIsGatewayTimeout(t *testing.T) {
 	}{
 		{driverTimeoutExit, http.StatusGatewayTimeout, "browser_timeout"},
 		{1, http.StatusBadGateway, "browser_failed"},
+		{driverModelMismatchExit, http.StatusUnprocessableEntity, "web_model_mismatch"},
 	}
 	for _, test := range tests {
 		g := startTestGateway(t, driverPlan{Reply: "unused", ExitCode: test.exit})

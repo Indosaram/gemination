@@ -41,6 +41,8 @@ type driverPlan struct {
 	ExitCode int
 	// Sends is the number of sends the driver reports; 0 means 1.
 	Sends int
+	// Models are the web modes the driver reports its picker listed.
+	Models []webMode
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([^"]+)"`)
@@ -79,8 +81,10 @@ func runDriverFixture() int {
 		return 1
 	}
 	var input struct {
-		Prompt      string `json:"prompt"`
-		AllowResend *bool  `json:"allowResend"`
+		Prompt      string   `json:"prompt"`
+		AllowResend *bool    `json:"allowResend"`
+		WebModel    *webMode `json:"webModel"`
+		ListModels  bool     `json:"listModels"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil || strings.TrimSpace(input.Prompt) == "" || input.AllowResend == nil {
 		return 1
@@ -93,6 +97,13 @@ func runDriverFixture() int {
 		return 1
 	}
 	if err := os.WriteFile(scriptPath+".prompt", []byte(input.Prompt), 0o600); err != nil {
+		return 1
+	}
+	webModels, err := os.OpenFile(scriptPath+".web-model", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return 1
+	}
+	if json.NewEncoder(webModels).Encode(map[string]any{"webModel": input.WebModel, "listModels": input.ListModels}) != nil || webModels.Close() != nil {
 		return 1
 	}
 	data, err := os.ReadFile(scriptPath)
@@ -127,7 +138,11 @@ func runDriverFixture() int {
 	if match := promptNonce.FindStringSubmatch(input.Prompt); match != nil {
 		plan.Reply = strings.ReplaceAll(plan.Reply, "{{NONCE}}", match[1])
 	}
-	if json.NewEncoder(os.Stdout).Encode(map[string]any{"text": plan.Reply, "sends": max(plan.Sends, 1)}) != nil {
+	reply := map[string]any{"text": plan.Reply, "sends": max(plan.Sends, 1)}
+	if plan.Models != nil {
+		reply["models"] = plan.Models
+	}
+	if json.NewEncoder(os.Stdout).Encode(reply) != nil {
 		return 1
 	}
 	return 0
@@ -283,6 +298,16 @@ func (g testGateway) runs(t *testing.T) int {
 func (g testGateway) allowResend(t *testing.T) string {
 	t.Helper()
 	data, err := os.ReadFile(g.scriptPath + ".allow-resend")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// webModelRuns lists the web model options of each driver run, one JSON object per line.
+func (g testGateway) webModelRuns(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(g.scriptPath + ".web-model")
 	if err != nil {
 		t.Fatal(err)
 	}

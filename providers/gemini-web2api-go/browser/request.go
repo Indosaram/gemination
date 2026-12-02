@@ -55,6 +55,7 @@ type responseFormat struct {
 }
 
 type submission struct {
+	model  string
 	prompt string
 	stream bool
 	tools  toolPolicy
@@ -94,15 +95,13 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if len(prompt) > maxPromptBytes {
 		return submission{}, &apiError{http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "Formatted prompt exceeds the 96 KiB byte limit."}
 	}
-	return submission{prompt: prompt, stream: request.Stream, tools: tools}, nil
+	return submission{model: request.Model, prompt: prompt, stream: request.Stream, tools: tools}, nil
 }
 
 func (r chatRequest) checkOptions() *apiError {
 	switch {
 	case r.Model == "":
 		return invalidRequest("A model is required.")
-	case r.Model != modelID:
-		return &apiError{http.StatusNotFound, "invalid_request_error", "model_not_found", "The requested model is unavailable."}
 	case r.N != nil && *r.N != 1:
 		return invalidRequest("Only one completion per request is supported.")
 	case r.Modalities != nil && (len(r.Modalities) != 1 || r.Modalities[0] != "text"):

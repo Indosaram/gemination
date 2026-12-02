@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -26,6 +27,9 @@ const (
 	// driverSorryExit is the driver's exit status when Google showed its
 	// unusual-traffic page instead of Gemini.
 	driverSorryExit = 75
+	// driverModelMismatchExit is the driver's exit status when the page could
+	// not check the requested web mode and sent nothing.
+	driverModelMismatchExit = 65
 )
 
 var inheritedDriverEnv = [...]string{
@@ -76,11 +80,20 @@ func driverFromEnv() (browserDriver, error) {
 }
 
 var (
-	errDriverOutputLimit = errors.New("browser driver output exceeded its limit")
-	errDriverReply       = errors.New("invalid browser driver reply")
-	errDriverTimeout     = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
-	errDriverSorry       = errors.New("google showed its unusual-traffic page")
+	errDriverOutputLimit   = errors.New("browser driver output exceeded its limit")
+	errDriverReply         = errors.New("invalid browser driver reply")
+	errDriverTimeout       = fmt.Errorf("browser driver timed out: %w", context.DeadlineExceeded)
+	errDriverSorry         = errors.New("google showed its unusual-traffic page")
+	errDriverModelMismatch = errors.New("the browser could not check the requested web model")
 )
+
+// webMode is a Gemini web mode as the account's model picker lists it.
+type webMode struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+var webModeID = regexp.MustCompile(`^[a-f0-9]{16}$`)
 
 type driverOutput struct {
 	buffer   bytes.Buffer
@@ -98,19 +111,28 @@ func (out *driverOutput) Write(data []byte) (int, error) {
 }
 
 // driverReply is the browser driver's answer and the number of times it sent
-// the prompt to Gemini: 2 when it resent the prompt in a new chat.
+// the prompt to Gemini: 2 when it resent the prompt in a new chat. models are
+// the modes the picker listed, when the page read it.
 type driverReply struct {
-	text  string
-	sends int
+	text   string
+	sends  int
+	models []webMode
 }
 
-// run sends prompt through the browser driver. allowResend lets the driver send
-// it once more in a new chat when Gemini keeps no trace of the first send.
-func (d browserDriver) run(ctx context.Context, prompt string, allowResend bool) (driverReply, error) {
-	input, err := json.Marshal(struct {
-		Prompt      string `json:"prompt"`
-		AllowResend bool   `json:"allowResend"`
-	}{Prompt: prompt, AllowResend: allowResend})
+// driverInput is one browser request. AllowResend lets the driver send the
+// prompt once more in a new chat when Gemini keeps no trace of the first send.
+// WebModel is the mode to check before sending; without it the page sends with
+// the mode on screen, and ListModels asks it to list the picker's modes.
+type driverInput struct {
+	Prompt      string   `json:"prompt"`
+	AllowResend bool     `json:"allowResend"`
+	WebModel    *webMode `json:"webModel,omitempty"`
+	ListModels  bool     `json:"listModels,omitempty"`
+}
+
+// run sends one request through the browser driver.
+func (d browserDriver) run(ctx context.Context, request driverInput) (driverReply, error) {
+	input, err := json.Marshal(request)
 	if err != nil {
 		return driverReply{}, fmt.Errorf("encode driver input: %w", err)
 	}
@@ -138,18 +160,26 @@ func (d browserDriver) run(ctx context.Context, prompt string, allowResend bool)
 		return driverReply{}, errDriverTimeout
 	case errors.As(err, &exit) && exit.ExitCode() == driverSorryExit:
 		return driverReply{}, errDriverSorry
+	case errors.As(err, &exit) && exit.ExitCode() == driverModelMismatchExit:
+		return driverReply{}, errDriverModelMismatch
 	case err != nil:
 		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
 	}
 
 	var reply struct {
-		Text  *string `json:"text"`
-		Sends int     `json:"sends"`
+		Text   *string   `json:"text"`
+		Sends  int       `json:"sends"`
+		Models []webMode `json:"models"`
 	}
 	data := output.buffer.Bytes()
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
-		reply.Sends < 1 || reply.Sends > 2 {
+		reply.Sends < 1 || reply.Sends > 2 || (reply.Models != nil && len(reply.Models) == 0) {
 		return driverReply{}, errDriverReply
 	}
-	return driverReply{text: *reply.Text, sends: reply.Sends}, nil
+	for _, mode := range reply.Models {
+		if !webModeID.MatchString(mode.ID) || strings.TrimSpace(mode.Label) == "" {
+			return driverReply{}, errDriverReply
+		}
+	}
+	return driverReply{text: *reply.Text, sends: reply.Sends, models: reply.Models}, nil
 }
