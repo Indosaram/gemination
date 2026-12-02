@@ -725,6 +725,7 @@ function pickerPage({
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
   onPickerOpen,
   onModeRead,
+  onLevelRead,
   allowResend = true, elapsedBeforePage = 0,
   replacementHrefOnFill,
 }: {
@@ -738,6 +739,7 @@ function pickerPage({
   onFill?: (tab: string) => void;
   onPickerOpen?: (tab: string) => void;
   onModeRead?: () => void;
+  onLevelRead?: () => void;
   pickerChange?: PickerChange;
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
@@ -898,7 +900,10 @@ function pickerPage({
                   ...option, ownerDocument: pickerDocument,
                   getAttribute: (name: string) => name === "role" ? "menuitem" : option.getAttribute(name),
                 });
-                if (restoreOpens === 2 && i === shown().length - 1) changePicker("reopened level read");
+                if (i === shown().length - 1) {
+                  if (restoreOpens === 2) changePicker("reopened level read");
+                  onLevelRead?.();
+                }
                 return result;
               },
               click: () => {
@@ -1087,6 +1092,24 @@ test.each([
   await expect(runPage(fixture.state)).rejects.toThrow("account_mismatch");
   expect({ sends: fixture.trace.sends, modeChanges: fixture.trace.choices, levelChanges: fixture.thinking.choices, closed: fixture.trace.closed })
     .toEqual({ sends: [], modeChanges: [], levelChanges: [], closed: ["tab-1 " + checkedMode.id] });
+});
+
+test.each([
+  { scenario: "the user selects another model", switchMode: true, final: carbon.id },
+  { scenario: "the options are reordered", switchMode: false, final: neon.id },
+])("leaves thinking preferences untouched when $scenario before the forward click", async ({ switchMode, final }) => {
+  const available = [...neonLevels];
+  let openings = 0;
+  const fixture = pickerPage({
+    webModel: { ...neon, thinking: "High" }, checkedMode: neon,
+    levels: { [neon.id]: available, [carbon.id]: neonLevels },
+    onPickerOpen() { if (++openings === 2 && switchMode) fixture.changeSelection({ mode: carbon.id }); },
+    onLevelRead() { if (openings === 2 && !switchMode && available[0] === "Low") available.reverse(); },
+  });
+
+  await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
+  expect({ sends: fixture.trace.sends, closed: fixture.trace.closed, changes: fixture.thinking.choices, selected: fixture.thinking.selected })
+    .toEqual({ sends: [], closed: ["tab-1 " + final], changes: [], selected: { [neon.id]: "Low", [carbon.id]: "Low" } });
 });
 
 test.each([

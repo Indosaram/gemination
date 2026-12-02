@@ -236,7 +236,7 @@ function described(picker) {
     : mode);
 }
 
-async function clickPickerOption(option, restoring) {
+async function clickPickerOption(option, restoring, levelTarget) {
   // Check the option's document before changing either account preference.
   const current = await option.evaluate(node => {
     const page = node.ownerDocument;
@@ -256,8 +256,13 @@ async function clickPickerOption(option, restoring) {
   checkAddress(current.href, !restoring);
   checkLabel(current.account);
   checkAddress(tab.url(), !restoring);
-  if (restoring && (current.mode !== restoring.mode || (restoring.level &&
-      (current.level !== restoring.level.selected || current.target !== restoring.level.original)))) return false;
+  const expectedMode = restoring?.mode ?? (levelTarget === undefined ? undefined : request.webModel.id);
+  if ((expectedMode !== undefined && current.mode !== expectedMode) ||
+      (levelTarget !== undefined && current.target !== levelTarget) ||
+      (restoring?.level && current.level !== restoring.level.selected)) {
+    if (restoring) return false;
+    throw new Error("web_model_mismatch");
+  }
   await option.click({ timeout: pickerTimeout() });
   return true;
 }
@@ -287,7 +292,7 @@ async function chooseLevel(label, restoring) {
     const { items, levels } = await openLevels();
     const index = levels.findIndex(level => level.label === label);
     if (index < 0) throw new Error("web_model_mismatch");
-    clicked = await clickPickerOption(items.nth(index), restoring);
+    clicked = await clickPickerOption(items.nth(index), restoring, label);
   } catch (error) {
     await closePicker();
     throw error;
