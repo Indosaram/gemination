@@ -823,6 +823,7 @@ function pickerPage({
       let visibleHref = url;
       let restoreOpens = 0;
       let levelListRead = false;
+      let listedModesRead = false;
       const changePicker = (during: PickerChange["during"]) => {
         if (!sent || during !== pickerChange?.during) return;
         if (pickerChange.account) visibleAccount = pickerChange.account;
@@ -882,11 +883,15 @@ function pickerPage({
               if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
               return checked;
             },
-            evaluate: <T>(read: (node: unknown) => T) => {
+            evaluate: <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
               const selected = pickerModes.find(mode => mode.id === checked);
               if (!open || !selected) return timedOut("evaluate");
-              const observed = read({ ...item(selected), ownerDocument: pickerDocument });
-              onCheckedModeRead?.();
+              if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
+              const observed = read({ ...item(selected), ownerDocument: pickerDocument }, argument);
+              if (listedModesRead) {
+                listedModesRead = false;
+                onCheckedModeRead?.();
+              }
               return observed;
             },
             press: (key: string, { timeout }: { timeout: number }) => {
@@ -906,6 +911,7 @@ function pickerPage({
             nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => {
               const result = read(item(pickerModes[i]));
               if (i === pickerModes.length - 1) {
+                listedModesRead = true;
                 changePicker("mode read");
                 onModeRead?.();
               }
@@ -1052,6 +1058,7 @@ type HistoryFixture = {
   readonly webModel?: { id: string; label: string; thinking?: string };
   readonly userChoice?: string;
   readonly fresh?: boolean;
+  readonly reportedHref?: string;
   readonly picker?: boolean;
   readonly submenu?: boolean;
   readonly listModels?: boolean;
@@ -1144,7 +1151,7 @@ function historyPage(options: HistoryFixture = {}) {
       crypto, TextEncoder, getComputedStyle: () => ({ visibility: "visible" }),
     });
     return { ...tab,
-      url: () => view.href,
+      url: () => options.reportedHref ?? view.href,
       evaluate<T>(read: () => T) {
         const snapshot = tab.evaluate(read);
         if (nextDocumentAccount) {
@@ -1472,6 +1479,59 @@ test.each([true, false])("keeps the user's chosen restoration baseline after an 
   await runPage(page.state);
   expect(page.trace.sends).toEqual([quick.id]);
   expect(page.trace.closed.at(-1)).toBe((fresh ? "tab-1 " : "tab-2 ") + carbon.id);
+});
+
+test.each(["unchanged", "other chat", "other account"] as const)("uses the picker document during cleanup when the tab handle lags and the document is %s", async change => {
+  let dismissOnCleanup = false;
+  const page = historyPage({
+    fresh: true, reportedHref: savedRoot, webModel: { ...quick, thinking: "High" },
+    onCheckedModeRead() {
+      if (!dismissOnCleanup) return;
+      dismissOnCleanup = false;
+      if (change === "other chat") page.view.href = savedRoot + "/different-chat";
+      if (change === "other account") page.view.email = "second@example.org";
+      page.setPickerOpen(false);
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  expect(page.view.href).toBe(savedRoot + "/" + savedId);
+  dismissOnCleanup = true;
+  await page.state.gemination!.finish();
+  expect(dismissOnCleanup).toBe(false);
+  const reply = JSON.parse(page.trace.frames.at(-1)!.slice("GEMINATION_REPLY/1 ".length));
+  expect(reply.conversation).toEqual({ id: savedId, turns: 1 });
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(page.thinking.selected[quick.id]).toBe(change === "unchanged" ? "Low" : "High");
+  expect(page.trace.closed.at(-1)).toBe("tab-1 " + (change === "unchanged" ? primary.id : quick.id));
+});
+
+test.each([
+  { tab: "tab-1", elapsed: 109_000, error: "browser_timeout" },
+  { tab: "tab-2", elapsed: 109_000, error: "browser_timeout" },
+  { tab: "tab-2", elapsed: 0, error: "locator.waitFor" },
+])("classifies a saved-chat picker retry timeout on $tab with $elapsed ms elapsed", async ({ tab, elapsed, error }) => {
+  let firstDismissed = false;
+  let retryDismissed = false;
+  const page = historyPage({
+    onCheckedModeRead() {
+      if (firstDismissed || page.trace.opened.at(-1) !== tab) return;
+      firstDismissed = true;
+      page.advance(elapsed - page.elapsed());
+      page.setPickerOpen(false);
+    },
+    onPickerOpen(id) {
+      if (id !== tab || !firstDismissed || retryDismissed) return;
+      retryDismissed = true;
+      page.setPickerOpen(false);
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  await expect(page.state.gemination!.prepare()).rejects.toThrow(error);
+  expect(retryDismissed).toBe(true);
+  expect(page.elapsed()).toBe(elapsed === 0 ? 5_000 : 110_000);
+  expect(page.trace.fills).toEqual([]);
+  expect(page.trace.sends).toEqual([]);
 });
 
 test("preserves the reply margin when the delayed replacement picker exhausts its send deadline", async () => {

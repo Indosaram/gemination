@@ -270,57 +270,59 @@ async function openLevels(deadline) {
   return { items, levels, observed };
 }
 
-function readMode(node) {
-  return {
+function readMode(node, includeDocument) {
+  const mode = {
     id: node.getAttribute("data-mode-id"),
     label: (node.querySelector(".mode-title")?.textContent ?? "").replace(/\s+/g, " ").trim(),
   };
+  if (!includeDocument) return mode;
+  const page = node.ownerDocument;
+  const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label") };
 }
 
 // Opens the picker, reads the checked mode ID and the listed modes in menu
 // order, with the thinking levels of the checked mode when levelsOf(id)
 // holds, and closes it again. Levels that cannot be read stay unknown.
 async function readPicker(levelsOf = () => false, original, deadline) {
-  const href = tab.url();
-  const picker = await readPickerOnce(levelsOf, original, deadline);
-  if (picker) return picker;
+  try {
+    const first = await readPickerOnce(levelsOf, original, deadline);
+    if (first.picker) return first.picker;
 
-  // The menu disappeared externally. Only a new observation of the same
-  // account and chat may be used, including as a restoration baseline.
-  await verifyDispatchAccount(false, href, deadline);
-  const refreshed = await readPickerOnce(levelsOf, undefined, deadline, href);
-  if (refreshed) return refreshed;
-  remainingTime(deadline);
-  throw new Error("web_model_mismatch");
+    // The tab handle can lag behind the document. Reopen only in the chat
+    // that owned the checked row, without attributing new choices to navigation.
+    await verifyDispatchAccount(false, first.href, deadline);
+    const second = await readPickerOnce(levelsOf, undefined, deadline, first.href);
+    remainingTime(deadline);
+    if (second.picker) return second.picker;
+    throw new Error("web_model_mismatch");
+  } catch (error) {
+    // A locator may time out on its own before the request deadline.
+    if (isTimeout(error)) remainingTime(deadline);
+    throw error;
+  }
 }
 
 async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
   const checked = tab.locator(checkedMode);
   if (!(await checked.isVisible())) await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
-  const captureOwner = expectedHref || original || (continuation && !savedHref);
-  const freshChat = !expectedHref && !savedHref;
+  const requiredHref = expectedHref ?? (original ? savedHref : null);
+  const freshRoot = Boolean(continuation && !savedHref && !expectedHref);
+  let href;
   let dismissed;
   let id;
   let levels;
   const listed = [];
   try {
     await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
-    if (captureOwner) {
-      // Capture the native mode change before listing more options or closing
-      // the menu. Either can fail after navigation has changed the preference.
-      const observed = await checked.evaluate(node => {
-        const page = node.ownerDocument;
-        const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-        return { id: node.getAttribute("data-mode-id"), href: page.location.href, label: account?.getAttribute("aria-label") };
-      });
-      checkAddress(observed.href, freshChat, expectedHref ?? savedHref);
-      checkLabel(observed.label);
-      id = observed.id;
-      if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
-        savedPreference = { mode: { original: original.id, selected: id, applied: true } };
-      }
-    } else {
-      id = await checked.getAttribute("data-mode-id", { timeout: pickerTimeout(deadline) });
+    // Navigation may change the saved preference before the menu finishes loading.
+    const selected = await checked.evaluate(readMode, true);
+    checkAddress(selected.href, freshRoot, requiredHref);
+    checkLabel(selected.account);
+    href = selected.href;
+    id = selected.id;
+    if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
+      savedPreference = { mode: { original: original.id, selected: id, applied: true } };
     }
     const items = tab.locator(modeItems);
     for (let i = 0, count = await items.count(); i < count; i++) {
@@ -333,8 +335,8 @@ async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
       } catch {
         // The checked mode's levels stay unknown.
       }
-      if (captureOwner && observed) {
-        checkAddress(observed.href, freshChat, expectedHref ?? savedHref);
+      if (observed) {
+        checkAddress(observed.href, false, href);
         checkLabel(observed.label);
         if (observed.mode !== id) throw new Error("web_model_mismatch");
       }
@@ -347,21 +349,23 @@ async function readPickerOnce(levelsOf, original, deadline, expectedHref) {
         }
       }
     }
-    const current = await checked.evaluate(readMode);
+    const current = await checked.evaluate(readMode, true);
+    checkAddress(current.href, false, href);
+    checkLabel(current.account);
     if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
       throw new Error("web_model_mismatch");
     }
-    if (original || expectedHref) await verifyDispatchAccount(!expectedHref, expectedHref ?? savedHref, deadline);
+    if (original || expectedHref) await verifyDispatchAccount(false, href, deadline);
   } finally {
     const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + pickerDismissalGrace, restorationDeadline);
     dismissed = await closePicker(closeDeadline);
   }
-  if (!dismissed) return undefined;
+  if (!dismissed) return { href };
   const ids = new Set(listed.map(mode => mode.id));
   if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
     throw new Error("web_model_mismatch");
   }
-  return { id, listed, levels };
+  return { href, picker: { id, listed, levels } };
 }
 
 function selectedLevel(picker) {
