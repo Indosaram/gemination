@@ -13,6 +13,15 @@ type PageState = Record<string, unknown> & {
   gemination?: { readonly navigations: number; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void> };
 };
 
+function evaluateInPage<T>(read: () => T, href: string, label: string | null = "Google Account: Example (" + email + ")"): T {
+  const selector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
+  const account = label === null ? null : { getAttribute: (name: string) => name === "aria-label" ? label : null };
+  return new Script(`(${read.toString()})()`).runInNewContext({
+    location: { href },
+    document: { querySelector: (candidate: string) => candidate === selector ? account : null },
+  });
+}
+
 async function submitPage(state: PageState): Promise<void> {
   const page = state.gemination;
   if (!page) throw new Error("page program did not load");
@@ -49,6 +58,7 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
       opened++;
       return {
         url: () => url,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
         locator: () => ({
           waitFor: () => {}, count: () => 0,
           getAttribute: () => "Google Account: Example (" + ((sends ? afterSend : visible[checks++]) ?? email) + ")",
@@ -87,6 +97,56 @@ test("stops without sending when Google shows its unusual-traffic page instead o
 
   await expect(runPage(browserState)).rejects.toThrow("google_sorry");
   expect({ opened, closed, touched }).toEqual({ opened: 1, closed: 1, touched: 0 });
+});
+
+test.each([
+  { scenario: "the account is still ready", delayedLocator: true },
+  { scenario: "the document shows another account", label: "Google Account: Example (other@example.org)", error: "account_mismatch" },
+  { scenario: "the account link disappears", label: null, error: "account_mismatch" },
+  { scenario: "the document switches account paths", href: "https://gemini.google.com/u/2/app", error: "account_mismatch" },
+  { scenario: "the document redirects to Google unusual traffic", href: sorryPage, error: "google_sorry" },
+  { scenario: "the snapshot completes at the page deadline", snapshotTime: 110_000, error: "browser_timeout" },
+])("checks the current account without a locator wait after preparation when $scenario", async ({ delayedLocator, label, href, snapshotTime, error }) => {
+  let now = 0;
+  let prepared = false;
+  let sends = 0;
+  let closed = 0;
+  const state: PageState = {
+    URL,
+    Date: { now: () => now },
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => ({
+      // The tab's last reported URL can lag behind the current document.
+      url: () => url,
+      evaluate: <T>(read: () => T) => {
+        const result = evaluateInPage(read, href ?? url, label);
+        if (snapshotTime !== undefined) now = snapshotTime;
+        return result;
+      },
+      locator: () => ({
+        waitFor: ({ timeout }: { timeout: number }) => {
+          if (prepared && delayedLocator) {
+            now += timeout;
+            throw new Error("locator.waitFor: timed out");
+          }
+        },
+        count: () => 0,
+        getAttribute: () => "Google Account: Example (" + email + ")",
+      }),
+      getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sends++; } }),
+    }),
+    closeTab: () => { closed++; },
+  };
+  await pageScript.runInNewContext(state);
+  const page = state.gemination!;
+  expect(await page.prepare()).toBe(true);
+  prepared = true;
+
+  if (error) await expect(page.submit(false)).rejects.toThrow(error);
+  else await expect(page.submit(false)).resolves.toBe(true);
+  expect({ navigations: page.navigations, sends, closed }).toEqual({ navigations: 1, sends: error ? 0 : 1, closed: error ? 1 : 0 });
 });
 
 test.each(["account", "editor"])("preserves google_sorry when the $scenario wait redirects before send", async stage => {
@@ -135,6 +195,7 @@ test.each([
       let sent = false;
       return {
         url: () => sent ? sorryPage : url,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (sent && selector.includes("copy-button")) {
@@ -181,6 +242,7 @@ test.each([
       let sent = false;
       return {
         url: () => url,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             // The reply completes 500 ms before the deadline.
@@ -221,6 +283,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
       let sent = false;
       return {
         url: () => url,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
         goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
         locator: (selector: string) => ({
           waitFor: () => {},
@@ -303,6 +366,7 @@ async function renderedReply(root: FakeElement): Promise<string> {
       let sent = false;
       return {
         url: () => url,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
         locator: (selector: string) => ({
           waitFor: () => {},
           count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
@@ -379,6 +443,7 @@ test.each([
       let sent = false;
       return {
         url: () => url,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
         locator: (selector: string) => ({
           waitFor: () => {},
           count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
@@ -401,10 +466,10 @@ test.each([
 // sets it as the second chat opens.
 type LateProgress = "chat ID" | "response element";
 
-function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, firstFillAt = 0, pressDelay = 0 }: {
+function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, firstFillAt = 0, pressDelay = 0 }: {
   allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
-  progressOnOpen?: LateProgress;
+  progressOnOpen?: LateProgress; progressOnDispatch?: LateProgress;
   firstFillAt?: number; pressDelay?: number;
 }) {
   let now = 0;
@@ -435,6 +500,11 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       return {
         id,
         url: () => sent && (chatId || firstProgress() === "chat ID") ? url + "/c" + id : url,
+        evaluate: <T>(read: () => T) => {
+          const result = evaluateInPage(read, url);
+          if (id === "tab-2" && progressOnDispatch) lateProgress = progressOnDispatch;
+          return result;
+        },
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (!selector.includes("copy-button")) return;
@@ -503,10 +573,16 @@ test.each([
   { stage: "between calls", progress: "response element", extraTab: false },
   { stage: "while opening the second tab", progress: "chat ID", extraTab: true },
   { stage: "while opening the second tab", progress: "response element", extraTab: true },
+  { stage: "while checking the replacement document", progress: "response element", extraTab: true, duringDispatch: true },
   { stage: "as a network cooldown stops the resend", progress: "chat ID", extraTab: false, cooldown: true },
 ] as const)("reads the first reply when a $progress appears $stage", async scenario => {
   const { progress, extraTab } = scenario;
-  const page = resendPage({ answers: [undefined, "answer from tab-2"], progressOnOpen: extraTab ? progress : undefined });
+  const duringDispatch = "duringDispatch" in scenario;
+  const page = resendPage({
+    answers: [undefined, "answer from tab-2"],
+    progressOnOpen: extraTab && !duringDispatch ? progress : undefined,
+    progressOnDispatch: duringDispatch ? progress : undefined,
+  });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
@@ -803,6 +879,7 @@ function pickerPage({
       };
       return {
         id, url: () => visibleHref, locator,
+        evaluate: <T>(read: () => T) => evaluateInPage(read, visibleHref, accountLabel()),
         getByRole: () => ({
           waitFor: () => {},
           fill: () => {
@@ -1087,6 +1164,7 @@ test.each([
       const pickerModes = ${JSON.stringify(pickerModes)};
       const [hydrogen, neon] = pickerModes;
       const neonLevels = ${JSON.stringify(neonLevels)};
+      const evaluateInPage = ${evaluateInPage.toString()};
       const pickerPage = ${pickerPage.toString()};
       const page = pickerPage({
         webModel: { ...neon, thinking: "High" }, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},

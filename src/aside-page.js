@@ -436,8 +436,16 @@ globalThis.gemination = {
 
   async submit(cooldown) {
     try {
-      // Use the remaining page budget for the account check across REPL calls.
-      if (!cooldown) await verifyAccount(false);
+      if (!cooldown) {
+        // The host read the cooldown after preparation. Read the current
+        // document without waiting for an account locator to become visible.
+        const current = await beforeDeadline(() => tab.evaluate(() => {
+          const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+          return { href: location.href, label: account?.getAttribute("aria-label") };
+        }));
+        checkAddress(current.href, true);
+        checkLabel(current.label);
+      }
       if (await resumeFirstChat()) return false;
       if (cooldown) throw new Error("google_sorry_cooldown");
       if (stalled) {
