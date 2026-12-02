@@ -695,6 +695,41 @@ describe("work-scoped context across account switches", () => {
     ]);
   });
 
+  test("preserves cached work history when a record disagrees with its tuple key", async () => {
+    const base = makeBase([]);
+    const path = join(base, WORK_CONTEXT_FILENAME);
+    const cached = {
+      workKey: "resume", updatedAt: FIXED_NOW, threadId: "saved-thread", openFiles: ["cached.ts"],
+      handoffs: [{ from: "default", to: "a", at: FIXED_NOW }],
+    };
+    const newer = { workKey: "resume", updatedAt: FIXED_NOW + 1, openFiles: ["later.ts"] };
+    const shared = { version: 1, legacyProfilesImported: false, contexts: {} };
+    const damaged = { ...newer, workKey: "different-key" };
+    const writeCache = (record: typeof newer) => {
+      const bytes = Buffer.from(`${JSON.stringify({
+        ...shared, legacyProfileContexts: [["a", [["resume", cached]]], ["b", [["resume", record]]]],
+      }, null, 2)}\n`);
+      writeFileSync(path, bytes);
+      return bytes;
+    };
+    const before = writeCache(damaged);
+    const client = coreClient();
+    const options = { now: FIXED_NOW + 2, client };
+    const patch = { openFiles: ["new.ts"] };
+
+    const [attempt] = await Promise.allSettled([recordWorkContext(base, "unrelated", patch, options)]);
+    expect({ file: readFileSync(path), attempt }).toMatchObject({
+      file: before, attempt: { status: "rejected", reason: { name: "InvalidWorkContextFileError", path } },
+    });
+
+    writeCache(newer);
+    await recordWorkContext(base, "unrelated", patch, options);
+    expect(await listWorkContexts(base, { client })).toMatchObject([
+      { workKey: "unrelated", ...patch },
+      { ...cached, ...newer, openFiles: ["cached.ts", "later.ts"] },
+    ]);
+  });
+
   test("unrelated writes preserve a repairable shared record through and after migration", async () => {
     const base = makeBase(["a"]);
     const client = coreClient();

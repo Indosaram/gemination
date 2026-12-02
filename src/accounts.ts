@@ -916,7 +916,9 @@ const workContextFile = z.object({
 });
 
 // Older versions left a tombstone after folding a profile record into the shared copy.
-const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(z.tuple([z.string(), storedWorkContext.nullable()]))]));
+const pendingLegacyRecord = z.tuple([z.string(), storedWorkContext.nullable()])
+  .refine(([key, record]) => record === null || record.workKey === key);
+const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(pendingLegacyRecord)]));
 type LegacyProfileContexts = Map<string, Map<string, WorkContext | null>>;
 
 class InvalidWorkContextFileError extends Error {
