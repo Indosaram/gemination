@@ -10,9 +10,9 @@
 // it and close the tab before the driver deadline.
 //
 // Gemini Web sometimes accepts a prompt and shows its stop button without ever
-// starting a reply. When the first chat still has no chat ID and no response
-// 40 s after the prompt was sent, 45 s remain before the reply deadline and
-// request.allowResend is true, finish prints GEMINATION_RESEND/1 and keeps the
+// starting a reply. At the later of 40 s after sending and the minimum send
+// interval, finish may ask for a resend if there is no chat ID or response,
+// at least 45 s remain, and request.allowResend is true. It keeps the
 // tab open. Submit checks the first chat again before opening a new tab and
 // before closing the first one. If the first chat has started, finish reads
 // that reply. Otherwise the resend presses Enter only with 30 s left. The
@@ -38,7 +38,7 @@
 // puts the account's previous level back, then its previous mode, each only
 // while the request's choice is still in place.
 const replyDeadline = Date.now() + 110_000;
-const resendDecisionDelay = 40_000;
+const resendDecisionDelay = Math.max(40_000, request.minSendIntervalMs ?? 0);
 const resendDecisionMargin = 45_000;
 const resendSendMargin = 30_000;
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
@@ -361,7 +361,12 @@ globalThis.gemination = {
         await verifyWebModel();
         await verifyAccount(true);
       }
-      if (stalled && replyDeadline - Date.now() < resendSendMargin) throw new Error("browser_timeout");
+      if (stalled) {
+        const now = Date.now();
+        if (now < sentAt + resendDecisionDelay || replyDeadline - now < resendSendMargin) {
+          throw new Error("browser_timeout");
+        }
+      }
       sentHref = tab.url();
       checkAddress(sentHref, true);
       await editor.press("Enter");
@@ -400,7 +405,9 @@ globalThis.gemination = {
           await completed.waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
         } catch (error) {
           if (!isTimeout(error)) throw error;
-          started = await chatStarted(tab) || replyDeadline - Date.now() < resendDecisionMargin;
+          const hasProgress = await chatStarted(tab);
+          const now = Date.now();
+          started = hasProgress || now < decideAt || replyDeadline - now < resendDecisionMargin;
         }
         if (!started) {
           canResend = false;

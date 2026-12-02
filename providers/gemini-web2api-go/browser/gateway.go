@@ -120,7 +120,6 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	if !g.holdUntil(w, r, g.lastSendStart.Add(g.policy.minInterval)) {
 		return
 	}
-	g.lastSendStart = g.now()
 
 	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
 	defer cancel()
@@ -131,9 +130,16 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	listModels := len(g.webModels) == 0
 	g.webModelsMu.Unlock()
 	reply, err := g.driver.run(ctx, driverInput{
-		Prompt: request.prompt, AllowResend: g.errorReplies == 0, CooldownPath: g.sorryPath,
-		WebModel: choice, ListModels: listModels,
+		Prompt:            request.prompt,
+		AllowResend:       g.errorReplies == 0,
+		MinSendIntervalMS: (min(g.policy.minInterval, browserTimeout) + time.Millisecond - 1).Milliseconds(),
+		CooldownPath:      g.sorryPath,
+		WebModel:          choice,
+		ListModels:        listModels,
 	})
+	// A failed driver may have sent before losing the reply. Keep the full
+	// interval from its exit when it cannot report a verified send.
+	g.lastSendStart = g.now().Add(-reply.lastSendAge)
 	if g.refuseAfterBrowserCooldown(w, err) {
 		return
 	}

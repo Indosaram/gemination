@@ -128,9 +128,10 @@ func (out *driverOutput) Write(data []byte) (int, error) {
 // the prompt to Gemini: 2 when it resent the prompt in a new chat. models are
 // the modes the picker listed, when the page read it.
 type driverReply struct {
-	text   string
-	sends  int
-	models []webMode
+	text        string
+	sends       int
+	lastSendAge time.Duration
+	models      []webMode
 }
 
 // driverInput is one browser request. AllowResend lets the driver send the
@@ -138,11 +139,12 @@ type driverReply struct {
 // WebModel is the mode to check before sending; without it the page sends with
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
-	Prompt       string         `json:"prompt"`
-	AllowResend  bool           `json:"allowResend"`
-	CooldownPath string         `json:"cooldownPath"`
-	WebModel     *webModeChoice `json:"webModel,omitempty"`
-	ListModels   bool           `json:"listModels,omitempty"`
+	Prompt            string         `json:"prompt"`
+	AllowResend       bool           `json:"allowResend"`
+	MinSendIntervalMS int64          `json:"minSendIntervalMs"`
+	CooldownPath      string         `json:"cooldownPath"`
+	WebModel          *webModeChoice `json:"webModel,omitempty"`
+	ListModels        bool           `json:"listModels,omitempty"`
 }
 
 // run sends one request through the browser driver.
@@ -184,13 +186,15 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 	}
 
 	var reply struct {
-		Text   *string   `json:"text"`
-		Sends  int       `json:"sends"`
-		Models []webMode `json:"models"`
+		Text          *string   `json:"text"`
+		Sends         int       `json:"sends"`
+		LastSendAgeMS *int64    `json:"lastSendAgeMs"`
+		Models        []webMode `json:"models"`
 	}
 	data := output.buffer.Bytes()
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
-		reply.Sends < 1 || reply.Sends > 2 || (reply.Models != nil && len(reply.Models) == 0) {
+		reply.Sends < 1 || reply.Sends > 2 || reply.LastSendAgeMS == nil || *reply.LastSendAgeMS < 0 ||
+		*reply.LastSendAgeMS > browserTimeout.Milliseconds() || (reply.Models != nil && len(reply.Models) == 0) {
 		return driverReply{}, errDriverReply
 	}
 	for _, mode := range reply.Models {
@@ -203,5 +207,5 @@ func (d browserDriver) run(ctx context.Context, request driverInput) (driverRepl
 			}
 		}
 	}
-	return driverReply{text: *reply.Text, sends: reply.Sends, models: reply.Models}, nil
+	return driverReply{text: *reply.Text, sends: reply.Sends, lastSendAge: time.Duration(*reply.LastSendAgeMS) * time.Millisecond, models: reply.Models}, nil
 }

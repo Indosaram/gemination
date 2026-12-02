@@ -81,14 +81,17 @@ func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
 		plan driverPlan
 	}{
 		{"malformed driver output", driverPlan{RawReply: privateReply}},
-		{"driver output with three sends", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":3}`}},
-		{"driver output without sends", driverPlan{RawReply: `{"text":"` + privateReply + `"}`}},
-		{"driver output with a malformed mode ID", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"zz","label":"Neon"}]}`}},
-		{"driver output with a blank mode label", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":" "}]}`}},
-		{"driver output with an empty mode list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[]}`}},
-		{"driver output with an unknown mode field", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","extra":1}]}`}},
-		{"driver output with a blank thinking level", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","thinking":["Low"," "]}]}`}},
-		{"driver output with thinking levels that are not a list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"models":[{"id":"2222222222222222","label":"Neon","thinking":"Low"}]}`}},
+		{"driver output with three sends", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":3,"lastSendAgeMs":0}`}},
+		{"driver output without sends", driverPlan{RawReply: `{"text":"` + privateReply + `","lastSendAgeMs":0}`}},
+		{"driver output without send timing", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1}`}},
+		{"driver output with negative send age", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":-1}`}},
+		{"driver output with send age beyond the timeout", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":120001}`}},
+		{"driver output with a malformed mode ID", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":0,"models":[{"id":"zz","label":"Neon"}]}`}},
+		{"driver output with a blank mode label", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":0,"models":[{"id":"2222222222222222","label":" "}]}`}},
+		{"driver output with an empty mode list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":0,"models":[]}`}},
+		{"driver output with an unknown mode field", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":0,"models":[{"id":"2222222222222222","label":"Neon","extra":1}]}`}},
+		{"driver output with a blank thinking level", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":0,"models":[{"id":"2222222222222222","label":"Neon","thinking":["Low"," "]}]}`}},
+		{"driver output with thinking levels that are not a list", driverPlan{RawReply: `{"text":"` + privateReply + `","sends":1,"lastSendAgeMs":0,"models":[{"id":"2222222222222222","label":"Neon","thinking":"Low"}]}`}},
 		{"oversized driver output", driverPlan{Overflow: true}},
 	}
 	for _, test := range tests {

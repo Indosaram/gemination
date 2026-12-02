@@ -12,6 +12,7 @@ const webMode = { id: z.string().regex(/^[a-f0-9]{16}$/), label: z.string().min(
 const requestSchema = z.object({
   prompt: z.string().min(1),
   allowResend: z.boolean(),
+  minSendIntervalMs: z.number().int().nonnegative(),
   cooldownPath: z.string().min(1),
   webModel: z.object({ ...webMode, thinking: z.string().min(1).optional() }).strict().optional(),
   listModels: z.boolean().optional(),
@@ -85,8 +86,8 @@ async function sharedCooldownActive(path: string): Promise<boolean> {
 
 async function runDriver(): Promise<void> {
   const target = asideBinding.parse(process.env);
-  const { prompt, allowResend, cooldownPath, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
-  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, webModel, listModels });
+  const { prompt, allowResend, minSendIntervalMs, cooldownPath, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
+  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, minSendIntervalMs, webModel, listModels });
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
 
   const stop = new AbortController();
@@ -134,6 +135,9 @@ async function runDriver(): Promise<void> {
     await client.connect(transport, options);
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
     await submit("const request = " + input + ";\n" + pageProgram + "\n");
+    // A verified submit returns after pressing Enter. This monotonic clock
+    // records a conservative send time without using the page's wall clock.
+    let lastSend = performance.now();
     let lines = await repl("await gemination.finish();");
     let sends = 1;
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
@@ -142,14 +146,18 @@ async function runDriver(): Promise<void> {
         lines = await repl("await gemination.finish(true);");
       } else {
         const submitted = await submit("");
-        if (!submitted.includes(continueFrame)) sends++;
+        if (!submitted.includes(continueFrame)) {
+          lastSend = performance.now();
+          sends++;
+        }
         lines = await repl("await gemination.finish();");
       }
     }
     const replies = lines.filter(line => line.startsWith(replyPrefix));
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
-    process.stdout.write(JSON.stringify({ text: reply.text, sends, models: reply.models }));
+    const lastSendAgeMs = Math.floor(performance.now() - lastSend);
+    process.stdout.write(JSON.stringify({ text: reply.text, sends, lastSendAgeMs, models: reply.models }));
   } catch (error) {
     if (timedOut) throw new BrowserDriverError("browser_timeout", timeoutExit);
     throw error;

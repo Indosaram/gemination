@@ -274,6 +274,42 @@ func TestSendsStartTheMinimumIntervalApart(t *testing.T) {
 	}
 }
 
+func TestNextRequestUsesTheLatestGeminiSend(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		interval    time.Duration
+		lastSendAge time.Duration
+		wantWait    bool
+	}{
+		{name: "just resent", interval: time.Second, wantWait: true},
+		{name: "interval elapsed since resend", interval: time.Minute, lastSendAge: time.Minute},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			interval := scenario.interval
+			t.Setenv(minSendIntervalEnv, interval.String())
+			clock := newTestClock()
+			gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The interval from the original send has elapsed by the time the resend answers.
+				clock.advance(2 * interval)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(gate.Close)
+			g := launchTestGateway(t, driverPlan{Reply: "Resent answer.", Sends: 2, GateURL: gate.URL,
+				LastSendAgeMS: scenario.lastSendAge.Milliseconds()}, clock.now)
+			response, body := g.chat(t, validChat)
+			readCompletion(t, response, body)
+			g.replan(t, driverPlan{Reply: "Next answer."})
+
+			started := time.Now()
+			response, body = g.chat(t, validChat)
+			readCompletion(t, response, body)
+			if held := time.Since(started); scenario.wantWait && held < interval {
+				t.Fatalf("next request took %v after resend (minimum interval %v), want wait = %t", held, interval, scenario.wantWait)
+			}
+		})
+	}
+}
+
 func TestASendHeldForTheIntervalStopsWhenGooglesPageAppearsMeanwhile(t *testing.T) {
 	const interval = time.Second
 	t.Setenv(minSendIntervalEnv, interval.String())

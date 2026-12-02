@@ -41,6 +41,8 @@ type driverPlan struct {
 	ExitCode int
 	// Sends is the number of sends the driver reports; 0 means 1.
 	Sends int
+	// LastSendAgeMS is measured from the most recent send to the driver's reply.
+	LastSendAgeMS int64
 	// Models are the web modes the driver reports its picker listed.
 	Models []webMode
 }
@@ -142,7 +144,7 @@ func runDriverFixture() int {
 	if match := promptNonce.FindStringSubmatch(input.Prompt); match != nil {
 		plan.Reply = strings.ReplaceAll(plan.Reply, "{{NONCE}}", match[1])
 	}
-	reply := map[string]any{"text": plan.Reply, "sends": max(plan.Sends, 1)}
+	reply := map[string]any{"text": plan.Reply, "sends": max(plan.Sends, 1), "lastSendAgeMs": plan.LastSendAgeMS}
 	if plan.Models != nil {
 		reply["models"] = plan.Models
 	}

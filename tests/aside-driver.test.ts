@@ -390,8 +390,8 @@ test.each([
 // sets it as the second chat opens.
 type LateProgress = "chat ID" | "response element";
 
-function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen }: {
-  allowResend?: boolean; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
+function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen }: {
+  allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
   progressOnOpen?: LateProgress;
 }) {
@@ -401,11 +401,12 @@ function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = fals
   const closed: string[] = [];
   const frames: string[] = [];
   const presses: string[] = [];
+  const pressTimes: number[] = [];
   const timeouts: number[] = [];
   const state: PageState = {
     URL,
     Date: { now: () => now },
-    request: { email, prompt: "fixture", allowResend },
+    request: { email, prompt: "fixture", allowResend, minSendIntervalMs },
     console: { log: (line: string) => { if (line.startsWith("GEMINATION_")) frames.push(line); } },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
@@ -440,13 +441,13 @@ function resendPage({ allowResend = true, sendAt = 0, overrun = 0, chatId = fals
         getByRole: () => ({
           waitFor: () => {},
           fill: () => {},
-          press: () => { sent = true; presses.push(id); now = Math.max(now, sendAt); },
+          press: () => { sent = true; presses.push(id); now = Math.max(now, sendAt); pressTimes.push(now); },
         }),
       };
     },
     closeTab: (tab: { id: string }) => { closed.push(tab.id); },
   };
-  return { state, opened, closed, frames, presses, timeouts, startFirst: (progress: LateProgress) => { lateProgress = progress; } };
+  return { state, opened, closed, frames, presses, pressTimes, timeouts, startFirst: (progress: LateProgress) => { lateProgress = progress; } };
 }
 
 test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s after sending it", async () => {
@@ -496,6 +497,7 @@ test.each([
   // The decision would come 40 s before the reply deadline, too late for a resend to answer.
   { scenario: "the prompt was sent too late for a resend", options: { sendAt: 30_000 }, timeouts: [80_000] },
   { scenario: "the decision comes too late for a resend", options: { overrun: 30_000 }, timeouts: [40_000, 40_000] },
+  { scenario: "a 90 s minimum send interval cannot fit the original reply deadline", options: { minSendIntervalMs: 90_000 }, timeouts: [110_000] },
 ])("keeps waiting in the first chat when $scenario", async ({ options, timeouts }) => {
   const page = resendPage(options);
   await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
@@ -512,6 +514,18 @@ test("sends the prompt at most twice and reports browser_timeout when the second
   await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
   expect({ frames: page.frames, closed: page.closed, presses: page.presses, timeouts: page.timeouts }).toEqual({
     frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"], timeouts: [40_000, 70_000],
+  });
+});
+
+test("waits for a longer minimum send interval before pressing Enter on the resend", async () => {
+  const page = resendPage({ minSendIntervalMs: 60_000, answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(page.state);
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  await page.state.gemination!.submit();
+  await page.state.gemination!.finish();
+  expect({ sends: page.pressTimes, reply: page.frames.at(-1) }).toEqual({
+    sends: [0, 60_000], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
   });
 });
 
@@ -891,7 +905,7 @@ async function makeMockAside(dir: string, handleRepl: string): Promise<string> {
 
 async function runDriver(aside: string, prompt: string, allowResend = true, options: Record<string, unknown> = {}) {
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/aside-driver.ts")], {
-    stdin: new Blob([JSON.stringify({ prompt, allowResend, cooldownPath: join(dirname(aside), "network"), ...options })]), stdout: "pipe", stderr: "pipe",
+    stdin: new Blob([JSON.stringify({ prompt, allowResend, minSendIntervalMs: 0, cooldownPath: join(dirname(aside), "network"), ...options })]), stdout: "pipe", stderr: "pipe",
     env: { ...process.env, GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email, GEMINATION_PROVIDER_ADMIN_TOKEN: "private-fixture", API_KEY: "private-fixture" },
   });
   const [raw, error, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -921,7 +935,7 @@ test.each([true, false])("writes only the verified return frame and sends quoted
     })()`);
     const result = await runDriver(aside, prompt, allowResend);
     expect(result.code).toBe(0);
-    expect(JSON.parse(result.raw)).toEqual({ text: email + "\n" + prompt + "\n" + allowResend, sends: 1 });
+    expect(JSON.parse(result.raw)).toEqual({ text: email + "\n" + prompt + "\n" + allowResend, sends: 1, lastSendAgeMs: expect.any(Number) });
     expect(result.error).toBe("navigations=1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -943,7 +957,7 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     }`);
     const result = await runDriver(aside, "fixture");
     expect(result.code).toBe(0);
-    expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2 });
+    expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2, lastSendAgeMs: expect.any(Number) });
     expect(result.error).toBe("navigations=2");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -961,7 +975,9 @@ test.each([1, 2])("reports one send and %i navigations when the first reply star
       return text("GEMINATION_SUBMIT/1 1");
     }`);
     const result = await runDriver(aside, "fixture");
-    expect(result).toEqual({ raw: '{"text":"first chat","sends":1}', error: `navigations=${expectedNavigations}`, code: 0 });
+    expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
+      raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number) }, error: `navigations=${expectedNavigations}`, code: 0,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -991,11 +1007,15 @@ test.each([
     }`);
     const result = await runDriver(aside, "fixture", true, { cooldownPath });
     if (lateReply) {
-      expect(result).toEqual({ raw: '{"text":"answer from tab-1","sends":1}', error: "navigations=1", code: 0 });
+      expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
+        raw: { text: "answer from tab-1", sends: 1, lastSendAgeMs: expect.any(Number) }, error: "navigations=1", code: 0,
+      });
     } else if (blocked) {
       expect(result).toEqual({ raw: "", error: "navigations=1\ngoogle_sorry_cooldown", code: 76 });
     } else {
-      expect(result).toEqual({ raw: '{"text":"answer from tab-2","sends":2}', error: "navigations=2", code: 0 });
+      expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
+        raw: { text: "answer from tab-2", sends: 2, lastSendAgeMs: expect.any(Number) }, error: "navigations=2", code: 0,
+      });
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1083,8 +1103,8 @@ test("passes the requested web model to the page and reports the modes its picke
       };
     })()`);
     const result = await runDriver(aside, "fixture", true, { webModel: { ...neon, thinking: "High" }, listModels: true });
-    expect(result).toEqual({
-      raw: JSON.stringify({ text: JSON.stringify([{ ...neon, thinking: "High" }, true]), sends: 1, models: [hydrogen, { ...neon, thinking: ["Low", "High"] }] }),
+    expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
+      raw: { text: JSON.stringify([{ ...neon, thinking: "High" }, true]), sends: 1, lastSendAgeMs: expect.any(Number), models: [hydrogen, { ...neon, thinking: ["Low", "High"] }] },
       error: "navigations=1", code: 0,
     });
   } finally {
