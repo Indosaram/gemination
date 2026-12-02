@@ -39,6 +39,7 @@ const replyPrefix = "GEMINATION_REPLY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
 const continueFrame = "GEMINATION_CONTINUE/1";
 const waitForSendFrame = "GEMINATION_WAIT_FOR_SEND/1";
+const recheckCooldownFrame = "GEMINATION_RECHECK_COOLDOWN/1";
 const cooldownFrame = "GEMINATION_COOLDOWN/1";
 const cleanupCode = `
   try { await globalThis.gemination?.cancel(); }
@@ -143,12 +144,16 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
   let navigations = 0;
-  async function submitStep(step: string, program = ""): Promise<"done" | "resume" | "waiting"> {
+  async function submitStep(step: string, program = ""): Promise<"done" | "resume" | "waiting" | "recheck"> {
     const lines = await repl(program + submitCode(step));
     const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
     if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
     navigations = Number(status[1]);
     if (status[2]) throw pageFailure(status[2]);
+    if (lines.includes(recheckCooldownFrame)) {
+      if (!lines.includes(continueFrame) || lines.includes(waitForSendFrame)) throw new BrowserDriverError("missing_verified_browser_submit");
+      return "recheck";
+    }
     if (lines.includes(waitForSendFrame)) {
       if (!lines.includes(continueFrame)) throw new BrowserDriverError("missing_verified_browser_submit");
       return "waiting";
@@ -164,6 +169,10 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
       stop.signal.throwIfAborted();
       const cooldown = await sharedCooldownActive(cooldownPath);
       const result = await submitStep(`gemination.submit(${cooldown})`);
+      if (result === "recheck") {
+        if (cooldown) throw pageFailure("google_sorry_cooldown");
+        continue;
+      }
       if (result !== "waiting") return result === "done";
       if (cooldown) throw pageFailure("google_sorry_cooldown");
       // Keep the same editor. The next dispatch must re-read the machine-wide

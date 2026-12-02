@@ -63,8 +63,12 @@ let prepared = false;
 let wanted = request.webModel;
 let cancelled = false;
 let googleSorry = false;
+let recheckPickerOnReady = false;
 let cleanup;
 const closedTabs = new Set();
+// Each owned tab can move from the chat root to its first assigned ID.
+// A replacement tab has its own conversation.
+const replyChatIds = new WeakMap();
 let tab;
 let stalled;
 let navigations = 0;
@@ -115,24 +119,42 @@ function checkAddress(href, freshChat, expectedHref = savedHref) {
   if (expectedHref && href !== expectedHref) throw new Error("conversation_mismatch");
 }
 
-function savedChatId(href) {
-  const url = new URL(href);
+function chatIdFromPath(url) {
   const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
   const suffix = url.pathname.slice(root.length + 1);
-  return !url.search && !url.hash && url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
+  return url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
+}
+
+function savedChatId(href) {
+  const url = new URL(href);
+  return !url.search && !url.hash ? chatIdFromPath(url) : undefined;
+}
+
+function observeReplyAddress(chat, href, fromDocument) {
+  checkAddress(href, false);
+  const id = chatIdFromPath(new URL(href));
+  const assigned = replyChatIds.get(chat);
+  if (!id) {
+    checkAddress(href, true);
+    // The tab handle can still report the root after the DOM acquired an ID.
+    if (fromDocument && assigned) throw new Error("conversation_mismatch");
+  } else if (assigned && id !== assigned) {
+    throw new Error("conversation_mismatch");
+  } else {
+    replyChatIds.set(chat, id);
+  }
+  return id;
 }
 
 async function chatStarted(chat) {
-  const href = chat.url();
-  checkAddress(href, false);
   if (bindEditor && !continuation) {
     const state = await inspectChat("progress", replyDeadline, chat);
-    const id = savedChatId(state.href);
-    if (!id) checkAddress(state.href, true);
-    if (id || state.turns) return true;
+    if (chatIdFromPath(new URL(state.href)) || state.turns) return true;
     if (!state.sent) throw new Error("conversation_mismatch");
     return false;
   }
+  const href = chat.url();
+  checkAddress(href, false);
   return href !== sentHref || (await chat.locator("model-response").count()) > 0;
 }
 
@@ -545,7 +567,13 @@ function inspectTurn(root, spec) {
   const turns = responses.length;
   const binding = Symbol.for("gemination.verifiedTurn");
   if (spec.action === "progress") return { ...identity, turns, sent: document[binding]?.sent === true };
-  if (spec.action === "historyState") return { ...identity, turns };
+  if (spec.action === "historyState") {
+    const loading = document.readyState !== "complete" ||
+      Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>
+        !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+        Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    return { ...identity, turns, loading };
+  }
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
   const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
@@ -568,7 +596,7 @@ function inspectTurn(root, spec) {
   if (spec.turns && (!bound || previous !== bound.previous || bound.sent !== (spec.action === "reply"))) {
     return { ...identity, error: "conversation_mismatch" };
   }
-  if (spec.action === "send") {
+  if (spec.action === "send" || spec.action === "ready") {
     if (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root) return { ...identity, error: "conversation_mismatch" };
     if ((root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n")) return { ...identity, error: "conversation_mismatch" };
     const buttons = document.querySelectorAll('[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])');
@@ -576,6 +604,7 @@ function inspectTurn(root, spec) {
       !button.closest('[aria-hidden="true"], [inert]') && getComputedStyle(button).visibility === "visible" &&
       Array.from(button.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
     if (visible.length !== 1) return { ...identity, waitingForSend: true };
+    if (spec.action === "ready") return identity;
     // No await or live locator between this document's checks and its UI action.
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     bound.sent = true;
@@ -587,26 +616,35 @@ function inspectTurn(root, spec) {
 
 async function inspectChat(action, deadline = replyDeadline, chat = tab) {
   const root = action === "reply" || action === "progress" ? chat.locator("body") : chat.getByRole("textbox", { name: /Gemini/i });
+  const freshReply = !continuation && (action === "progress" || action === "reply");
+  const reportedHref = chat.url();
+  if (freshReply) observeReplyAddress(chat, reportedHref, false);
   const result = await beforeDeadline(() => root.evaluate(inspectTurn, {
-    action, href: savedHref ?? (action === "progress" ? undefined : chat.url()), email: request.email, turns: continuation?.turns ?? 0,
-    replyHash: continuation?.replyHash, prompt: action === "send" ? request.prompt : undefined, deadline,
+    action, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
+    replyHash: continuation?.replyHash, prompt: action === "send" || action === "ready" ? request.prompt : undefined, deadline,
   }), deadline);
-  checkAddress(result.href, action === "history" || action === "send");
+  checkAddress(result.href, action === "history" || action === "ready" || action === "send");
   checkLabel(result.label);
   if (result.error) throw new Error(result.error);
+  if (freshReply) observeReplyAddress(chat, result.href, true);
   return result;
 }
 
 async function verifySavedHistory() {
   const previous = tab.locator("model-response").nth(continuation.turns - 1).locator("message-actions copy-button button");
-  try {
-    await previous.waitFor({ state: "visible", timeout: Math.min(12_000, remainingTime()) });
-  } catch (error) {
-    if (!isTimeout(error)) throw error;
-    checkGooglePage(tab.url());
-    const state = await inspectChat("historyState");
-    if (state.turns !== continuation.turns) throw new Error("conversation_mismatch");
-    throw new Error("browser_timeout");
+  for (;;) {
+    try {
+      await previous.waitFor({ state: "visible", timeout: Math.min(12_000, remainingTime()) });
+      break;
+    } catch (error) {
+      if (!isTimeout(error)) throw error;
+      checkGooglePage(tab.url());
+      const state = await inspectChat("historyState");
+      if (state.turns > continuation.turns || (!state.loading && state.turns < continuation.turns)) {
+        throw new Error("conversation_mismatch");
+      }
+      if (!state.loading) throw new Error("browser_timeout");
+    }
   }
   await inspectChat("history");
 }
@@ -716,6 +754,7 @@ globalThis.gemination = {
       const candidate = await openTab(chatRoot);
       navigations++;
       if (tab) stalled = { tab, models, canResume };
+      recheckPickerOnReady = false;
       canResume = request.includeConversation === true;
       tab = candidate;
       active();
@@ -791,13 +830,24 @@ globalThis.gemination = {
       const sendDeadline = stalled ? replyDeadline - resendSendMargin : replyDeadline;
       active();
       if (bindEditor) {
-        if ((await inspectChat("send", sendDeadline)).waitingForSend) {
+        const action = recheckPickerOnReady ? "ready" : "send";
+        if ((await inspectChat(action, sendDeadline)).waitingForSend) {
+          recheckPickerOnReady = Boolean(wanted);
           prepared = true;
           console.log("GEMINATION_WAIT_FOR_SEND/1");
           return false;
         }
+        if (recheckPickerOnReady) {
+          await verifyWebModel();
+          recheckPickerOnReady = false;
+          prepared = true;
+          // The picker check can outlive the previous machine cooldown read.
+          console.log("GEMINATION_RECHECK_COOLDOWN/1");
+          return false;
+        }
       } else await beforeDeadline(timeout => tab.getByRole("textbox", { name: /Gemini/i }).press("Enter", { timeout }), sendDeadline);
       sentAt = Date.now();
+      if (bindEditor && !continuation) observeReplyAddress(tab, tab.url(), false);
       return true;
     } catch (error) {
       await failSubmit(error);
@@ -810,6 +860,7 @@ globalThis.gemination = {
     let resend = false;
     let failed = false;
     try {
+      if (bindEditor && !continuation) observeReplyAddress(tab, tab.url(), false);
       active();
       if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
       if (stalled) {
@@ -840,9 +891,10 @@ globalThis.gemination = {
       await beforeDeadline(timeout => completed.waitFor({ state: "visible", timeout }));
       const stop = tab.getByRole("button", { name: stopButton });
       await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }));
+      if (bindEditor && !continuation) observeReplyAddress(tab, tab.url(), false);
       await verifyAccount(false);
       active();
-      if (continuation || request.includeConversation) {
+      if (bindEditor) {
         const result = await inspectChat("reply");
         if (!result.text) throw new Error("empty_response");
         const id = savedChatId(result.href);

@@ -1042,6 +1042,7 @@ type HistoryFixture = {
   readonly expectedTurns?: number;
   readonly initialTurns?: number;
   readonly loadAfterMs?: number;
+  readonly busyUntilMs?: number;
   readonly onSavedModeRead?: (view: HistoryState["view"]) => void;
   readonly onSavedLevelRead?: (view: HistoryState["view"]) => void;
   readonly failOpenedModeRead?: boolean;
@@ -1078,6 +1079,8 @@ function historyPage(options: HistoryFixture = {}) {
   let mountAt = options.loadAfterMs;
   const historyWaits: number[] = [];
   let onProgress: (() => void) | undefined;
+  let onReply: (() => void) | undefined;
+  let afterProgress: (() => void) | undefined;
   state.openTab = (url: string) => {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
@@ -1094,6 +1097,9 @@ function historyPage(options: HistoryFixture = {}) {
       readyState: "complete",
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector),
       querySelectorAll(selector: string): object[] {
+        if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
+          return [{ closest: () => null, getClientRects: () => [{ width: 12, height: 12 }] }];
+        }
         if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block], querySelector: () => ({}) }));
         if (selector.includes("send-button-container") && (view.sendEnabled || !selector.includes(":enabled"))) return [{
           ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send,
@@ -1124,7 +1130,10 @@ function historyPage(options: HistoryFixture = {}) {
       locator(selector: string) {
         if (selector === "body") return { evaluate(read: Parameters<typeof evaluate>[0], spec: { action: string }) {
           if (spec.action === "progress") { onProgress?.(); onProgress = undefined; }
-          return evaluate(read, spec);
+          if (spec.action === "reply") { onReply?.(); onReply = undefined; }
+          const result = evaluate(read, spec);
+          if (spec.action === "progress") { afterProgress?.(); afterProgress = undefined; }
+          return result;
         } };
         if (selector === "model-response") return {
           count: () => transcript.length,
@@ -1151,6 +1160,8 @@ function historyPage(options: HistoryFixture = {}) {
   };
   return { ...page, state, transcript, view, historyWaits,
     duringProgress(action: () => void) { onProgress = action; },
+    afterProgress(action: () => void) { afterProgress = action; },
+    duringReply(action: () => void) { onReply = action; },
     navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; },
   };
 }
@@ -1220,6 +1231,34 @@ test.each([
   expect(page.trace.sends).toEqual(error ? [] : [fresh ? primary.id : quick.id]);
 });
 
+test.each(["mode", "thinking level", "unchanged", "cooldown"] as const)("rechecks the requested picker after Send becomes ready: %s", async scenario => {
+  const page = historyPage({ fresh: true, webModel: { ...quick, thinking: "High" } });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  page.view.sendEnabled = false;
+  expect(await api.submit(false)).toBe(false);
+  if (scenario === "mode") page.changeSelection({ mode: carbon.id });
+  if (scenario === "thinking level") page.changeSelection({ thinking: "Low" });
+  page.view.sendEnabled = true;
+  if (scenario === "mode" || scenario === "thinking level") {
+    await expect(api.submit(false)).rejects.toThrow("web_model_mismatch");
+    expect(page.trace.sends).toEqual([]);
+    return;
+  }
+  expect(await api.submit(false)).toBe(false);
+  expect(page.trace.frames).toEqual(["GEMINATION_WAIT_FOR_SEND/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
+  expect(page.trace.sends).toEqual([]);
+  if (scenario === "cooldown") {
+    await expect(api.submit(true)).rejects.toThrow("google_sorry_cooldown");
+    expect(page.trace.sends).toEqual([]);
+  } else {
+    expect(await api.submit(false)).toBe(true);
+    expect(page.trace.sends).toEqual([quick.id]);
+    await api.finish();
+  }
+});
+
 test.each([false, true])("checks the original account before authorizing a stalled fresh resend (account changed %p)", async changed => {
   const page = historyPage({ fresh: true, answers: [undefined] });
   page.view.answered = false;
@@ -1236,10 +1275,12 @@ test.each([false, true])("checks the original account before authorizing a stall
 
 test.each([
   { href: savedRoot + "/" + savedId },
+  { href: savedRoot + "/" + savedId + "?view=chat", withoutReceipt: true },
+  { href: savedRoot + "/" + savedId + "#section", withoutReceipt: true },
   { href: savedRoot + "/folder/other", error: "account_mismatch" },
   { href: "https://example.org/u/1/app/other", error: "account_mismatch" },
   { href: savedRoot + "/" + savedId, account: "other@example.org", error: "account_mismatch" },
-])("checks the DOM location when the first chat ID appears during the progress check %p", async ({ href, account, error }) => {
+])("checks the DOM location when the first chat ID appears during the progress check %p", async ({ href, account, error, withoutReceipt }) => {
   const page = historyPage({ fresh: true });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
@@ -1255,9 +1296,40 @@ test.each([
     expect(page.trace.frames).toEqual([]);
   } else {
     await finish;
-    expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length))).toEqual({ text: "late answer", conversation: { id: savedId, turns: 1 } });
+    const reply = JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length));
+    expect(reply.text).toBe("late answer");
+    expect(reply.conversation).toEqual(withoutReceipt ? undefined : { id: savedId, turns: 1 });
   }
   expect(page.trace.sends).toHaveLength(1);
+});
+
+test.each(["progress", "after progress", "final reply"] as const)("refuses another chat ID during %s on the same account", async stage => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.view.href = savedRoot + "/first-chat";
+  const changeChat = () => {
+    page.view.href = savedRoot + "/second-chat";
+    page.transcript.splice(0, page.transcript.length, element("div", "another chat response"));
+  };
+  if (stage === "progress") page.duringProgress(changeChat);
+  else if (stage === "after progress") page.afterProgress(changeChat);
+  else page.duringReply(changeChat);
+  await expect(page.state.gemination!.finish(true)).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.sends).toHaveLength(1);
+  expect(page.trace.frames).toEqual([]);
+});
+
+test("continues reading the same chat across query and fragment changes", async () => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.view.href = savedRoot + "/" + savedId + "?view=chat";
+  page.duringProgress(() => { page.view.href = savedRoot + "/" + savedId + "#section"; page.transcript.push(element("div", "same answer")); });
+  await page.state.gemination!.finish(true);
+  expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length))).toEqual({ text: "same answer" });
 });
 
 test.each([
@@ -1323,6 +1395,15 @@ test.each([0, 1])("waits for saved history that mounts asynchronously after firs
   const page = historyPage({ expectedTurns: 2, initialTurns, loadAfterMs: 3_200 });
   await runPage(page.state);
   expect(page.elapsed()).toBe(3_200);
+  expect(page.trace.sends).toEqual([quick.id]);
+  expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length)).conversation.turns).toBe(3);
+});
+
+test("keeps waiting for visibly loading saved history past the initial mount interval", async () => {
+  const page = historyPage({ expectedTurns: 2, initialTurns: 1, busyUntilMs: 13_500, loadAfterMs: 13_500 });
+  await runPage(page.state);
+  expect(page.historyWaits).toContain(12_000);
+  expect(page.elapsed()).toBe(13_500);
   expect(page.trace.sends).toEqual([quick.id]);
   expect(JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length)).conversation.turns).toBe(3);
 });
@@ -1808,6 +1889,29 @@ async function runDriver(aside: string, prompt: string, allowResend = true, opti
   const [raw, error, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { raw, error: error.trim(), code };
 }
+
+test("rereads shared cooldown after delayed picker verification and before dispatch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-picker-cooldown-"));
+  const cooldownPath = join(dir, "network");
+  try {
+    const aside = await makeMockAside(dir, `async (code, profile, call) => {
+      const text = value => ({ content: [{ type: "text", text: value }] });
+      if (call === 0) return text("GEMINATION_SUBMIT/1 1");
+      if (call === 1) return text("GEMINATION_WAIT_FOR_SEND/1\\nGEMINATION_CONTINUE/1\\nGEMINATION_SUBMIT/1 1");
+      if (call === 2) {
+        await Bun.write(${JSON.stringify(cooldownPath)}, '{"until":"2099-12-31T23:59:59Z"}');
+        return text("GEMINATION_RECHECK_COOLDOWN/1\\nGEMINATION_CONTINUE/1\\nGEMINATION_SUBMIT/1 1");
+      }
+      if (call === 3 && code.includes("gemination.submit(true)")) return text("GEMINATION_SUBMIT/1 1 google_sorry_cooldown");
+      return text("GEMINATION_SUBMIT/1 1 unexpected_call");
+    }`);
+    expect(await runDriver(aside, "fixture", true, { cooldownPath, webModel: quick })).toEqual({
+      raw: "", error: "navigations=1\ngoogle_sorry_cooldown", code: 76,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.each([
   { disconnect: false, refused: false }, { disconnect: true, refused: false }, { disconnect: true, refused: true },
