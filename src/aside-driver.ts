@@ -5,8 +5,15 @@ import { z } from "zod";
 import { version } from "../package.json";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 
-const requestSchema = z.object({ prompt: z.string().min(1), allowResend: z.boolean() });
-const replySchema = z.object({ text: z.string().min(1) });
+// A Gemini web mode as the account's model picker lists it.
+const webModel = z.object({ id: z.string().regex(/^[a-f0-9]{16}$/), label: z.string().min(1) }).strict();
+const requestSchema = z.object({
+  prompt: z.string().min(1),
+  allowResend: z.boolean(),
+  webModel: webModel.optional(),
+  listModels: z.boolean().optional(),
+});
+const replySchema = z.object({ text: z.string().min(1), models: z.array(webModel).min(1).optional() });
 const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
   isError: z.boolean().optional(),
@@ -14,7 +21,7 @@ const replResult = z.object({
 const replyPrefix = "GEMINATION_REPLY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
 // Aside reports an error thrown by the page program as "Error: <error>" followed by its stack.
-const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry)(?:\n|$)/;
+const pageError = /^Error: Error: (account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|web_model_mismatch)(?:\n|$)/;
 
 // The whole browser session must finish within this time. Aside stops each REPL call at 120 s.
 const driverTimeout = 115_000;
@@ -22,7 +29,9 @@ const driverTimeout = 115_000;
 const timeoutExit = 124;
 // Exit status when Google showed its unusual-traffic page; the gateway stops the account for a cooldown.
 const sorryExit = 75;
-const exitCodes: Record<string, number> = { browser_timeout: timeoutExit, google_sorry: sorryExit };
+// Exit status when the page could not check the requested web model and sent nothing.
+const modelMismatchExit = 65;
+const exitCodes: Record<string, number> = { browser_timeout: timeoutExit, google_sorry: sorryExit, web_model_mismatch: modelMismatchExit };
 
 class BrowserDriverError extends Error {
   constructor(message: string, readonly exitCode = 1) {
@@ -32,8 +41,8 @@ class BrowserDriverError extends Error {
 
 async function runDriver(): Promise<void> {
   const target = asideBinding.parse(process.env);
-  const { prompt, allowResend } = requestSchema.parse(await Bun.stdin.json());
-  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend });
+  const { prompt, allowResend, webModel, listModels } = requestSchema.parse(await Bun.stdin.json());
+  const input = JSON.stringify({ email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, webModel, listModels });
   const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
 
   const stop = new AbortController();
@@ -90,7 +99,7 @@ async function runDriver(): Promise<void> {
     const replies = lines.filter(line => line.startsWith(replyPrefix));
     if (replies.length !== 1) throw new BrowserDriverError("missing_verified_browser_reply");
     const reply = replySchema.parse(JSON.parse(replies[0].slice(replyPrefix.length)));
-    process.stdout.write(JSON.stringify({ text: reply.text, sends }));
+    process.stdout.write(JSON.stringify({ text: reply.text, sends, models: reply.models }));
   } catch (error) {
     if (timedOut) throw new BrowserDriverError("browser_timeout", timeoutExit);
     throw error;

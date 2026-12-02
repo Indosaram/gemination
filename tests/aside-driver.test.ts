@@ -636,9 +636,9 @@ async function makeMockAside(dir: string, handleRepl: string): Promise<string> {
   return makeMockCli(dir, "aside", await output!.text());
 }
 
-async function runDriver(aside: string, prompt: string, allowResend = true) {
+async function runDriver(aside: string, prompt: string, allowResend = true, options: Record<string, unknown> = {}) {
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/aside-driver.ts")], {
-    stdin: new Blob([JSON.stringify({ prompt, allowResend })]), stdout: "pipe", stderr: "pipe",
+    stdin: new Blob([JSON.stringify({ prompt, allowResend, ...options })]), stdout: "pipe", stderr: "pipe",
     env: { ...process.env, GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email, GEMINATION_PROVIDER_ADMIN_TOKEN: "private-fixture", API_KEY: "private-fixture" },
   });
   const [raw, error, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -728,6 +728,63 @@ test("exits 75 when Google shows its unusual-traffic page", async () => {
   try {
     const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "Error: Error: google_sorry\\n    at <eval> (repl.js:1:1)" }], isError: true })`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\ngoogle_sorry", code: 75 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("passes the requested web model to the page and reports the modes its picker listed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    // The page echoes its request options, so stdout shows what the driver sent.
+    const aside = await makeMockAside(dir, `(() => {
+      let data;
+      return (code, profile, call) => {
+        const text = (value) => ({ content: [{ type: "text", text: value }] });
+        if (call === 0) {
+          data = JSON.parse(code.split("\\n", 1)[0].slice("const request = ".length, -1));
+          return text("");
+        }
+        return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: JSON.stringify([data.webModel, data.listModels]), models: [{ id: "2222222222222222", label: "Neon" }] }));
+      };
+    })()`);
+    const result = await runDriver(aside, "fixture", true, { webModel: neon, listModels: true });
+    expect(result).toEqual({ raw: JSON.stringify({ text: JSON.stringify([neon, true]), sends: 1, models: [neon] }), error: "navigations=1", code: 0 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("exits 65 when the page cannot check the requested web model", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "Error: Error: web_model_mismatch\\n    at <eval> (repl.js:1:1)" }], isError: true })`);
+    expect(await runDriver(aside, "fixture", true, { webModel: neon })).toEqual({ raw: "", error: "navigations=1\nweb_model_mismatch", code: 65 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { scenario: "a web model without a mode ID", options: { webModel: { label: "Neon" } } },
+  { scenario: "a mode ID that is not one", options: { webModel: { id: "2222", label: "Neon" } } },
+  { scenario: "a web model without a label", options: { webModel: { id: neon.id, label: "" } } },
+])("refuses $scenario before starting Aside", async ({ options }) => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `() => { process.exit(13); }`);
+    expect(await runDriver(aside, "fixture", true, options)).toEqual({ raw: "", error: "browser_driver_failed", code: 1 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses a listed mode the reply frame does not describe", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text",
+      text: call ? 'GEMINATION_REPLY/1 {"text":"answer","models":[{"id":"zz","label":"Neon"}]}' : "" }] })`);
+    expect(await runDriver(aside, "fixture", true, { listModels: true })).toEqual({ raw: "", error: "navigations=1\nbrowser_driver_failed", code: 1 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
