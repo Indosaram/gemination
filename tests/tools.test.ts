@@ -1084,9 +1084,12 @@ console.log("written");`;
     }
   });
 
-  // Other volumes also fold dotless `ı`, drop zero-width characters or apply compatibility
-  // forms, and would open such a name as the shared index. Each is refused before Git runs.
-  test.skipIf(process.platform === "win32").each(["sharedındex.", "shared\u200Bindex.", "\uFF33haredIndex."])("git_inspect declines a split index beside a link a case-folding volume could open as its shared index (%s)", async (prefix) => {
+  // Other volumes also fold dotless `ı`, drop zero-width characters, apply compatibility
+  // forms or ignore trailing dots, and would open such a name as the shared index. Each is
+  // refused before Git runs.
+  test.skipIf(process.platform === "win32").each([
+    ["sharedındex.", ""], ["shared\u200Bindex.", ""], ["\uFF33haredIndex.", ""], ["sharedindex.", "."],
+  ])("git_inspect declines a split index beside a link a case-folding volume could open as its shared index (%s…%s)", async (prefix, suffix) => {
     const base = realpathSync(workspaceDir);
     const repo = join(base, "folded name checkout");
     const outside = join(base, "unapproved file");
@@ -1098,11 +1101,30 @@ console.log("written");`;
     runFixtureGit(repo, "update-index", "--split-index");
     const [shared] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
     writeFileSync(outside, "outside\n");
-    symlinkSync(outside, join(repo, ".git", prefix + shared!.slice("sharedindex.".length)), "file");
+    symlinkSync(outside, join(repo, ".git", prefix + shared!.slice("sharedindex.".length) + suffix), "file");
 
     const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
     try {
       expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  // Entries that only share the prefix, such as a backup folder, are not shared indexes.
+  test("git_inspect reads a split index beside an unrelated sharedindex.backups folder", async () => {
+    const repo = join(realpathSync(workspaceDir), "backup folder checkout");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "backup folder fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    mkdirSync(join(repo, ".git", "sharedindex.backups"));
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect(parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "status" } }))).toMatchObject({ exitCode: 0 });
     } finally {
       await close();
     }

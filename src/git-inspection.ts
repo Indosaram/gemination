@@ -147,11 +147,13 @@ export async function openApprovedGitRepository(
       // Git follows a split index's shared file while it reads the index, before any later
       // check. Every entry of the Git directory whose name a case-folding volume could open
       // as `sharedindex.<hex>` must therefore be a regular file before Git runs. Names are
-      // compared after compatibility normalization, without default-ignorable characters
-      // and without case; each check uses the entry's own listed name.
+      // compared after compatibility normalization, without default-ignorable characters,
+      // trailing dots or spaces, and without case; each check uses the entry's own listed
+      // name. Other entries that merely share the prefix are left alone.
       for (const name of readdirSync(gitDir)) {
-        const folded = name.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").toUpperCase().toLowerCase();
-        if (folded.startsWith("sharedindex.") && !lstatSync(join(gitDir, name)).isFile()) {
+        const folded = name.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "")
+          .toUpperCase().toLowerCase();
+        if (/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(folded) && !lstatSync(join(gitDir, name)).isFile()) {
           throw new SecurityError("Git index cannot be verified");
         }
       }
