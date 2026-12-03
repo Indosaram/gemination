@@ -173,9 +173,10 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     if (prepared !== "done") throw new BrowserDriverError("missing_verified_browser_submit");
     for (;;) {
       stop.signal.throwIfAborted();
-      const cooldown = await sharedCooldownActive(cooldownPath);
-      // The page may click a replacement's Send only until this read goes stale.
+      // The page may click a replacement's Send only until this read goes
+      // stale. Its second starts before the file read and parse.
       const freshUntil = Date.now() + cooldownFreshness;
+      const cooldown = await sharedCooldownActive(cooldownPath);
       const result = await submitStep(`gemination.submit(${cooldown}, ${freshUntil})`);
       if (result === "recheck") {
         if (cooldown) throw pageFailure("google_sorry_cooldown");

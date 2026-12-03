@@ -697,9 +697,11 @@ async function restorePreferences() {
     // Report the picker as restoration left it, read in this tab with the same
     // address and account checks. The driver passes this frame over; the
     // Aside session output keeps it as the record of the restored choice.
+    // level is the selected label, or null when the mode has no level row or
+    // its submenu could not be read; levelsRead tells those apart.
     if (restored) {
       const after = await readPicker(() => true, options);
-      console.log("GEMINATION_RESTORED/1 " + JSON.stringify({ mode: after.id, level: after.levels ? selectedLevel(after) ?? null : undefined }));
+      console.log("GEMINATION_RESTORED/1 " + JSON.stringify({ mode: after.id, level: selectedLevel(after) ?? null, levelsRead: after.levels !== undefined }));
     }
   } catch {
     // The request's outcome stands if the picker or account is no longer available.
@@ -800,13 +802,16 @@ function inspectTurn(root, spec) {
   const turns = responses.length;
   // Gemini adds the user turn it sends, then its response. The first user turn
   // that was not in this document before Send is this request's turn only if
-  // it exists before the document first shows a different chat path. A fresh
-  // chat's ID may arrive in the same task as the turn, as long as the turn
-  // mounts first; a foreign chat opened in the tab changes the path before its
-  // turns mount. A response belongs to this request only if it directly
+  // it exists before the document first starts a navigation to a different
+  // chat path. A fresh chat's ID may arrive in the same task as the turn, as
+  // long as the turn mounts first; a foreign chat opened in the tab navigates
+  // before its turns mount. The path that navigation commits to is the chat
+  // of this turn, and a document that later leaves it no longer shows the
+  // request's chat. A response belongs to this request only if it directly
   // follows that element, the element displays exactly this prompt, and no
   // later user turn exists. Without that evidence the reply is unproven.
   if (bound?.sent) {
+    if (bound.movedAway || (bound.chatPath && location.pathname !== bound.chatPath)) return { ...identity, error: "conversation_mismatch" };
     const response = responses[spec.turns];
     if (response) {
       const order = Array.from(document.querySelectorAll("user-query, model-response"));
@@ -885,29 +890,50 @@ function inspectTurn(root, spec) {
     if (spec.action === "ready") return identity;
     // A replacement sends only while the host's cooldown read is still fresh.
     if (spec.freshUntil !== undefined && !(Date.now() < spec.freshUntil)) return { ...identity, stale: true };
-    // A legacy document is bound when it sends. The Navigation API reports a
-    // same-document address change synchronously with pushState: the first
-    // change to another path decides whether this request's turn already
-    // exists. A same-path change (query or fragment) does not count. Until a
-    // turn is recorded, the observer records the first new user turn when no
-    // such change came first. Without the Navigation API nothing is recorded,
-    // which fails closed.
+    // A legacy document is bound when it sends. The Navigation API's navigate
+    // event fires synchronously before a same-document navigation commits,
+    // including history.pushState and replaceState, so the first navigation to
+    // another path decides whether this request's turn already exists, before
+    // the page's own currententrychange handlers can render another chat. A
+    // same-path navigation (query or fragment) does not count. Until a turn is
+    // recorded, the observer records the first new user turn when no such
+    // navigation came first. Without the Navigation API nothing is recorded,
+    // which fails closed. Residual: a navigate listener the page registered
+    // earlier could synchronously mount another chat's turn in the same
+    // dispatch, before this listener runs.
     const sent = bound ?? (document[binding] = {});
     sent.sent = true;
     const navigation = globalThis.navigation;
     if (navigation) {
       const path = location.pathname;
+      // A continuation's chat already has its path; a fresh chat's is the
+      // first other path it navigates to.
+      if (spec.turns) sent.chatPath = path;
       const earlier = new Set(document.querySelectorAll("user-query"));
       const isNew = node => node && !earlier.has(node);
       const stop = () => {
         sent.observer.disconnect();
-        navigation.removeEventListener("currententrychange", sent.navigated);
+        navigation.removeEventListener("navigate", sent.navigated);
       };
-      sent.navigated = () => {
-        if (location.pathname === path) return;
-        sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
-        sent.chatChanged = !sent.query;
-        stop();
+      sent.navigated = event => {
+        const destination = new URL(event.destination.url).pathname;
+        if (sent.chatPath) {
+          if (destination === sent.chatPath) return;
+          sent.movedAway = true;
+          stop();
+          return;
+        }
+        if (destination === path) return;
+        if (!sent.query) {
+          sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
+          sent.observer.disconnect();
+          if (!sent.query) {
+            sent.chatChanged = true;
+            stop();
+            return;
+          }
+        }
+        sent.chatPath = destination;
       };
       sent.capture = records => {
         if (sent.query || sent.chatChanged) return;
@@ -917,14 +943,14 @@ function inspectTurn(root, spec) {
             const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
             if (!isNew(query)) continue;
             sent.query = query;
-            stop();
+            sent.observer.disconnect();
             return;
           }
         }
       };
       sent.observer = new MutationObserver(sent.capture);
       sent.observer.observe(document, { childList: true, subtree: true });
-      navigation.addEventListener("currententrychange", sent.navigated);
+      navigation.addEventListener("navigate", sent.navigated);
     }
     buttons[0].click();
     return identity;
@@ -1062,17 +1088,21 @@ async function firstCompleted(chats) {
     throw error.errors.some(isTimeout) ? new Error("browser_timeout") : error.errors[0];
   }
   if (first === chats[0]) return first;
-  // A visibility read that fails or does not arrive leaves the chat that completed.
-  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(), replyDeadline).catch(() => false);
+  // A visibility read that fails or does not arrive within its own short
+  // budget leaves the chat that completed, with its time to verify.
+  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(), Math.min(replyDeadline, Date.now() + finalReadBudget)).catch(() => false);
   return tie ? chats[0] : first;
 }
 
 // Reads the reply once its response shows the completed toolbar and Gemini has
 // stopped generating, with the address, account and user turn of one document.
-async function readReply() {
+// While another candidate remains, a chat whose Stop button stays visible gets
+// only a short wait, so it cannot spend the other's time to verify.
+async function readReply(shortStop = false) {
   await beforeDeadline(timeout => completedReply().waitFor({ state: "visible", timeout }));
   const stop = tab.getByRole("button", { name: stopButton });
-  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }));
+  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }),
+    shortStop ? Math.min(actionDeadline, Date.now() + finalReadBudget) : actionDeadline);
   if (!continuation) observeReplyAddress(tab, tab.url(), false);
   await verifyAccount(false);
   active();
@@ -1093,8 +1123,14 @@ async function checkForRefusal(chat, deadline) {
   try {
     checkGooglePage((await readDocument(chat, deadline)).href);
   } catch {
-    // readDocument and checkGooglePage latch a refusal. Any other failure
-    // leaves the request's own outcome.
+    // readDocument and checkGooglePage latch a refusal. A navigation can
+    // destroy the read's execution context while the tab handle already
+    // reports Google's refusal page, so that address is checked too.
+    try {
+      checkGooglePage(chat.url());
+    } catch {
+      // A refusal is latched; any other failure leaves the request's outcome.
+    }
   }
   if (googleSorry) throw new Error("google_sorry");
 }
@@ -1106,6 +1142,17 @@ async function closeQuietly(chat) {
     // The request's own outcome stands; Aside also closes its tabs when the
     // driver disconnects.
   }
+}
+
+// Closes these tabs in order without letting a close that fails or never
+// settles hold the request's outcome.
+async function closeAll(chats) {
+  let timer;
+  await Promise.race([
+    Promise.all(chats.map(closeQuietly)),
+    new Promise(resolve => { timer = setTimeout(resolve, finalReadBudget); }),
+  ]);
+  clearTimeout(timer);
 }
 
 function isIdentityFailure(error) {
@@ -1343,21 +1390,20 @@ globalThis.gemination = {
         stalled = undefined;
         raced = [original.tab, replacement.tab];
         let candidates = [original, replacement];
-        if (!(await originalEligible(original))) {
-          candidates = [replacement];
-          raced = [replacement.tab];
-          await closeQuietly(original.tab);
-        }
-        // The first chat to complete is read. If its reply does not verify,
-        // the other one can still supply it within the reply deadline.
+        // An ineligible original stays open until the request ends, so its
+        // close cannot hold the replacement's reply.
+        if (!(await originalEligible(original))) candidates = [replacement];
+        // The first chat to complete is read. If its reply does not verify, or
+        // its generation does not stop within its short wait, the other one
+        // can still supply it within the reply deadline.
         for (;;) {
           ({ tab, models, canResume } = await firstCompleted(candidates));
           try {
-            result = await readReply();
+            result = await readReply(candidates.length > 1);
             break;
           } catch (error) {
             if (candidates.length < 2 || Date.now() >= replyDeadline ||
-                (error?.message !== "conversation_mismatch" && error?.message !== "empty_response")) throw error;
+                !["conversation_mismatch", "empty_response", "browser_timeout"].includes(error?.message)) throw error;
             candidates = candidates.filter(chat => chat.tab !== tab);
           }
         }
@@ -1398,18 +1444,16 @@ globalThis.gemination = {
     } finally {
       if (!resend) {
         await putBack();
-        // When the request fails, including a race that ran out, every chat
-        // in the race is checked for Google's refusal.
+        // When the request fails, including a race that ran out, the
+        // request's own chat and every chat in the race are checked for
+        // Google's refusal.
         if (failed && !googleSorry) {
           const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
-          await Promise.all(raced.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+          const owned = [...new Set([tab, ...raced])].filter(chat => !closedTabs.has(chat));
+          await Promise.all(owned.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
         }
-        try {
-          await closeOwned(tab);
-        } catch (error) {
-          if (!failed) throw error;
-        }
-        for (const chat of raced) await closeQuietly(chat);
+        // The reply frame is already printed; closing never replaces it.
+        await closeAll([tab, ...raced]);
         // A refusal seen while restoring the picker still starts the network
         // cooldown, after a reply too.
         if (googleSorry) throw new Error("google_sorry");
