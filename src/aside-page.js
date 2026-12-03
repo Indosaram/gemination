@@ -108,6 +108,8 @@ let stalled;
 // After a replacement has sent, both chats hold this prompt. Each chat in the
 // race stays open until a reply is verified or the request ends.
 let raced = [];
+// The tabs opened for the request's chats, which the submit frame reports.
+// The cleanup tab at the chat root is not one of them.
 let navigations = 0;
 let sentAt;
 let canResend = !continuation && request.allowResend === true;
@@ -755,7 +757,8 @@ async function restorePreferences() {
       heldTab = undefined;
       // The cleanup tab is read for Google's refusal before it closes.
       if (!googleSorry) await checkForRefusal(cleanupTab, Math.min(restorationDeadline, Date.now() + finalReadBudget)).catch(() => {});
-      await closeQuietly(cleanupTab);
+      // A close that never settles cannot hold the request's outcome.
+      await closeAll([cleanupTab]);
     }
   }
 }
@@ -769,7 +772,6 @@ async function openRootTab() {
   const opened = await openOwnedTab(chatRoot);
   heldTab = tab;
   tab = opened;
-  navigations++;
   checkGooglePage(tab.url());
   await verifyAccount(true);
   await readDocument(tab, actionDeadline);

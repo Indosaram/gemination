@@ -1864,6 +1864,8 @@ function pickerPage({
   };
   // The tab of each mode or level click, in order.
   const clickedIn: string[] = [];
+  // Tabs whose close never settles.
+  const hangingCloses = new Set<string>();
   const changeSelection = ({ mode, label, thinking: newLevel }: PickerSelectionChange) => {
     if (mode) checked = mode;
     if (label) labelAfterFill = label;
@@ -2276,6 +2278,7 @@ function pickerPage({
     closeTab: (tab: { id: string }) => {
       trace.closed.push(tab.id + " " + checked);
       if (closeFails && tab.id === "tab-1") throw new Error("the session already closed the tab");
+      if (hangingCloses.has(tab.id)) return new Promise<void>(() => {});
     },
   };
   const state: PageState = browser;
@@ -2283,6 +2286,8 @@ function pickerPage({
     elapsed: () => now, advance: (ms: number) => { now += ms; },
     startFirst: (answer: string) => { lateFirstReply = answer; },
     setPickerOpen(value: boolean, levelsVisible = false) { open = value; submenuOpen = value && levelsVisible; },
+    // The tab's close never settles.
+    hangClose(id: string) { hangingCloses.add(id); },
   };
 }
 
@@ -4224,11 +4229,12 @@ test.each([false, true])("restores the requested mode and level after a resend (
   });
 });
 
-// The account's choice goes back in a cleanup tab, which is one more page load.
+// The account's choice goes back in a cleanup tab, which is one more page load
+// but not one of the request's chat tabs that the submit frame counts.
 test.each([
-  { replacementFails: "first progress check", navigations: 2, error: "stalled progress is unavailable", closed: ["tab-2", "tab-1"] },
-  { replacementFails: "openTab", navigations: 2, error: "replacement did not open", closed: ["tab-2", "tab-1"] },
-  { replacementFails: "second progress check", navigations: 3, error: "stalled progress is unavailable", closed: ["tab-3", "tab-2", "tab-1"] },
+  { replacementFails: "first progress check", navigations: 1, error: "stalled progress is unavailable", closed: ["tab-2", "tab-1"] },
+  { replacementFails: "openTab", navigations: 1, error: "replacement did not open", closed: ["tab-2", "tab-1"] },
+  { replacementFails: "second progress check", navigations: 2, error: "stalled progress is unavailable", closed: ["tab-3", "tab-2", "tab-1"] },
 ] as const)("restores the stalled tab and preserves the replacement failure at $replacementFails", async ({ replacementFails, navigations, error, closed }) => {
   const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined], replacementFails, closeFails: true });
   await pageScript.runInNewContext(page.state);
@@ -4315,6 +4321,19 @@ test("leaves the requested picker changes in place when a cooldown closes a stal
   await expect(page.state.gemination!.finish(true)).rejects.toThrow("google_sorry_cooldown");
   expect({ sends: page.trace.sends, opened: page.trace.opened, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
     sends: [quick.id], opened: ["tab-1"], closed: ["tab-1 " + quick.id], level: "High",
+  });
+});
+
+// Awaited directly: with expect().rejects, Bun 1.4 kept waiting on a
+// never-settling promise past the test timeout, so a regressed close would
+// hang the run instead of failing this test.
+test("delivers the reply when the cleanup tab's close never settles", async () => {
+  const page = pickerPage({ webModel: { ...quick, thinking: "High" } });
+  page.hangClose("tab-2");
+  const finished = await runPage(page.state).then(() => "settled", (error: unknown) => error);
+  expect({ finished, frames: page.trace.frames, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
+    finished: "settled", frames: [listedReply("answer", quick, quickLevels), restoredFrame(primary, null)],
+    closed: ["tab-2 " + primary.id, "tab-1 " + primary.id], level: "Low",
   });
 });
 
@@ -4814,6 +4833,56 @@ test("exits with Google's refusal observed while restoring the picker after a re
     })()`);
     expect(await runDriver(aside, "fixture", true, { webModel: { ...quick, thinking: "High" } }))
       .toEqual({ raw: "", error: "navigations=1\ngoogle_sorry", code: 75 });
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
+// The cleanup tab is not a chat tab: after a replacement fails and the
+// account's choice goes back at the chat root, the submit frame still reports
+// two tabs, so the driver exits with the replacement's own failure.
+test("exits with a replacement's web_model_mismatch after putting the account's choice back at the chat root", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  const tracePath = join(dir, "page-trace.json");
+  try {
+    // Execute the driver's real REPL calls against a persistent mock page.
+    const aside = await makeMockAside(dir, `(() => {
+      const { createContext, Script } = require("node:vm");
+      const { writeFileSync } = require("node:fs");
+      const email = ${JSON.stringify(email)};
+      const pickerModes = ${JSON.stringify(pickerModes)};
+      const [primary, quick] = pickerModes;
+      const quickLevels = ${JSON.stringify(quickLevels)};
+      const fakeNavigation = ${fakeNavigation.toString()};
+      const chatTurns = ${chatTurns.toString()};
+      const evaluateInPage = ${evaluateInPage.toString()};
+      const pickerPage = ${pickerPage.toString()};
+      // The first chat keeps no trace of its prompt; the replacement's checked model gets a new label once filled.
+      const page = pickerPage({
+        webModel: { ...quick, thinking: "High" }, answers: [undefined],
+        onFill(tab) { if (tab === "tab-2") page.changeSelection({ label: "Quick Pro" }); },
+      });
+      const context = createContext(page.state);
+      return async code => {
+        const start = page.trace.frames.length;
+        const text = value => [{ type: "text", text: value }];
+        try {
+          await new Script("(async () => {\\n" + code + "\\n})()").runInContext(context);
+          return { content: text(page.trace.frames.slice(start).join("\\n")) };
+        } catch (error) {
+          return { content: text("Error: " + error), isError: true };
+        } finally {
+          const { opened, sends, closed } = page.trace;
+          writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ opened, sends, closed, level: page.thinking.selected[quick.id] }));
+        }
+      };
+    })()`);
+    expect(await runDriver(aside, "fixture", true, { webModel: { ...quick, thinking: "High" } }))
+      .toEqual({ raw: "", error: "navigations=2\nweb_model_mismatch", code: 65 });
+    expect(JSON.parse(readFileSync(tracePath, "utf8"))).toEqual({
+      opened: ["tab-1", "tab-2", "tab-3"], sends: [quick.id],
+      closed: ["tab-3 " + primary.id, "tab-2 " + primary.id, "tab-1 " + primary.id], level: "Low",
+    });
   } finally {
     await removeMockCliDir(dir);
   }
