@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -1030,7 +1031,9 @@ console.log("written");`;
     }
   });
 
-  test.skipIf(process.platform === "win32").each(["sharedindex.", "SharedIndex.", "ſharedIndex."])("git_inspect declines a shared index linked outside the repository (%s)", async (prefix) => {
+  // Git reads a split index's entries from the shared index file it names. A case-folding
+  // volume opens that name under another case or spelled with `ſ`; elsewhere Git cannot open it.
+  test.skipIf(process.platform === "win32").each(["sharedindex.", "SharedIndex.", "ſharedIndex."])("git_inspect declines a split index whose shared index links outside the repository (%s)", async (prefix) => {
     const base = realpathSync(workspaceDir);
     const repo = join(base, "split index checkout");
     const outside = join(base, "unapproved shared index");
@@ -1040,13 +1043,35 @@ console.log("written");`;
     writeFileSync(join(repo, "sample.txt"), "approved\n");
     runFixtureGit(repo, "add", "sample.txt");
     runFixtureGit(repo, "commit", "-qm", "split index fixture");
-    writeFileSync(join(outside, "shared"), "outside\n");
-    // A case-folding volume opens a name in another case, or spelled with `ſ`, as the shared index.
-    symlinkSync(join(outside, "shared"), join(repo, ".git", `${prefix}${"0".repeat(40)}`), "file");
+    runFixtureGit(repo, "update-index", "--split-index");
+    const [shared, ...others] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
+    expect({ shared: shared?.length, others }).toEqual({ shared: "sharedindex.".length + 40, others: [] });
+    renameSync(join(repo, ".git", shared!), join(outside, "shared"));
+    symlinkSync(join(outside, "shared"), join(repo, ".git", prefix + shared!.slice("sharedindex.".length)), "file");
 
     const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
     try {
       expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  // Only the shared index Git names is checked, and a regular one is read. A name whose
+  // compatibility form holds a path separator is never turned into a path.
+  test("git_inspect reads a split index beside an unreferenced file named like a shared index with a fullwidth solidus", async () => {
+    const repo = join(realpathSync(workspaceDir), "fullwidth name checkout");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "fullwidth fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    writeFileSync(join(repo, ".git", "sharedindex.\uFF0F.."), "unrelated\n");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect(parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "status" } }))).toMatchObject({ exitCode: 0 });
     } finally {
       await close();
     }

@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
@@ -140,20 +140,9 @@ export async function openApprovedGitRepository(
       if (alternates && (!alternates.isFile() || alternates.size > 0)) {
         throw new SecurityError("Git alternate object storage cannot be verified");
       }
-      // A split index also reads entries from a shared index file in the Git directory. Git
-      // opens it as `sharedindex.<hex>`, and a case-folding volume resolves that name to any
-      // entry that folds to it, such as one spelled in another case or with `ſ`. Each entry
-      // whose compatibility-normalized lowercase name could fold to it is checked as listed
-      // and under the canonical spelling Git opens.
-      const sharedIndexes = [...new Set([gitDir, commonDir])].flatMap((directory) => readdirSync(directory).flatMap((name) => {
-        const folded = name.normalize("NFKC").toLowerCase();
-        return folded.startsWith("sharedindex.") ? [join(directory, name), join(directory, folded)] : [];
-      }));
-      for (const file of [index, ...sharedIndexes]) {
-        const stat = lstatSync(file, { throwIfNoEntry: false });
-        if (stat && !stat.isFile()) {
-          throw new SecurityError("Git index cannot be verified");
-        }
+      const indexStat = lstatSync(index, { throwIfNoEntry: false });
+      if (indexStat && !indexStat.isFile()) {
+        throw new SecurityError("Git index cannot be verified");
       }
     } catch (err) {
       if (err instanceof Error) throw new SecurityError("Git repository paths must be available and within approved, unprotected workspace folders");
@@ -202,11 +191,28 @@ export async function openApprovedGitRepository(
       ...overrides.flatMap(([key, value], position) => [[`GIT_CONFIG_KEY_${position}`, key], [`GIT_CONFIG_VALUE_${position}`, value]] as const),
     ]);
   };
+  // A split index reads entries from a shared index file. A case-folding volume resolves
+  // the name Git opens to entries spelled differently, so ask Git for that exact file and
+  // require a regular file directly in a verified Git directory.
+  const verifySharedIndex = async (): Promise<void> => {
+    const shared = await run([...repoGit, "rev-parse", "--shared-index-path"], cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+    if (shared.timedOut || shared.stdoutTruncated || shared.exitCode !== 0 || shared.stderr) {
+      throw new SecurityError("Git index cannot be verified");
+    }
+    const path = shared.stdout.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
+    if (path === "") return;
+    if (!/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(basename(path)) ||
+        !new Set([gitDir, commonDir]).has(canonicalGitDirectory(cwd, dirname(path))) ||
+        !lstatSync(resolve(cwd, path), { throwIfNoEntry: false })?.isFile()) {
+      throw new SecurityError("Git index cannot be verified");
+    }
+  };
   return {
     async read(request) {
       const exclusions = verifyRepository()
         .filter((path) => isPathInside(path, worktree, process.platform, CASE_INSENSITIVE_PATHS))
         .map((path) => `${exclude}${path.split(sep).filter(Boolean).slice(worktreeDepth).join("/")}`);
+      await verifySharedIndex();
       const filterEnv = await neutralizeRepositoryFilters();
       const result = await run([...repoGit, ...gitArgs(request, exclusions)],
         cwd, { ...repoEnv, ...filterEnv }, options.timeoutMs, options.config.maxOutputBytes);
