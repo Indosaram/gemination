@@ -25,10 +25,14 @@
 // label. Preparation checks that mode before and after filling the prompt.
 // Submit can reselect a changed preference up to three times across the request
 // and checks the picker again in the document that sends the prompt. A picker
-// mismatch stops the send with web_model_mismatch. When the request ends, the tab
-// puts the account's previous mode back unless the tab no longer shows this
-// account or the user checked another mode meanwhile. A configured default ID
-// is resolved to its picker label before using the same selection checks.
+// mismatch stops the send with web_model_mismatch. When the request ends, the
+// account's previous mode is put back unless the account is no longer shown or
+// the user checked another mode meanwhile. A request that has not sent puts it
+// back in its own tab at the address where it changed the picker, and a
+// continuation in its saved chat. A fresh chat that sent touches no chat: it
+// opens one more tab at the account's chat root and puts the choice back there,
+// in that tab's first document, then closes it. A configured default ID is
+// resolved to its picker label before using the same selection checks.
 // Continuations also preserve the preference from before opening the saved chat.
 //
 // A mode that offers thinking levels shows a thinking level row in the picker;
@@ -36,15 +40,19 @@
 // adds the levels of the checked mode when that submenu could be read, and an
 // empty list when the mode has no such row. request.webModel.thinking names a
 // level of the requested mode: submit selects it after the mode and sends only
-// when the reopened submenu shows it selected. When the request ends, the tab
-// puts the account's previous level back, then its previous mode, each only
+// when the reopened submenu shows it selected. When the request ends, the
+// account's previous level is put back, then its previous mode, each only
 // while the request's choice is still in place.
 const restorationBudget = 4_000;
 // A late Escape may use part of the cleanup window. Reserve the rest for
 // restoring the account’s original thinking level and model.
 const pickerDismissalGrace = 500;
 const restorationDeadline = request.driverDeadline - 1_000;
-const replyDeadline = restorationDeadline - restorationBudget;
+// A fresh chat that selects a mode puts the account's choice back after its
+// reply in a new tab, which loads a page first, so it reserves this time.
+const rootRestorationBudget = 15_000;
+const restoresAtRoot = !request.continuation && Boolean(request.webModel || request.defaultModeId);
+const replyDeadline = restorationDeadline - (restoresAtRoot ? rootRestorationBudget : restorationBudget);
 let actionDeadline = replyDeadline;
 const resendDecisionDelay = Math.max(40_000, request.minSendIntervalMs ?? 0);
 const resendDecisionMargin = 45_000;
@@ -93,6 +101,9 @@ const closedTabs = new Set();
 // replacement tab has its own conversation.
 const replyChatIds = new WeakMap();
 let tab;
+// While a fresh chat's choices are put back at the chat root, tab is the
+// cleanup tab there and heldTab the request's own tab.
+let heldTab;
 let stalled;
 // After a replacement has sent, both chats hold this prompt. Each chat in the
 // race stays open until a reply is verified or the request ends.
@@ -108,6 +119,8 @@ let restore;
 let changingPreference;
 let restoring;
 let savedPreference;
+// Set once the host reports a shared Google cooldown.
+let sharedCooldown = false;
 
 function active() {
   if (googleSorry) throw new Error("google_sorry");
@@ -132,8 +145,9 @@ function checkGooglePage(href) {
   }
 }
 
-// Exact URLs bind saved chats and editors. Fresh preference restoration
-// may instead pass the observed chat ID for this account.
+// Exact URLs bind saved chats and editors. Restoration at the chat root binds
+// the cleanup tab's first document: its exact address here, and the token that
+// document holds, which checkBoundDocument compares.
 function checkAddress(href, freshChat, expectedLocation = savedHref) {
   checkGooglePage(href);
   const url = new URL(href);
@@ -141,10 +155,15 @@ function checkAddress(href, freshChat, expectedLocation = savedHref) {
   const correctPath = url.pathname === chatRoot || ((!freshChat || expectedLocation) && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
   if (!expectedLocation) return;
-  const matchesLocation = typeof expectedLocation === "string"
-    ? href === expectedLocation
-    : chatIdFromPath(url) === expectedLocation.chatId;
-  if (!matchesLocation) throw new Error("conversation_mismatch");
+  if (href !== (typeof expectedLocation === "string" ? expectedLocation : expectedLocation.root)) {
+    throw new Error("conversation_mismatch");
+  }
+}
+
+// A document read in the cleanup tab must be the document bound at the root:
+// a reload, another document or a navigation of it holds no matching token.
+function checkBoundDocument(read, location) {
+  if (typeof location?.root === "string" && read.rootToken !== location.token) throw new Error("conversation_mismatch");
 }
 
 function chatIdFromPath(url) {
@@ -303,13 +322,15 @@ async function closePicker(deadline) {
 
 // Opens the thinking level submenu of the checked mode in the open picker and
 // reads its levels in menu order. A mode without the row has no levels. The
-// row names its submenu by ID; any other ID would change the selector.
+// row names its submenu by ID; any other ID would change the selector. Like
+// modes, levels are menuitemradio items whose name is the .label of their
+// .label-container; the .sublabel beside it describes the item.
 async function openLevels(deadline) {
   const row = tab.locator(levelRow);
   if (!(await evaluateBeforeDeadline(() => row.count(), deadline))) return { levels: [] };
   const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout(deadline) });
   if (!/^[\w-]+$/.test(menu ?? "")) throw new Error("web_model_mismatch");
-  const items = tab.locator('[id="' + menu + '"] [role="menuitem"]');
+  const items = tab.locator('[id="' + menu + '"] [role="menuitemradio"]');
   const first = items.nth(0);
   if (!(await evaluateBeforeDeadline(() => first.isVisible(), deadline))) await row.click({ timeout: pickerTimeout(deadline) });
   await first.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
@@ -320,12 +341,13 @@ async function openLevels(deadline) {
     const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
     const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
     const menu = page.getElementById(menuId);
-    const levels = menu?.contains(node) ? Array.from(menu.querySelectorAll('[role="menuitem"]'), item => ({
-      label: (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+    const levels = menu?.contains(node) ? Array.from(menu.querySelectorAll('[role="menuitemradio"]'), item => ({
+      label: (item.querySelector(".label-container > .label")?.textContent ?? "").replace(/\s+/g, " ").trim(),
       selected: item.classList.contains("selected") || item.getAttribute("aria-checked") === "true",
     })) : [];
     const mode = row?.getAttribute("aria-controls") === menuId && checked.length === 1 ? checked[0].getAttribute("data-mode-id") : undefined;
-    return { href: page.location.href, label: account?.getAttribute("aria-label"), mode, levels };
+    const bound = page[Symbol.for("gemination.rootRestoration")];
+    return { href: page.location.href, label: account?.getAttribute("aria-label"), mode, levels, rootToken: bound && !bound.moved ? bound.token : undefined };
   }, menu), deadline);
   const { levels } = observed;
   const labels = new Set(levels.map(level => level.label));
@@ -338,17 +360,14 @@ async function openLevels(deadline) {
 function readMode(node, includeDocument) {
   const mode = {
     id: node.getAttribute("data-mode-id"),
-    label: (node.querySelector(".mode-title")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+    label: (node.querySelector(".label-container > .label")?.textContent ?? "").replace(/\s+/g, " ").trim(),
   };
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
   const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  // The chat path where this document shows the request's turn right now,
-  // by the rule its binding stored at Send, and whether the binding refused
-  // the chat it shows.
-  const bound = page[Symbol.for("gemination.verifiedTurn")];
-  const refused = Boolean(bound?.chatChanged || bound?.movedAway || bound?.mismatched);
-  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), chatPath: bound?.shownChatPath?.(), refused };
+  // The token of a cleanup tab's bound root document, until it navigates.
+  const bound = page[Symbol.for("gemination.rootRestoration")];
+  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), rootToken: bound && !bound.moved ? bound.token : undefined };
 }
 
 // Opens the picker, reads the checked mode ID and the listed modes in menu
@@ -374,7 +393,7 @@ async function readPicker(levelsOf = () => false, options = {}) {
   }
 }
 
-async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, restoreTab }) {
+async function readPickerOnce(levelsOf, { original, deadline, expectedLocation }) {
   const checked = await openPicker(deadline);
   const requiredLocation = expectedLocation ?? (original ? savedHref : null);
   const freshRoot = Boolean(continuation && !savedHref && !expectedLocation);
@@ -388,21 +407,9 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
     // Navigation may change the saved preference before the menu finishes loading.
     const selected = await evaluateBeforeDeadline(() => checked.evaluate(readMode, true), deadline);
     checkAddress(selected.href, freshRoot, requiredLocation);
+    checkBoundDocument(selected, requiredLocation);
     checkLabel(selected.account);
     location = expectedLocation ?? selected.href;
-    if (restoreTab) {
-      // A fresh chat's preferences are put back only at the exact chat root
-      // while no ID has been observed in this tab, or at a chat ID path where
-      // the ID first observed in this tab, the document's ID and the chat
-      // this document shows the request's turn in right now all agree. Any
-      // other chat or path is left untouched.
-      if (selected.refused) throw new Error("conversation_mismatch");
-      const chatId = observeReplyAddress(restoreTab, selected.href, true);
-      if (chatId) {
-        if (!selected.chatPath || chatIdFromPath(new URL(selected.chatPath, selected.href)) !== chatId) throw new Error("conversation_mismatch");
-        location = { chatId };
-      }
-    }
     id = selected.id;
     if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
       savedPreference = { mode: { original: original.id, selected: id, applied: true } };
@@ -420,6 +427,7 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
       }
       if (observed) {
         checkAddress(observed.href, false, location);
+        checkBoundDocument(observed, location);
         checkLabel(observed.label);
         if (observed.mode !== id) throw new Error("web_model_mismatch");
       }
@@ -434,6 +442,7 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
     }
     const current = await evaluateBeforeDeadline(() => checked.evaluate(readMode, true), deadline);
     checkAddress(current.href, false, location);
+    checkBoundDocument(current, location);
     checkLabel(current.account);
     if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
       throw new Error("web_model_mismatch");
@@ -464,8 +473,7 @@ function described(picker) {
 
 async function clickPickerOption(option, target, { restoring, deadline, location }) {
   const href = tab.url();
-  if (restoring && typeof location === "object") observeReplyAddress(tab, href, false);
-  else checkAddress(href, !restoring, restoring ? location : savedHref);
+  checkAddress(href, !restoring, restoring ? location : savedHref);
   const expectedLocation = location ?? savedHref ?? href;
   const clickDeadline = Date.now() + pickerTimeout(deadline);
   if (!restoring) active();
@@ -480,26 +488,25 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     if (typeof expected.location === "string") {
       if (state.href !== expected.location) return state;
     } else {
-      // A fresh chat's restoring click also needs this document to show the
-      // request's turn at this path as it clicks.
-      const url = new URL(state.href);
-      if (url.origin !== "https://gemini.google.com" || !expected.paths.includes(url.pathname) ||
-          page[Symbol.for("gemination.verifiedTurn")]?.shownChatPath?.() !== url.pathname) return state;
+      // A restoring click at the chat root needs the document bound there,
+      // which no navigation has left since.
+      const bound = page[Symbol.for("gemination.rootRestoration")];
+      if (state.href !== expected.location.root || !bound || bound.moved || bound.token !== expected.location.token) return state;
     }
     const modes = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
     const mode = modes.length === 1 ? modes[0].getAttribute("data-mode-id") : undefined;
     if (!/^[a-f0-9]{16}$/.test(mode ?? "") || (expected.mode && mode !== expected.mode)) return state;
-    const title = item => item.querySelector(".mode-title")?.textContent?.replace(/\s+/g, " ").trim();
+    const title = item => item.querySelector(".label-container > .label")?.textContent?.replace(/\s+/g, " ").trim();
     const { target } = expected;
     let original = mode;
     if (target.level !== undefined) {
       if (expected.label && title(modes[0]) !== expected.label) return state;
       const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
       const menu = page.getElementById(row?.getAttribute("aria-controls") ?? "");
-      if (node.getAttribute("role") !== "menuitem" || !menu?.contains(node)) return state;
-      const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+      if (node.getAttribute("role") !== "menuitemradio" || !menu?.contains(node)) return state;
+      const items = Array.from(menu.querySelectorAll('[role="menuitemradio"]'));
       const selected = items.filter(item => item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
-      const label = item => (item.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const label = item => (item.querySelector(".label-container > .label")?.textContent ?? "").replace(/\s+/g, " ").trim();
       if (selected.length !== 1 || label(node) !== target.level || items.filter(item => label(item) === target.level).length !== 1) return state;
       original = label(selected[0]);
       if (!original || (expected.level && original !== expected.level)) return state;
@@ -512,8 +519,6 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     return { ...state, clicked, original };
   }, {
     email: request.email, deadline: clickDeadline, location: expectedLocation, target,
-    paths: typeof expectedLocation === "object" ? [accountPath, ...(matches[0].accountId === 0 ? ["/app"] : [])]
-      .map(root => root + "/" + expectedLocation.chatId) : undefined,
     mode: restoring?.mode ?? (target.level === undefined ? undefined : wanted.id),
     label: restoring ? undefined : wanted.label, level: restoring?.level?.selected,
   }), clickDeadline);
@@ -687,32 +692,39 @@ async function applyWebModel(initial, deadline) {
 }
 
 // Puts the account's previous thinking level and then its previous mode back
-// once, in this tab. It touches the picker only while the tab shows this
-// account and the request's choice is still in place, and it never replaces
-// the request's own outcome.
+// once. It touches the picker only while it shows this account and the
+// request's choice is still in place, and it never replaces the request's own
+// outcome.
 function putBack() {
   return restoring ??= restorePreferences();
 }
 
 async function restorePreferences() {
-  if (!cancelled) actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
-  const restoreTab = !continuation && sentAt !== undefined ? tab : undefined;
-  // Preferences belong to the account. Each action binds to the observed fresh
-  // chat, to the saved chat's exact address for a continuation, or before any
-  // send to the address where the request changed the picker.
-  const options = { restoreTab, expectedLocation: savedHref ?? (restoreTab ? undefined : restore?.location) };
+  // A fresh chat that sent touches no chat: its choices go back in a cleanup
+  // tab at the account's chat root, which is never opened after cancellation,
+  // Google's refusal or a shared cooldown.
+  const atRoot = !continuation && sentAt !== undefined;
+  if (!cancelled) actionDeadline = Math.min(Date.now() + (atRoot ? rootRestorationBudget : restorationBudget), restorationDeadline);
+  if (![restore, savedPreference].some(pending => pending?.mode || pending?.level)) return;
+  if (atRoot && sharedCooldown) return;
   // Set once a restoring click was attempted.
   let restored = false;
   try {
+    // Preferences belong to the account. Each action binds to the saved chat's
+    // exact address for a continuation, before any send to the address where
+    // the request changed the picker, and after a fresh chat sent to the
+    // cleanup tab's bound root document.
+    const options = { expectedLocation: atRoot ? await openRootTab() : savedHref ?? restore?.location };
+    const accountLocation = atRoot ? options.expectedLocation : savedHref;
     for (const pending of [restore, savedPreference]) {
       if (!pending?.mode && !pending?.level) continue;
-      await verifyAccount(false);
+      await verifyAccount(false, accountLocation);
       let picker = await readPicker(id => pending.level?.mode === id, options);
       if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
         restored = true;
         await chooseLevel(pending.level.original, { location: picker.location, restoring: { mode: picker.id, level: pending.level } });
         if (!pending.mode) continue;
-        await verifyAccount(!restoreTab && !continuation);
+        await verifyAccount(!continuation, accountLocation);
         picker = await readPicker(undefined, options);
       }
       if (pending.mode) {
@@ -724,18 +736,57 @@ async function restorePreferences() {
         } else if (pending.mode.applied || picker.id !== pending.mode.original) break;
       }
     }
-    // Report the picker as restoration left it, read in this tab with the same
-    // address and account checks. The driver passes this frame over; the
-    // Aside session output keeps it as the record of the restored choice.
-    // level is the selected label, or null when the mode has no level row or
-    // its submenu could not be read; levelsRead tells those apart.
+    // Report the picker as restoration left it, read in the same tab and
+    // document with the same address and account checks. The driver passes
+    // this frame over; the Aside session output keeps it as the record of the
+    // restored choice. level is the selected label, or null when the mode has
+    // no level row or its submenu could not be read; levelsRead tells those
+    // apart.
     if (restored) {
       const after = await readPicker(() => true, options);
       console.log("GEMINATION_RESTORED/1 " + JSON.stringify({ mode: after.id, level: selectedLevel(after) ?? null, levelsRead: after.levels !== undefined }));
     }
   } catch {
     // The request's outcome stands if the picker or account is no longer available.
+  } finally {
+    if (heldTab) {
+      const cleanupTab = tab;
+      tab = heldTab;
+      heldTab = undefined;
+      // The cleanup tab is read for Google's refusal before it closes.
+      if (!googleSorry) await checkForRefusal(cleanupTab, Math.min(restorationDeadline, Date.now() + finalReadBudget)).catch(() => {});
+      await closeQuietly(cleanupTab);
+    }
   }
+}
+
+// Opens the cleanup tab at the account's chat root and binds its first
+// document once it shows this account at that exact address with no
+// challenge. The token stored in that document, which any navigation of it
+// clears, ties every later picker read and click to it; a reload or another
+// document holds none. Without the Navigation API nothing is bound.
+async function openRootTab() {
+  const opened = await openOwnedTab(chatRoot);
+  heldTab = tab;
+  tab = opened;
+  navigations++;
+  checkGooglePage(tab.url());
+  await verifyAccount(true);
+  await readDocument(tab, actionDeadline);
+  const bound = await evaluateBeforeDeadline(() => tab.evaluate(() => {
+    const key = Symbol.for("gemination.rootRestoration");
+    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const state = { href: location.href, label: account?.getAttribute("aria-label") };
+    if (document[key] || typeof navigation === "undefined") return state;
+    const binding = { token: crypto.randomUUID(), moved: false };
+    navigation.addEventListener("navigate", () => { binding.moved = true; });
+    document[key] = binding;
+    return { ...state, token: binding.token };
+  }));
+  checkAddress(bound.href, true);
+  checkLabel(bound.label);
+  if (!bound.token) throw new Error("conversation_mismatch");
+  return { root: bound.href, token: bound.token };
 }
 
 // Runs inside the tab. History checks and replies use precisely the same
@@ -905,16 +956,16 @@ function inspectTurn(root, spec) {
       // A dismissed menu is checked again before the next cooldown read.
       if (!mode) return { ...identity, pickerClosed: true };
       const id = mode.getAttribute("data-mode-id");
-      const label = mode.querySelector(".mode-title")?.textContent?.replace(/\s+/g, " ").trim();
+      const label = mode.querySelector(".label-container > .label")?.textContent?.replace(/\s+/g, " ").trim();
       if (!id || !label || id === model.id && label !== model.label) return { ...identity, error: "web_model_mismatch" };
       if (id !== model.id) return { ...identity, pickerDrift: true };
       if (model.thinking !== undefined) {
         const row = document.querySelector('.cdk-overlay-pane [value="thinking_level"]');
         const menu = document.getElementById(row?.getAttribute("aria-controls") ?? "");
-        const levels = Array.from(menu?.querySelectorAll('[role="menuitem"]') ?? []).filter(visible);
+        const levels = Array.from(menu?.querySelectorAll('[role="menuitemradio"]') ?? []).filter(visible);
         if (!levels.length) return { ...identity, pickerClosed: true };
         const selected = levels.filter(item => item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
-        const labelOf = item => item?.querySelector(".label, .gds-title-m, .gds-label-l")?.textContent?.replace(/\s+/g, " ").trim();
+        const labelOf = item => item?.querySelector(".label-container > .label")?.textContent?.replace(/\s+/g, " ").trim();
         if (selected.length !== 1 || !labelOf(selected[0]) || levels.filter(item => labelOf(item) === model.thinking).length !== 1) {
           return { ...identity, error: "web_model_mismatch" };
         }
@@ -1033,18 +1084,6 @@ function inspectTurn(root, spec) {
     // A continuation's chat already has its path; a fresh chat's is the first
     // other path it navigates to.
     if (navigation && spec.turns) sent.chatPath = location.pathname;
-    // The chat path where this document shows the request's turn right now,
-    // or nothing: the binding has refused nothing, the document is at the
-    // path its first navigation committed to, and the turn it recorded is
-    // displayed, shows this prompt and is the last displayed user turn, in a
-    // fresh chat the only one. A fresh chat's restoration reads it in the
-    // document it acts in, before it decides and again as it clicks.
-    sent.shownChatPath = () => {
-      if (sent.chatChanged || sent.movedAway || sent.mismatched || !sent.chatPath || location.pathname !== sent.chatPath) return undefined;
-      const shown = Array.from(document.querySelectorAll("user-query")).filter(visible);
-      return sent.query && shown.at(-1) === sent.query && (spec.turns || shown.length === 1) &&
-        words(shownText(sent.query)) === words(spec.prompt) ? sent.chatPath : undefined;
-    };
     sent.sent = true;
     document[binding] = sent;
     buttons[0].click();
@@ -1126,7 +1165,7 @@ async function openSavedChat() {
 
 // The request's still-open tabs.
 function ownedTabs() {
-  return [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+  return [...new Set([tab, heldTab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
 }
 
 // Tab openings still in flight. Cancellation waits for them within its
@@ -1452,6 +1491,7 @@ globalThis.gemination = {
     // exclusive deadline for picker and composer work.
     const deadline = stalled ? replyDeadline - resendSendMargin + Number(!bindEditor) : replyDeadline;
     const freshness = Number.isFinite(freshUntil) ? freshUntil : 0;
+    sharedCooldown ||= Boolean(cooldown);
     try {
       active();
       if (!prepared) throw new Error("conversation_mismatch");
@@ -1531,6 +1571,7 @@ globalThis.gemination = {
   async finish(cooldown = false) {
     let resend = false;
     let failed = false;
+    sharedCooldown ||= cooldown;
     try {
       if (!continuation) observeReplyAddress(tab, tab.url(), false);
       active();

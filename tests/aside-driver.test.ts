@@ -1656,10 +1656,37 @@ type PickerChange = {
 
 type PickerSelectionChange = { readonly mode?: string; readonly label?: string; readonly thinking?: string };
 
+// Gemini's model picker, mirroring the structure its signed-in page rendered on
+// 2026-12-03. The mode menu button shows the checked mode in
+// .picker-primary-text. The open menu is a gem-menu in a .cdk-overlay-pane: each
+// mode is a gem-menu-item[role="menuitemradio"][data-mode-id], and a mode with
+// thinking levels adds a gem-menu-item[role="menuitem"][value="thinking_level"]
+// row that names its submenu by aria-controls. That submenu is another gem-menu,
+// nested in the menu inside its own .cdk-overlay-pane and hidden until the row
+// opens it; its levels are gem-menu-item[role="menuitemradio"] without a mode ID.
+// Every item names itself in the .label of its .label-container, beside a
+// .sublabel description; the selected item carries the selected class,
+// aria-checked="true" and a leading check icon. The page's selectors run against
+// this tree, so one that misses the real structure finds nothing here either.
+type PickerTarget =
+  | { readonly kind: "button" }
+  | { readonly kind: "row" }
+  | { readonly kind: "mode"; readonly id: string }
+  | { readonly kind: "level"; readonly label: string };
+
+type SimpleSelector = {
+  tag?: string;
+  readonly ids: string[];
+  readonly classes: string[];
+  readonly attributes: { readonly name: string; readonly op?: string; readonly value?: string }[];
+};
+// combinators[i] joins parts[i] and parts[i + 1].
+type ComplexSelector = { readonly parts: SimpleSelector[]; readonly combinators: string[] };
+
 function pickerPage({
   webModel, listModels, picker = true, sticky = false, userChoice, otherAccountAfterSend = false, fillError, afterFill, answers = ["answer"],
   checkedMode = primary, levels = { [quick.id]: quickLevels }, level = "Low", submenu = true, stickyLevel = false, userLevel, afterLevelRestore,
-  levelClickCloses = true, ariaLevels = false, menuId = "thinking-menu",
+  levelClickCloses = true, ariaLevels = false, menuId = "ng-menu-a34718-2",
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
   onPickerOpen, onPickerEscape, onCheckedModeRead, visiblePage,
   onModeRead,
@@ -1692,12 +1719,138 @@ function pickerPage({
   replacementAccountOnFill?: string;
   slowPreparation?: "fill" | "account visibility" | "account label";
 } = {}) {
+  // The picker's elements and a selector engine over them, kept inside this
+  // function because driver-process tests serialize it into the mock Aside.
+  const parsedSelectors = new Map<string, ComplexSelector[]>();
+
+  // Parses the selector syntax the page uses: type, #id, .class and [name],
+  // [name="v"], [name^="v"] or [name*="v"] compounds joined by descendant or child
+  // combinators, in a comma-separated list. Anything else fails the test.
+  function parseSelectorList(list: string): ComplexSelector[] {
+    const known = parsedSelectors.get(list);
+    if (known) return known;
+    const result: ComplexSelector[] = [];
+    let complex: ComplexSelector = { parts: [], combinators: [] };
+    let compound: SimpleSelector | undefined;
+    let combinator: string | undefined;
+    const close = () => {
+      if (!compound) return;
+      if (complex.parts.length) complex.combinators.push(combinator ?? " ");
+      complex.parts.push(compound);
+      compound = undefined;
+      combinator = undefined;
+    };
+    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\*=|=)"([^"]*)")?\]/y;
+    while (pattern.lastIndex < list.length) {
+      const match = pattern.exec(list);
+      if (!match) throw new Error("unsupported selector: " + list);
+      const [, comma, child, space, tag, id, className, name, op, value] = match;
+      if (comma !== undefined) {
+        close();
+        result.push(complex);
+        complex = { parts: [], combinators: [] };
+      } else if (child !== undefined) {
+        close();
+        combinator = ">";
+      } else if (space !== undefined) {
+        close();
+        combinator ??= " ";
+      } else {
+        compound ??= { ids: [], classes: [], attributes: [] };
+        if (tag) compound.tag = tag.toLowerCase();
+        if (id) compound.ids.push(id);
+        if (className) compound.classes.push(className);
+        if (name) compound.attributes.push({ name, op, value });
+      }
+    }
+    close();
+    result.push(complex);
+    parsedSelectors.set(list, result);
+    return result;
+  }
+
+  function compoundMatches(node: PickerNode, simple: SimpleSelector): boolean {
+    if (simple.tag !== undefined && node.tag !== simple.tag) return false;
+    if (simple.ids.some(id => node.id !== id)) return false;
+    if (simple.classes.some(name => !node.classList.contains(name))) return false;
+    return simple.attributes.every(({ name, op, value = "" }) => {
+      const actual = node.getAttribute(name);
+      if (actual === null) return false;
+      if (op === undefined) return true;
+      return op === "=" ? actual === value : op === "^=" ? actual.startsWith(value) : actual.includes(value);
+    });
+  }
+
+  function complexMatches(node: PickerNode, selector: ComplexSelector, index = selector.parts.length - 1): boolean {
+    if (!compoundMatches(node, selector.parts[index]!)) return false;
+    if (index === 0) return true;
+    if (selector.combinators[index - 1] === ">") return node.parent !== undefined && complexMatches(node.parent, selector, index - 1);
+    for (let at = node.parent; at; at = at.parent) {
+      if (complexMatches(at, selector, index - 1)) return true;
+    }
+    return false;
+  }
+
+  // An element of the picker. Its document is the tab's current one, and a click
+  // acts on the picker as the item would.
+  class PickerNode {
+    parent: PickerNode | undefined;
+    readonly children: PickerNode[] = [];
+    readonly text: string;
+    hidden = false;
+    documentOf: () => object = () => ({});
+    onClick: (() => void) | undefined;
+    constructor(readonly tag: string, readonly attributes: Readonly<Record<string, string>>,
+      content: readonly (PickerNode | string)[] = [], readonly target?: PickerTarget) {
+      let text = "";
+      for (const child of content) {
+        if (typeof child === "string") {
+          text += child;
+        } else {
+          child.parent = this;
+          this.children.push(child);
+        }
+      }
+      this.text = text;
+    }
+    get id(): string { return this.attributes.id ?? ""; }
+    get classList() {
+      const names = (this.attributes.class ?? "").split(/\s+/);
+      return { contains: (name: string) => names.includes(name) };
+    }
+    get ownerDocument(): object { return this.documentOf(); }
+    get textContent(): string { return this.text + this.children.map(child => child.textContent).join(""); }
+    get isConnected(): boolean { return true; }
+    // Hidden while it or an ancestor is hidden.
+    get visible(): boolean {
+      for (let node: PickerNode | undefined = this; node; node = node.parent) if (node.hidden) return false;
+      return true;
+    }
+    // The element and its descendants in document order.
+    get subtree(): PickerNode[] { return [this, ...this.children.flatMap(child => child.subtree)]; }
+    getAttribute(name: string): string | null { return this.attributes[name] ?? null; }
+    getClientRects(): { width: number; height: number }[] { return this.visible ? [{ width: 24, height: 24 }] : []; }
+    matches(selector: string): boolean { return parseSelectorList(selector).some(complex => complexMatches(this, complex)); }
+    querySelectorAll(selector: string): PickerNode[] { return this.subtree.slice(1).filter(node => node.matches(selector)); }
+    querySelector(selector: string): PickerNode | null { return this.querySelectorAll(selector)[0] ?? null; }
+    closest(selector: string): PickerNode | null {
+      for (let node: PickerNode | undefined = this; node; node = node.parent) if (node.matches(selector)) return node;
+      return null;
+    }
+    contains(other: unknown): boolean {
+      for (let node = other as PickerNode | undefined; node; node = node.parent) if (node === this) return true;
+      return false;
+    }
+    click(): void { this.onClick?.(); }
+  }
+
   let now = elapsedBeforePage;
   let checked = checkedMode.id;
   let open = false;
   let submenuOpen = false;
   let labelAfterFill: string | undefined;
   let lateFirstReply: string | undefined;
+  let replacementOpenFailed = false;
   let preparationDelayed = false;
   const trace = {
     opened: [] as string[], closed: [] as string[], frames: [] as string[], fills: [] as string[],
@@ -1709,6 +1862,8 @@ function pickerPage({
     choices: [] as string[], sent: [] as string[], opens: 0,
     selected: Object.fromEntries(Object.keys(levels).map(id => [id, level])) as Record<string, string>,
   };
+  // The tab of each mode or level click, in order.
+  const clickedIn: string[] = [];
   const changeSelection = ({ mode, label, thinking: newLevel }: PickerSelectionChange) => {
     if (mode) checked = mode;
     if (label) labelAfterFill = label;
@@ -1721,20 +1876,110 @@ function pickerPage({
     now += timeout ?? 30_000;
     timedOut(step);
   };
-  const item = (mode: { id: string; label: string }) => {
-    const label = mode.id === webModel?.id ? labelAfterFill ?? mode.label : mode.label;
-    return {
-      getAttribute: (name: string) => ({ "data-mode-id": mode.id, "aria-checked": String(mode.id === checked) })[name] ?? null,
-      querySelector: (selector: string) => selector === ".mode-title" ? { textContent: " " + label + " " } : null,
-      innerText: label + "\nFixture description",
-    };
+  const modeLabel = (mode: { id: string; label: string }) => mode.id === webModel?.id ? labelAfterFill ?? mode.label : mode.label;
+  // The picker while the account checks shown: the mode menu button, and with
+  // menu the open menu, whose level submenu is shown with submenu. ariaLevels
+  // marks the selected level with aria-checked alone.
+  const pickerTree = ({ shown, menu, submenu: submenuShown, button }: { shown: string; menu: boolean; submenu: boolean; button: boolean }): PickerNode[] => {
+    const node = (tag: string, classes: string, attributes: Record<string, string> = {}, content: (PickerNode | string)[] = [], target?: PickerTarget) =>
+      new PickerNode(tag, classes ? { class: classes, ...attributes } : attributes, content, target);
+    const icon = (name: string, attributes: Record<string, string> = {}) => node("gem-icon", "ng-star-inserted", attributes, [
+      node("mat-icon", "mat-icon notranslate lm-icon-m lumi-symbols mat-ligature-font mat-icon-no-color ng-star-inserted",
+        { role: "img", "aria-hidden": "true", "data-mat-icon-type": "font", "data-mat-icon-name": name, "data-mat-icon-namespace": "lumi-symbols" }),
+    ]);
+    const itemContent = (name: string, description: string | undefined, selected: boolean | undefined, trailing: PickerNode[] = []) =>
+      node("gem-menu-item-content", selected === undefined ? "ng-star-inserted" : (selected ? "selected " : "") + "checkmark-only ng-star-inserted", {}, [
+        node("div", "leading-container ng-star-inserted", {}, selected ? [icon("check", { "aria-label": "선택됨" })] : []),
+        node("div", "label-container", {}, [
+          node("span", "label", {}, [" " + name + " "]),
+          ...(description === undefined ? [] : [node("div", "sublabel ng-star-inserted", {}, [description])]),
+        ]),
+        node("div", "trailing-container", {}, trailing),
+      ]);
+    const shownMode = pickerModes.find(mode => mode.id === shown);
+    const roots: PickerNode[] = [];
+    if (button) {
+      roots.push(node("button", "mdc-button mat-mdc-button-base mat-mdc-tooltip-trigger input-area-switch mat-mdc-button mat-unthemed", {
+        "data-test-id": "bard-mode-menu-button", "aria-label": "모드 선택 도구 열기, 현재 Fixture 모드 사용 중",
+        "aria-disabled": "false", "aria-haspopup": "true", "aria-expanded": String(menu), "aria-controls": "ng-menu-a34718-1",
+      }, [
+        node("span", "mat-mdc-button-persistent-ripple mdc-button__ripple"),
+        node("span", "mdc-button__label", {}, [
+          node("div", "logo-pill-label-container input-area-switch-label ng-star-inserted", { "data-test-id": "logo-pill-label-container" }, [
+            node("span", "gds-body-m picker-primary-text ng-star-inserted", {}, [shownMode ? "Fixture" : ""]),
+            node("gem-icon", "dropdown-icon ng-star-inserted" + (menu ? " open" : ""), {}, [icon("keyboard_arrow_down")]),
+          ]),
+        ]),
+      ], { kind: "button" }));
+    }
+    if (menu) {
+      const modeItem = (mode: { id: string; label: string }) => node("gem-menu-item", (mode.id === shown ? "selected " : "") + "ng-star-inserted", {
+        role: "menuitemradio", "data-mode-id": mode.id, "data-test-id": "bard-mode-option-" + mode.id, "data-active": "false",
+        "aria-haspopup": "false", "aria-disabled": "false", "aria-checked": String(mode.id === shown),
+      }, [itemContent(modeLabel(mode), "Fixture description", mode.id === shown)], { kind: "mode", id: mode.id });
+      const levelItem = (label: string) => {
+        const selected = thinking.selected[shown] === label;
+        return node("gem-menu-item", (selected && !ariaLevels ? "selected " : "") + "ng-star-inserted", {
+          role: "menuitemradio", "data-active": "false", "aria-haspopup": "false", "aria-disabled": "false", "aria-checked": String(selected),
+        }, [itemContent(label, "Fixture description", selected && !ariaLevels)], { kind: "level", label });
+      };
+      const shownLevels = levels[shown];
+      const submenuPane = node("div", "cdk-overlay-popover cdk-overlay-connected-position-bounding-box", {}, [
+        node("div", "cdk-overlay-pane", { id: "cdk-overlay-0" }, [
+          node("div", "submenu-container ng-star-inserted", {}, [
+            node("gem-menu", "", { role: "menu", id: menuId, "aria-disabled": "false", "data-visible": "" }, (shownLevels ?? []).map(levelItem)),
+          ]),
+        ]),
+      ]);
+      submenuPane.hidden = !submenuShown;
+      roots.push(node("div", "cdk-overlay-container", {}, [
+        node("div", "cdk-overlay-pane", { id: "cdk-overlay-2" }, [
+          node("div", "popover-menu", { "data-test-id": "bard-mode-desktop-gem-menu" }, [
+            node("gem-menu", "ng-star-inserted", { role: "menu", id: "ng-menu-a34718-1", "aria-disabled": "false", "data-test-id": "gem-mode-menu", "data-visible": "" }, [
+              ...pickerModes.map(modeItem),
+              ...(shownLevels ? [
+                node("mat-divider", "mat-divider mat-divider-horizontal ng-star-inserted", { role: "separator", "aria-orientation": "horizontal" }),
+                node("gem-menu-item", (submenuShown ? "active " : "") + "ng-star-inserted", {
+                  value: "thinking_level", role: "menuitem", "data-active": String(submenuShown), "aria-haspopup": "true",
+                  "aria-expanded": String(submenuShown), "aria-disabled": "false", "aria-controls": menuId,
+                }, [itemContent("Thinking level", undefined, undefined, [icon("arrow_right")])], { kind: "row" }),
+                submenuPane,
+              ] : []),
+            ]),
+          ]),
+        ]),
+      ]));
+    }
+    return roots.flatMap(root => root.subtree);
   };
-  // The selected level carries the selected class, or aria-checked for ariaLevels.
-  const levelItem = (label: string) => ({
-    classList: { contains: (name: string) => !ariaLevels && name === "selected" && thinking.selected[checked] === label },
-    getAttribute: (name: string) => ariaLevels && name === "aria-checked" ? String(thinking.selected[checked] === label) : null,
-    querySelector: (selector: string) => selector === ".label, .gds-title-m, .gds-label-l" ? { textContent: " " + label + " " } : null,
-  });
+  // What a locator's selector finds, decided on the fully open picker for each
+  // checked mode: the button, the level row, every listed mode, the checked
+  // mode, one named mode, or the checked mode's levels. A selector that misses
+  // the picker's structure finds none of them.
+  type LocatorTarget = "button" | "row" | "modes" | "checked" | "levels" | { readonly option: string };
+  const locatorTargets = new Map<string, LocatorTarget | undefined>();
+  const locatorTarget = (selector: string): LocatorTarget | undefined => {
+    if (locatorTargets.has(selector)) return locatorTargets.get(selector);
+    const found = pickerModes.map(mode => ({
+      mode, targets: pickerTree({ shown: mode.id, menu: true, submenu: true, button: true })
+        .filter(node => node.matches(selector)).map(node => node.target),
+    }));
+    const all = found.flatMap(entry => entry.targets);
+    let result: LocatorTarget | undefined;
+    const kinds = new Set(all.map(target => target?.kind));
+    if (all.length && kinds.size === 1 && !kinds.has(undefined)) {
+      const [kind] = kinds;
+      const ids = (targets: (PickerTarget | undefined)[]) => targets.map(target => target?.kind === "mode" ? target.id : undefined);
+      if (kind === "button" || kind === "row") result = kind;
+      else if (kind === "level") {
+        if (found.every(({ mode, targets }) => targets.length === (levels[mode.id]?.length ?? 0))) result = "levels";
+      } else if (found.every(({ targets }) => targets.length === pickerModes.length)) result = "modes";
+      else if (found.every(({ mode, targets }) => targets.length === 1 && ids(targets)[0] === mode.id)) result = "checked";
+      else if (new Set(ids(all)).size === 1 && found.every(({ targets }) => targets.length === 1)) result = { option: ids(all)[0]! };
+    }
+    locatorTargets.set(selector, result);
+    return result;
+  };
   const closeMenu = () => { open = false; submenuOpen = false; };
   const browser = {
     URL,
@@ -1746,18 +1991,24 @@ function pickerPage({
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
       const id = "tab-" + (trace.opened.length + 1);
-      if (id === "tab-2" && replacementFails === "openTab") throw new Error("replacement did not open");
+      // Only the replacement's opening fails; a later tab opens.
+      if (id === "tab-2" && replacementFails === "openTab" && !replacementOpenFailed) {
+        replacementOpenFailed = true;
+        throw new Error("replacement did not open");
+      }
       const initialAnswer = answers[trace.opened.length];
       const answer = () => id === "tab-1" ? initialAnswer ?? lateFirstReply : initialAnswer;
       trace.opened.push(id);
       let sent = false;
+      // Restoration acts in a tab that sent, or in a cleanup tab once its root document is bound.
+      const restoring = () => sent || (documentOf() as Record<symbol, unknown>)[Symbol.for("gemination.rootRestoration")] !== undefined;
       let visibleAccount = id === "tab-2" && replacementFails === "second progress check" ? "other@example.org" : undefined;
       let visibleHref = url;
       let restoreOpens = 0;
       let levelListRead = false;
       let listedModesRead = false;
       const changePicker = (during: PickerChange["during"]) => {
-        if (!sent || during !== pickerChange?.during) return;
+        if (!restoring() || during !== pickerChange?.during) return;
         if (pickerChange.account) visibleAccount = pickerChange.account;
         if (pickerChange.href) visibleHref = pickerChange.href;
         if (pickerChange.mode) checked = pickerChange.mode;
@@ -1784,37 +2035,45 @@ function pickerPage({
       const modeClick = (mode: string) => {
         if (!open || !pickerModes.some(item => item.id === mode)) timedOut("click");
         trace.choices.push(mode);
+        clickedIn.push(id);
         if (!sticky) checked = mode;
         closeMenu();
       };
       const levelClick = (label: string) => {
         thinking.choices.push(label);
+        clickedIn.push(id);
         if (!stickyLevel) thinking.selected[checked] = label;
         if (levelClickCloses) closeMenu();
-        if (sent && label === level) {
+        if (restoring() && label === level) {
           if (afterLevelRestore?.mode) checked = afterLevelRestore.mode;
           if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
         }
       };
       const geometry = { isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }] };
-      const modeNode = (mode: { id: string; label: string }): object => ({ ...item(mode), ...geometry, ownerDocument: pickerDocument, click: () => modeClick(mode.id) });
-      const levelNode = (label: string) => {
-        const option = levelItem(label);
-        return {
-          ...option, ...geometry, ownerDocument: pickerDocument,
-          getAttribute: (name: string) => name === "role" ? "menuitem" : option.getAttribute(name),
-          click: () => levelClick(label),
-        };
+      // The picker's elements belong to this tab's current document.
+      let documentOf = (): object => pickerDocument;
+      // The picker as this tab renders it now. The same state renders the same
+      // elements, so a node read in one call is the node another call finds.
+      let rendering: { readonly key: string; readonly nodes: PickerNode[] } | undefined;
+      const rendered = (): PickerNode[] => {
+        const key = JSON.stringify([checked, open, submenuOpen, picker, labelAfterFill, thinking.selected, levels]);
+        if (rendering?.key === key) return rendering.nodes;
+        const nodes = pickerTree({ shown: checked, menu: open, submenu: submenuOpen, button: picker });
+        for (const node of nodes) {
+          node.documentOf = () => documentOf();
+          const target = node.target;
+          if (target?.kind === "mode") node.onClick = () => modeClick(target.id);
+          if (target?.kind === "level") node.onClick = () => levelClick(target.label);
+        }
+        rendering = { key, nodes };
+        return nodes;
       };
       const pickerDocument = {
         get defaultView(): { document: object } { return { document: pickerDocument }; },
         location: { get href() { return visiblePage?.(id).href ?? visibleHref; } },
-        querySelector(selector: string) {
+        querySelector(selector: string): object | null {
           if (selector.startsWith("a.mavatar-footer-left")) return { getAttribute: accountLabel };
-          if (selector === '.cdk-overlay-pane [value="thinking_level"]' && open && checked in levels) {
-            return { getAttribute: () => menuId };
-          }
-          return null;
+          return rendered().find(node => node.matches(selector)) ?? null;
         },
         querySelectorAll(selector: string): object[] {
           // Gemini shows its response after the user turn it sent.
@@ -1828,51 +2087,49 @@ function pickerPage({
             if (onComposerReady?.(id) === false) return [];
             return [{ ...geometry, ownerDocument: pickerDocument, click: send }];
           }
-          const selected = pickerModes.find(mode => mode.id === checked);
-          return selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]' && open && selected ? [modeNode(selected)] : [];
+          return rendered().filter(node => node.matches(selector));
         },
-        getElementById(id: string) {
-          if (id !== menuId || !submenuOpen) return null;
-          return {
-            contains: (node: { getAttribute(name: string): string | null }) => node.getAttribute("role") === "menuitem",
-            querySelectorAll: (): object[] => (levels[checked] ?? []).map(levelNode),
-          };
+        getElementById(elementId: string): PickerNode | null {
+          return rendered().find(node => node.id === elementId) ?? null;
         },
       };
       const locator = (selector: string) => {
-        if (selector === '[data-test-id="bard-mode-menu-button"]') {
+        const target = locatorTarget(selector);
+        const found = () => rendered().filter(node => node.matches(selector));
+        if (target === "button") {
           return {
             click: () => {
-              if (!picker) timedOut("click");
+              if (!found().length) timedOut("click");
               trace.menuClicks++;
               if (open) closeMenu();
               else {
                 open = true;
-                if (sent && ++restoreOpens === 2) changePicker("mode reopen");
+                if (restoring() && ++restoreOpens === 2) changePicker("mode reopen");
                 if (!sent && trace.menuClicks === 2 && accountChangesBeforeChoice) visibleAccount = "other@example.org";
                 onPickerOpen?.(id);
               }
             },
           };
         }
-        if (selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]') {
+        if (target === "checked") {
           return {
-            isVisible: () => open,
+            isVisible: () => found().length > 0,
             waitFor: ({ state: wanted, timeout }: { state: string; timeout: number }) => {
               if (open === (wanted === "visible")) return;
-              if (!open || (sent && !levelClickCloses)) now += timeout;
+              if (!open || (restoring() && !levelClickCloses)) now += timeout;
               timedOut("waitFor");
             },
             getAttribute: (name: string) => {
-              if (!open || name !== "data-mode-id") return timedOut("getAttribute");
+              const node = found()[0];
+              if (!node) return timedOut("getAttribute");
               if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
-              return checked;
+              return node.getAttribute(name);
             },
             evaluate: <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
-              const selected = pickerModes.find(mode => mode.id === checked);
-              if (!open || !selected) return timedOut("evaluate");
+              const node = found()[0];
+              if (!node) return timedOut("evaluate");
               if (trace.fills.length && afterFill?.account) visibleAccount = afterFill.account;
-              const observed = read({ ...item(selected), ownerDocument: pickerDocument }, argument);
+              const observed = read(node, argument);
               if (listedModesRead) {
                 listedModesRead = false;
                 onCheckedModeRead?.();
@@ -1890,11 +2147,13 @@ function pickerPage({
             },
           };
         }
-        if (selector === '[role="menuitemradio"][data-mode-id]') {
+        if (target === "modes") {
           return {
-            count: () => open ? pickerModes.length : 0,
+            count: () => found().length,
             nth: (i: number) => ({ evaluate: <T>(read: (node: unknown) => T) => {
-              const result = read(item(pickerModes[i]));
+              const node = found()[i];
+              if (!node) return timedOut("evaluate");
+              const result = read(node);
               if (i === pickerModes.length - 1) {
                 listedModesRead = true;
                 changePicker("mode read");
@@ -1904,27 +2163,39 @@ function pickerPage({
             } }),
           };
         }
-        if (selector === '.cdk-overlay-pane [value="thinking_level"]') {
+        if (target === "row") {
           return {
-            count: () => Number(open && checked in levels),
-            getAttribute: (name: string) => open && name === "aria-controls" ? menuId : timedOut("getAttribute"),
-            click: () => { if (!open) timedOut("click"); thinking.opens++; submenuOpen = submenu; levelListRead = false; },
+            count: () => found().length,
+            getAttribute: (name: string) => found()[0]?.getAttribute(name) ?? timedOut("getAttribute"),
+            click: () => {
+              if (!found().length) timedOut("click");
+              thinking.opens++;
+              submenuOpen = submenu;
+              levelListRead = false;
+            },
           };
         }
-        if (selector === '[id="' + menuId + '"] [role="menuitem"]') {
-          const shown = () => submenuOpen ? levels[checked] ?? [] : [];
+        if (target === "levels") {
+          // The submenu's levels are in the open menu, hidden until the row opens them.
           return {
-            count: () => shown().length,
+            count: () => found().length,
             nth: (i: number) => ({
-              isVisible: () => shown()[i] !== undefined,
-              waitFor: ({ state: wanted }: { state: string }) => { if ((shown()[i] !== undefined) !== (wanted === "visible")) timedOut("waitFor"); },
+              isVisible: () => found()[i]?.visible ?? false,
+              waitFor: ({ state: wanted }: { state: string }) => {
+                if ((found()[i]?.visible ?? false) !== (wanted === "visible")) timedOut("waitFor");
+              },
               evaluate: <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
-                const label = shown()[i];
-                if (label === undefined) return timedOut("evaluate");
-                const option = levelNode(label);
+                const node = found()[i];
+                if (node?.target?.kind !== "level") return timedOut("evaluate");
                 let observedOption = false;
-                const result = read({ ...option, get ownerDocument() { observedOption = true; return pickerDocument; } }, argument);
-                if (observedOption && typeof argument !== "string") onLevelChecked?.(label);
+                // Notes whether the read reached the item's document.
+                const watched = new Proxy(node, { get(item, key) {
+                  if (key === "ownerDocument") observedOption = true;
+                  const value: unknown = Reflect.get(item, key, item);
+                  return typeof value === "function" ? value.bind(item) : value;
+                } });
+                const result = read(watched, argument);
+                if (observedOption && typeof argument !== "string") onLevelChecked?.(node.target.label);
                 if (typeof argument === "string" && !levelListRead) {
                   levelListRead = true;
                   if (restoreOpens === 2) changePicker("reopened level read");
@@ -1933,20 +2204,20 @@ function pickerPage({
                 return result;
               },
               click: () => {
-                const label = shown()[i];
-                if (label === undefined) return timedOut("click");
-                levelClick(label);
+                const node = found()[i];
+                if (node?.target?.kind !== "level" || !node.visible) return timedOut("click");
+                levelClick(node.target.label);
               },
             }),
           };
         }
-        const option = selector.match(/^\[role="menuitemradio"\]\[data-mode-id="(\w+)"\]$/)?.[1];
-        if (option) {
+        if (typeof target === "object") {
+          const option = target.option;
           return {
             evaluate: <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
-              const mode = pickerModes.find(mode => mode.id === option);
-              if (!open || !mode) return timedOut("evaluate");
-              return read(modeNode(mode), argument);
+              const node = found()[0];
+              if (!node) return timedOut("evaluate");
+              return read(node, argument);
             },
             click: () => modeClick(option),
             waitFor: ({ state: wanted }: { state: string }) => { if (wanted !== "hidden" || open) timedOut("waitFor"); },
@@ -1981,8 +2252,10 @@ function pickerPage({
       };
       return {
         id, url: () => visibleHref, locator, pickerDocument, send, chat,
+        // Places the picker's elements in another document, such as one that also shows the chat's turns.
+        useDocument(current: () => object) { documentOf = current; },
         evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, pickerDocument.location.href, {
-          input, document: pickerDocument, now: () => now, chat, address: () => pickerDocument.location.href,
+          input, document: pickerDocument, now: () => now, chat, address: () => pickerDocument.location.href, globals: { crypto },
         }),
         getByRole: () => ({
           waitFor: () => {},
@@ -2006,7 +2279,7 @@ function pickerPage({
     },
   };
   const state: PageState = browser;
-  return { state, openTab: browser.openTab, trace, thinking, changeSelection,
+  return { state, openTab: browser.openTab, trace, thinking, changeSelection, clickedIn,
     elapsed: () => now, advance: (ms: number) => { now += ms; },
     startFirst: (answer: string) => { lateFirstReply = answer; },
     setPickerOpen(value: boolean, levelsVisible = false) { open = value; submenuOpen = value && levelsVisible; },
@@ -2207,6 +2480,7 @@ function historyPage(options: HistoryFixture = {}) {
     const makeDocument = () => ({
       get defaultView(): { document: object } { return { document: doc }; },
       readyState: "complete",
+      location,
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector) ?? tab.pickerDocument.querySelector(selector),
       querySelectorAll(selector: string): object[] {
         if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
@@ -2228,19 +2502,15 @@ function historyPage(options: HistoryFixture = {}) {
           return [{ ownerDocument: doc, isConnected: true, closest: () => null,
             getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send }];
         }
-        return tab.pickerDocument.querySelectorAll(selector).map(node => ({ ...node, ownerDocument: doc }));
+        return tab.pickerDocument.querySelectorAll(selector);
       },
-      getElementById(id: string) {
-        const menu = tab.pickerDocument.getElementById(id);
-        return menu ? { querySelectorAll: () => menu.querySelectorAll().map(node => ({ ...node, ownerDocument: doc })) } : null;
-      },
+      getElementById: (elementId: string) => tab.pickerDocument.getElementById(elementId),
     });
     let doc = makeDocument();
-    shownIn.set(transcript, () => doc);
     // The picker's elements belong to the same document as the turns, so they
     // see the binding the page stores there; a reloaded document has none.
-    const verifiedTurn = Symbol.for("gemination.verifiedTurn");
-    Object.defineProperty(tab.pickerDocument, verifiedTurn, { configurable: true, get: () => (doc as Record<symbol, unknown>)[verifiedTurn] });
+    tab.useDocument(() => doc);
+    shownIn.set(transcript, () => doc);
     const makeEditor = () => ({ ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } });
     let editor = makeEditor();
     reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); navigation = fakeNavigation(); });
@@ -2622,7 +2892,9 @@ test.each([false, true])("reuses the user's already open picker for verification
   await api.prepare();
   page.view.sendEnabled = false;
   expect(await api.submit(false)).toBe(false);
-  page.advance(108_000 - page.elapsed());
+  // Two seconds before the reply deadline. A fresh chat that names a model
+  // reserves 15 s for putting the account's choice back, so it ends at 99 s.
+  page.advance(97_000 - page.elapsed());
   page.setPickerOpen(true, levelOpen);
   page.view.sendEnabled = true;
   const clicks = page.trace.menuClicks;
@@ -2634,7 +2906,7 @@ test.each([false, true])("reuses the user's already open picker for verification
   await api.finish();
   expect(page.trace.sends).toEqual([quick.id]);
   expect(page.thinking.selected[quick.id]).toBe("Low");
-  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+  expect(page.trace.closed).toEqual(["tab-2 " + primary.id, "tab-1 " + primary.id]);
 });
 
 test.each(["before the visibility wait", "during Escape"] as const)("preserves account restoration when the delayed picker closes %s", async stage => {
@@ -2662,7 +2934,8 @@ test.each(["before the visibility wait", "during Escape"] as const)("preserves a
   await api.prepare();
   page.view.sendEnabled = false;
   expect(await api.submit(false)).toBe(false);
-  page.advance(108_000 - page.elapsed());
+  // Two seconds before a fresh named-model chat's 99 s reply deadline.
+  page.advance(97_000 - page.elapsed());
   page.view.sendEnabled = true;
   delayedCheck = true;
   await expect(api.submit(false)).rejects.toThrow("browser_timeout");
@@ -2735,7 +3008,9 @@ test.each([true, false])("keeps the user's chosen restoration baseline after an 
   expect(page.trace.closed.at(-1)).toBe((fresh ? "tab-1 " : "tab-2 ") + carbon.id);
 });
 
-test.each(["unchanged", "other chat", "other account"] as const)("uses the picker document during cleanup when the tab handle lags and the document is %s", async change => {
+// A fresh chat that sent puts the account's choice back only in a cleanup tab
+// at the chat root, whatever the request's own tab shows by then.
+test.each(["unchanged", "other chat", "other account"] as const)("puts the account's choice back at the chat root when the request's tab with a lagging handle shows %s", async change => {
   let dismissOnCleanup = false;
   const page = historyPage({
     fresh: true, reportedHref: savedRoot, webModel: { ...quick, thinking: "High" },
@@ -2750,16 +3025,17 @@ test.each(["unchanged", "other chat", "other account"] as const)("uses the picke
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   expect(page.view.href).toBe(savedRoot + "/" + savedId);
+  const clicksBeforeReply = page.clickedIn.length;
   dismissOnCleanup = true;
   await page.state.gemination!.finish();
   expect(dismissOnCleanup).toBe(false);
-  // Only the unchanged document is restored and reported.
-  expect(page.trace.frames.slice(1)).toEqual(change === "unchanged" ? [restoredFrame(primary, null)] : []);
+  expect(page.trace.frames.slice(1)).toEqual([restoredFrame(primary, null)]);
   const reply = JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length));
   expect(reply.conversation).toEqual({ id: savedId, turns: 1 });
   expect(page.trace.sends).toEqual([quick.id]);
-  expect(page.thinking.selected[quick.id]).toBe(change === "unchanged" ? "Low" : "High");
-  expect(page.trace.closed.at(-1)).toBe("tab-1 " + (change === "unchanged" ? primary.id : quick.id));
+  expect(page.thinking.selected[quick.id]).toBe("Low");
+  expect({ opened: page.trace.opened, closed: page.trace.closed, restoringClicks: page.clickedIn.slice(clicksBeforeReply) })
+    .toEqual({ opened: ["tab-1", "tab-2"], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id], restoringClicks: ["tab-2", "tab-2"] });
 });
 
 test.each([
@@ -2767,7 +3043,7 @@ test.each([
   { stage: "mode list", suffix: "?view=chat", thinking: true, includeConversation: false },
   { stage: "level list", suffix: "#section", thinking: true, includeConversation: true },
   { stage: "interrupted read", suffix: "?view=chat#section", thinking: true, includeConversation: true },
-])("restores the fresh chat's preferences across $suffix during the $stage", async ({ stage, suffix, thinking, includeConversation }) => {
+])("puts a fresh chat's preferences back at the chat root when the chat gains $suffix during the $stage", async ({ stage, suffix, thinking, includeConversation }) => {
   let changed = false;
   function decorate(at: string) {
     if (changed || at !== stage || page.view.href !== savedRoot + "/" + savedId) return;
@@ -2786,35 +3062,45 @@ test.each([
   expect(changed).toBe(true);
   expect(page.view.href).toBe(savedRoot + "/" + savedId + suffix);
   expect(page.trace.sends).toEqual([quick.id]);
-  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+  expect(page.trace.closed).toEqual(["tab-2 " + primary.id, "tab-1 " + primary.id]);
   expect(page.thinking.choices).toEqual(thinking ? ["High", "Low"] : []);
   expect(page.trace.frames.slice(1)).toEqual([restoredFrame(primary, null)]);
   const reply = JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length));
   expect(reply.conversation).toEqual(includeConversation ? { id: savedId, turns: 1 } : undefined);
 });
 
-test.each(["same chat", "different chat", "different account", "different origin", "invalid chat path"] as const)("checks the assigned fresh chat again at the preference action: %s", async destination => {
-  let restoring = false;
+// The cleanup tab binds its first root document. A navigation of that
+// document, even one that returns to the root, a reload or another account
+// found at the preference action stops restoration before any click, and
+// nothing is reported.
+test.each(["query and fragment", "a departure and return", "another chat", "another account", "another origin", "a reload"] as const)("puts nothing back when the cleanup tab's root document changes at the preference action: %s", async change => {
   let openings = 0;
   const page = historyPage({
     fresh: true, reportedHref: savedRoot, webModel: { ...quick, thinking: "High" },
-    onPickerOpen() {
-      if (!restoring || ++openings !== 2) return;
-      if (destination === "same chat") page.view.href += "?view=chat#section";
-      if (destination === "different chat") page.view.href = savedRoot + "/different-chat";
-      if (destination === "different account") page.view.email = "second@example.org";
-      if (destination === "different origin") page.view.href = "https://example.org/u/1/app/" + savedId;
-      if (destination === "invalid chat path") page.view.href = savedRoot + "/folder/" + savedId;
+    onPickerOpen(tab) {
+      if (tab !== "tab-2" || ++openings !== 2) return;
+      const cleanup = page.tabs.get("tab-2")!.view;
+      if (change === "query and fragment") cleanup.href += "?view=chat#section";
+      if (change === "a departure and return") {
+        cleanup.href = savedRoot + "/another-chat";
+        cleanup.href = savedRoot;
+      }
+      if (change === "another chat") cleanup.href = savedRoot + "/different-chat";
+      if (change === "another account") cleanup.email = "second@example.org";
+      if (change === "another origin") cleanup.href = "https://example.org/u/1/app";
+      if (change === "a reload") page.reloadDocument("tab-2");
     },
   });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
-  restoring = true;
+  const clicksBeforeReply = page.clickedIn.length;
   await page.state.gemination!.finish();
   expect(openings).toBeGreaterThanOrEqual(2);
   expect(page.trace.sends).toEqual([quick.id]);
-  expect(page.trace.closed).toEqual(["tab-1 " + (destination === "same chat" ? primary.id : quick.id)]);
-  expect(page.thinking.selected[quick.id]).toBe(destination === "same chat" ? "Low" : "High");
+  expect(page.trace.frames.slice(1)).toEqual([]);
+  expect(page.clickedIn.slice(clicksBeforeReply)).toEqual([]);
+  expect(page.trace.closed).toEqual(["tab-2 " + quick.id, "tab-1 " + quick.id]);
+  expect(page.thinking.selected[quick.id]).toBe("High");
 });
 
 test.each(["?view=chat", "#section"])("requires the exact saved-chat address before dispatch if the picker gains %s", async suffix => {
@@ -2872,13 +3158,15 @@ test("preserves the reply margin when the delayed replacement picker exhausts it
   const replacement = page.tabs.get("tab-2")!;
   replacement.view.sendEnabled = false;
   expect(await api.submit(false)).toBe(false);
-  page.advance(79_999 - page.elapsed());
+  // A replacement sends only up to 30 s before the reply deadline: 69 s for a
+  // fresh chat that names a model.
+  page.advance(68_999 - page.elapsed());
   replacement.view.sendEnabled = true;
   expireInPicker = true;
   await expect(api.submit(false)).rejects.toThrow("browser_timeout");
-  expect(page.elapsed()).toBe(80_000);
+  expect(page.elapsed()).toBe(69_000);
   expect(page.trace.sends).toEqual([quick.id]);
-  expect(page.trace.closed).toEqual(["tab-2 " + primary.id, "tab-1 " + primary.id]);
+  expect(page.trace.closed).toEqual(["tab-3 " + primary.id, "tab-2 " + primary.id, "tab-1 " + primary.id]);
 });
 
 test.each([false, true])("checks the original account before authorizing a stalled fresh resend (account changed %p)", async changed => {
@@ -3159,23 +3447,26 @@ test.each(["push", "replace"] as const)("reads the reply when Gemini assigns the
     .toEqual([{ text: "new answer", conversation: { id: savedId, turns: 1 } }]);
 });
 
-// A chat the binding refused never becomes the request's reply chat, so the
-// request's picker change is not put back there.
-test("leaves the picker of a linked chat the user opens before the new chat's ID untouched", async () => {
+// After Send, restoration never clicks in the request's tab: a chat the user
+// opens there before the new chat's ID keeps its picker, and the account's
+// choice goes back in a cleanup tab at the chat root once the request ends.
+test("puts the account's choice back at the chat root, not in a linked chat the user opens before the new chat's ID", async () => {
   const page = historyPage({ fresh: true, webModel: quick, links: [savedRoot + "/chat-b"] });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
-  expect(page.trace.choices).toEqual([quick.id]);
+  expect({ choices: page.trace.choices, clickedIn: page.clickedIn }).toEqual({ choices: [quick.id], clickedIn: ["tab-1"] });
   page.view.href = savedRoot + "/chat-b";
   page.transcript.push(element("div", "answer from chat B"));
   await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
-  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
-    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+  expect({ choices: page.trace.choices, clickedIn: page.clickedIn, frames: page.trace.frames, closed: page.trace.closed }).toEqual({
+    choices: [quick.id, primary.id], clickedIn: ["tab-1", "tab-2"], frames: [restoredFrame(primary, null)],
+    closed: ["tab-2 " + primary.id, "tab-1 " + primary.id],
+  });
 });
 
-// Any observation pins the first chat ID it sees: once the tab reported the new
-// chat's ID, a document at the chat root is not the request's chat.
+// A cancelled request opens no cleanup tab, so nothing is put back, at a chat
+// root the user loads after the tab reported the new chat's ID or anywhere else.
 test("puts nothing back at a chat root the user loads after the tab reported the new chat's ID", async () => {
   const page = historyPage({ fresh: true, webModel: quick });
   await pageScript.runInNewContext(page.state);
@@ -3186,13 +3477,17 @@ test("puts nothing back at a chat root the user loads after the tab reported the
   page.reloadDocument();
   page.view.href = savedRoot;
   await page.state.gemination!.cancel();
-  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
-    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+  expect({ choices: page.trace.choices, frames: page.trace.frames, opened: page.trace.opened, closed: page.trace.closed })
+    .toEqual({ choices: [quick.id], frames: [], opened: ["tab-1"], closed: ["tab-1 " + quick.id] });
 });
 
-// A chat whose own turn replaced the request's is never proved, so neither a
-// rejected reply nor a cancellation puts the request's picker change back there.
-test.each(["the reply is read", "the client cancels before any reply read"] as const)("leaves the picker of an unlinked chat that replaced the request's turn untouched when %s", async stage => {
+// A chat whose own turn replaced the request's never gets a restoring click.
+// A rejected reply puts the account's choice back at the chat root; a
+// cancellation opens no cleanup tab and puts nothing back.
+test.each([
+  { stage: "the reply is read", restored: true },
+  { stage: "the client cancels before any reply read", restored: false },
+])("leaves the picker of an unlinked chat that replaced the request's turn untouched when $stage", async ({ stage, restored }) => {
   const page = historyPage({ fresh: true, webModel: quick });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
@@ -3202,14 +3497,19 @@ test.each(["the reply is read", "the client cancels before any reply read"] as c
   page.transcript.splice(0, page.transcript.length, userTurn("another prompt"), element("div", "answer from chat B"));
   if (stage === "the reply is read") await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
   else await page.state.gemination!.cancel();
-  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
-    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+  expect({ choices: page.trace.choices, clickedIn: page.clickedIn, frames: page.trace.frames, closed: page.trace.closed }).toEqual(restored
+    ? { choices: [quick.id, primary.id], clickedIn: ["tab-1", "tab-2"], frames: [restoredFrame(primary, null)], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id] }
+    : { choices: [quick.id], clickedIn: ["tab-1"], frames: [], closed: ["tab-1 " + quick.id] });
 });
 
 // A progress read can see the request's turn at an unlinked chat the user
-// opened before the new chat's ID. Restoration keeps nothing from that read:
-// once the chat shows its own turn, no restoring click reaches it.
-test.each(["the client cancels", "the reply times out"] as const)("leaves the picker of an unlinked chat that replaced the request's turn after a progress read untouched when %s", async stage => {
+// opened before the new chat's ID. No restoring click reaches that chat: a
+// cancellation puts nothing back, and a timeout puts the account's choice back
+// at the chat root.
+test.each([
+  { stage: "the client cancels", restored: false },
+  { stage: "the reply times out", restored: true },
+])("leaves the picker of an unlinked chat that replaced the request's turn after a progress read untouched when $stage", async ({ stage, restored }) => {
   const page = historyPage({ fresh: true, webModel: quick, answers: [undefined] });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
@@ -3226,13 +3526,13 @@ test.each(["the client cancels", "the reply times out"] as const)("leaves the pi
   });
   await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
   await cleanup;
-  expect({ progressRead, choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
-    .toEqual({ progressRead: true, choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+  expect({ progressRead, choices: page.trace.choices, clickedIn: page.clickedIn, frames: page.trace.frames, closed: page.trace.closed }).toEqual(restored
+    ? { progressRead: true, choices: [quick.id, primary.id], clickedIn: ["tab-1", "tab-2"], frames: [restoredFrame(primary, null)], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id] }
+    : { progressRead: true, choices: [quick.id], clickedIn: ["tab-1"], frames: [], closed: ["tab-1 " + quick.id] });
 });
 
-// The request's turn can stay mounted beside another chat's own turn. Only a
-// document whose last displayed user turn is the request's, in a fresh chat
-// its only one, shows the request's chat.
+// The request's turn can stay mounted beside another chat's own turn. The
+// client disconnects, so no cleanup tab opens and that chat keeps its picker.
 test.each([
   { scenario: "stays mounted but is no longer displayed", hidden: true },
   { scenario: "stays displayed", hidden: false },
@@ -3253,8 +3553,9 @@ test.each([
     .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
 });
 
-// Restoration clicks only at the exact chat root or at a chat ID path the
-// strict parser reads; a chat at any other path keeps its picker.
+// After a send at the root, a chat the user loads at any path keeps its
+// picker: restoration never clicks in the request's tab, and the client
+// disconnects, so no cleanup tab opens.
 test.each([
   savedRoot + "/chat-b/",
   savedRoot + "/folder/chat-b",
@@ -3274,13 +3575,34 @@ test.each([
     .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
 });
 
-// Control: the new chat Gemini assigned an ID still gets the account's mode
-// back when its reply does not complete in time.
-test("puts the account's mode back in the new chat when its reply times out after Gemini assigned its ID", async () => {
+// Control: a fresh chat whose reply does not complete in time still gets the
+// account's mode back, at the chat root rather than in the chat.
+test("puts the account's mode back at the chat root when a fresh chat's reply times out after Gemini assigned its ID", async () => {
   const page = historyPage({ fresh: true, webModel: quick, answers: [undefined] });
   await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
-  expect({ href: page.view.href, choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
-    .toEqual({ href: savedRoot + "/" + savedId, choices: [quick.id, primary.id], frames: [restoredFrame(primary, null)], closed: ["tab-1 " + primary.id] });
+  expect({ href: page.view.href, choices: page.trace.choices, clickedIn: page.clickedIn, frames: page.trace.frames, closed: page.trace.closed }).toEqual({
+    href: savedRoot + "/" + savedId, choices: [quick.id, primary.id], clickedIn: ["tab-1", "tab-2"],
+    frames: [restoredFrame(primary, null)], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id],
+  });
+});
+
+// The cleanup tab is read for Google's challenge before any restoring action.
+// A challenge there starts the network cooldown after the reply, and the tab
+// still closes without a click.
+test("reports Google's challenge in the cleanup tab without a restoring click", async () => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = (url: string) => {
+    const tab = openTab(url);
+    const cleanup = page.tabs.get("tab-2");
+    if (cleanup) cleanup.view.challenge = true;
+    return tab;
+  };
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await expect(page.state.gemination!.finish()).rejects.toThrow("google_sorry");
+  expect({ frames: page.trace.frames.map(frame => frame.split(" ", 1)[0]), clickedIn: page.clickedIn, opened: page.trace.opened, closed: page.trace.closed })
+    .toEqual({ frames: ["GEMINATION_REPLY/1"], clickedIn: ["tab-1"], opened: ["tab-1", "tab-2"], closed: ["tab-2 " + quick.id, "tab-1 " + quick.id] });
 });
 
 // The displayed prompt is laid out as a browser shows it: block-level elements,
@@ -3499,7 +3821,7 @@ test.each([
   if (error) await expect(runPage(page.state)).rejects.toThrow(error);
   else await runPage(page.state);
   expect(page.trace.sends).toEqual(selected ? [selected] : []);
-  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
+  expect(page.trace.closed).toEqual(selected ? ["tab-2 " + primary.id, "tab-1 " + primary.id] : ["tab-1 " + primary.id]);
 });
 
 // Only the requested mode's thinking levels are read: once after checking it.
@@ -3508,14 +3830,15 @@ test.each([
   { scenario: "the reply is empty", options: { answers: [""] }, error: "empty_response", frames: [restoredFrame(primary, null)], choices: [quick.id, primary.id], final: primary.id },
   // The user's own choice wins over the one this request replaced.
   { scenario: "the user checks another model while Gemini replies", options: { userChoice: carbon.id }, frames: [listedReply("answer", quick, quickLevels)], choices: [quick.id], final: carbon.id },
-  // Another account's picker is never touched.
-  { scenario: "another account shows when the reply is read", options: { otherAccountAfterSend: true }, error: "account_mismatch", choices: [quick.id], final: quick.id },
+  // The request's own tab showing another account does not stop the account's
+  // choice going back in the cleanup tab at this account's chat root.
+  { scenario: "another account shows when the reply is read", options: { otherAccountAfterSend: true }, error: "account_mismatch", frames: [restoredFrame(primary, null)], choices: [quick.id, primary.id], final: primary.id },
 ])("checks the requested web model in the request's tab before filling and puts the account's choice back when $scenario", async ({ options, error, frames = [], choices, final }) => {
   const page = pickerPage({ webModel: quick, ...options });
   if (error) await expect(runPage(page.state)).rejects.toThrow(error);
   else await runPage(page.state);
   expect({ ...page.trace, menuClicks: undefined, opens: page.thinking.opens }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + final], frames: [...frames], fills: [quick.id], sends: [quick.id], choices: [...choices], menuClicks: undefined, opens: 1,
+    opened: ["tab-1", "tab-2"], closed: ["tab-2 " + final, "tab-1 " + final], frames: [...frames], fills: [quick.id], sends: [quick.id], choices: [...choices], menuClicks: undefined, opens: 1,
   });
 });
 
@@ -3527,7 +3850,7 @@ test.each([true, false])("restores the model and level within the driver deadlin
 
   await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
   expect({ closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[quick.id] }).toEqual({
-    closed: ["tab-1 " + primary.id], sends: [quick.id], level: "Low",
+    closed: ["tab-2 " + primary.id, "tab-1 " + primary.id], sends: [quick.id], level: "Low",
   });
   expect(page.elapsed()).toBeLessThan(115_000);
 });
@@ -3575,7 +3898,7 @@ test.each([
   if (reselected) await runPage(page.state);
   else await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
   expect({ closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices }).toEqual({
-    closed: ["tab-1 " + final], fills: [quick.id], sends: reselected ? [quick.id] : [],
+    closed: reselected ? ["tab-2 " + final, "tab-1 " + final] : ["tab-1 " + final], fills: [quick.id], sends: reselected ? [quick.id] : [],
     frames: reselected ? [listedReply("answer", quick, quickLevels), ...restored] : [], choices: [...choices], levels: [...levels],
   });
   if (reselected) expect(page.thinking.sent).toEqual(["High"]);
@@ -3600,7 +3923,7 @@ test.each([
   if (reselected) await runPage(fixture.state);
   else await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
   expect({ sends: fixture.trace.sends, sent: fixture.thinking.sent, closed: fixture.trace.closed }).toEqual({
-    sends: reselected ? [quick.id] : [], sent: reselected ? ["High"] : [], closed: ["tab-1 " + final],
+    sends: reselected ? [quick.id] : [], sent: reselected ? ["High"] : [], closed: reselected ? ["tab-2 " + final, "tab-1 " + final] : ["tab-1 " + final],
   });
 });
 
@@ -3703,7 +4026,8 @@ test.each([carbon.id, quick.id])("restores the mode actually displaced by the fo
 
   await runPage(page.state);
   expect({ sends: page.trace.sends, choices: page.trace.choices, closed: page.trace.closed }).toEqual({
-    sends: [quick.id], choices: original === quick.id ? [] : [quick.id, original], closed: ["tab-1 " + original],
+    sends: [quick.id], choices: original === quick.id ? [] : [quick.id, original],
+    closed: original === quick.id ? ["tab-1 " + original] : ["tab-2 " + original, "tab-1 " + original],
   });
 });
 
@@ -3741,7 +4065,7 @@ test("keeps the requested model through a resend and puts the account's choice b
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ ...page.trace, menuClicks: undefined }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id],
+    opened: ["tab-1", "tab-2", "tab-3"], closed: ["tab-3 " + primary.id, "tab-2 " + primary.id, "tab-1 " + primary.id],
     frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels), restoredFrame(primary, null)], fills: [quick.id, quick.id], sends: [quick.id, quick.id],
     choices: [quick.id, primary.id], menuClicks: undefined,
   });
@@ -3773,8 +4097,12 @@ test.each([
 ])("selects the requested thinking level after the mode, sends with it and puts the account's level back when $scenario", async ({ options, choices, levels, final, restored }) => {
   const page = pickerPage({ webModel: { ...quick, thinking: "High" }, ...options });
   await runPage(page.state);
+  // A request that changed the picker puts the account's choice back in a cleanup tab.
+  const cleanup = choices.length > 0 || levels.length > 0;
+  const shown = (options.checkedMode ?? primary).id;
   expect({ ...page.trace, menuClicks: undefined, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[quick.id] }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + (options.checkedMode ?? primary).id], frames: [listedReply("answer", quick, quickLevels), ...restored],
+    opened: cleanup ? ["tab-1", "tab-2"] : ["tab-1"], closed: cleanup ? ["tab-2 " + shown, "tab-1 " + shown] : ["tab-1 " + shown],
+    frames: [listedReply("answer", quick, quickLevels), ...restored],
     fills: [quick.id], sends: [quick.id], choices: [...choices], menuClicks: undefined, levels: [...levels], sent: ["High"], final,
   });
 });
@@ -3786,11 +4114,11 @@ test.each([
   const page = pickerPage({ webModel: { ...quick, thinking: "High" }, afterLevelRestore });
   await runPage(page.state);
   expect({ closed: page.trace.closed, choices: page.trace.choices, frames: page.trace.frames, levels: page.thinking.choices })
-    .toEqual({ closed: ["tab-1 " + final], choices: [quick.id], frames: [listedReply("answer", quick, quickLevels), ...restored], levels: ["High", "Low"] });
+    .toEqual({ closed: ["tab-2 " + final, "tab-1 " + final], choices: [quick.id], frames: [listedReply("answer", quick, quickLevels), ...restored], levels: ["High", "Low"] });
 });
 
-// The read after restoration reports, in the request's own tab, the picker as
-// restoration left it: the account's mode and that mode's selected level.
+// The read after restoration reports, in the cleanup tab's bound root document,
+// the picker as restoration left it: the account's mode and that mode's selected level.
 test.each([
   { scenario: "changed the mode and its level", options: { checkedMode: carbon, levels: { [quick.id]: quickLevels, [carbon.id]: quickLevels }, level: "Medium" }, own: { [carbon.id]: "High" }, frame: restoredFrame(carbon, "High"), closed: carbon.id },
   { scenario: "changed only the level", options: { checkedMode: quick, level: "Medium" }, own: {}, frame: restoredFrame(quick, "Medium"), closed: quick.id },
@@ -3799,7 +4127,7 @@ test.each([
   Object.assign(page.thinking.selected, own);
   await runPage(page.state);
   expect({ frames: page.trace.frames, closed: page.trace.closed, sent: page.thinking.sent, level: page.thinking.selected[quick.id] }).toEqual({
-    frames: [listedReply("answer", quick, quickLevels), frame], closed: ["tab-1 " + closed], sent: ["High"], level: "Medium",
+    frames: [listedReply("answer", quick, quickLevels), frame], closed: ["tab-2 " + closed, "tab-1 " + closed], sent: ["High"], level: "Medium",
   });
 });
 
@@ -3807,7 +4135,7 @@ test("reports a restored mode whose level submenu cannot be read with a null lev
   const page = pickerPage({ webModel: quick, checkedMode: carbon, levels: { [quick.id]: quickLevels, [carbon.id]: quickLevels }, submenu: false });
   await runPage(page.state);
   expect({ frames: page.trace.frames, closed: page.trace.closed }).toEqual({
-    frames: [listedReply("answer"), restoredFrame(carbon, null, false)], closed: ["tab-1 " + carbon.id],
+    frames: [listedReply("answer"), restoredFrame(carbon, null, false)], closed: ["tab-2 " + carbon.id, "tab-1 " + carbon.id],
   });
 });
 
@@ -3818,17 +4146,20 @@ test("prints no restoration frame for a request that changed nothing in the pick
     .toEqual({ frames: [listedReply("answer", quick, quickLevels)], choices: [], levels: [] });
 });
 
-// The final read carries the restoration's address and account checks.
-test.each(["nothing", "account", "chat"] as const)("reports the restored picker only while the tab shows the request's chat and account (changed before the final read: %s)", async change => {
+// The final read carries the restoration's address and account checks, in the
+// cleanup tab's bound root document.
+test.each(["nothing", "account", "chat", "reload"] as const)("reports the restored picker only while the cleanup tab shows its bound root and the account (changed before the final read: %s)", async change => {
   let changed = false;
   const page = historyPage({
     fresh: true, initialMode: quick, webModel: { ...quick, thinking: "High" },
-    onPickerOpen() {
+    onPickerOpen(tab) {
       // The level is put back; the next opening is the final read.
-      if (changed || page.thinking.choices.length !== 2) return;
+      if (changed || tab !== "tab-2" || page.thinking.choices.length !== 2) return;
       changed = true;
-      if (change === "account") page.view.email = "second@example.org";
-      if (change === "chat") page.view.href = savedRoot + "/another-chat";
+      const cleanup = page.tabs.get("tab-2")!.view;
+      if (change === "account") cleanup.email = "second@example.org";
+      if (change === "chat") cleanup.href = savedRoot + "/another-chat";
+      if (change === "reload") page.reloadDocument("tab-2");
     },
   });
   await runPage(page.state);
@@ -3857,7 +4188,7 @@ test.each([
     opened: page.trace.opened, closed: page.trace.closed, sends: page.trace.sends, frames: page.trace.frames,
     choices: page.trace.choices, levels: page.thinking.choices, finalLevel: page.thinking.selected[quick.id],
   }).toEqual({
-    opened: ["tab-1"], closed: ["tab-1 " + finalMode], sends: [quick.id], frames: [listedReply("answer", quick, quickLevels), ...restored],
+    opened: ["tab-1", "tab-2"], closed: ["tab-2 " + finalMode, "tab-1 " + finalMode], sends: [quick.id], frames: [listedReply("answer", quick, quickLevels), ...restored],
     choices: finalMode === primary.id ? [quick.id, primary.id] : [quick.id], levels: thinking ? ["High"] : [], finalLevel,
   });
 });
@@ -3886,17 +4217,19 @@ test.each([false, true])("restores the requested mode and level after a resend (
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[quick.id] }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-2 " + (changed ? carbon.id : primary.id), "tab-1 " + (changed ? carbon.id : primary.id)],
+    opened: ["tab-1", "tab-2", "tab-3"],
+    closed: ["tab-3 " + (changed ? carbon.id : primary.id), "tab-2 " + (changed ? carbon.id : primary.id), "tab-1 " + (changed ? carbon.id : primary.id)],
     frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels), restoredFrame(changed ? carbon : primary, null)],
     choices: changed ? [quick.id, quick.id, carbon.id] : [quick.id, primary.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
   });
 });
 
+// The account's choice goes back in a cleanup tab, which is one more page load.
 test.each([
-  { replacementFails: "first progress check", navigations: 1, error: "stalled progress is unavailable" },
-  { replacementFails: "openTab", navigations: 1, error: "replacement did not open" },
-  { replacementFails: "second progress check", navigations: 2, error: "stalled progress is unavailable" },
-] as const)("restores the stalled tab and preserves the replacement failure at $replacementFails", async ({ replacementFails, navigations, error }) => {
+  { replacementFails: "first progress check", navigations: 2, error: "stalled progress is unavailable", closed: ["tab-2", "tab-1"] },
+  { replacementFails: "openTab", navigations: 2, error: "replacement did not open", closed: ["tab-2", "tab-1"] },
+  { replacementFails: "second progress check", navigations: 3, error: "stalled progress is unavailable", closed: ["tab-3", "tab-2", "tab-1"] },
+] as const)("restores the stalled tab and preserves the replacement failure at $replacementFails", async ({ replacementFails, navigations, error, closed }) => {
   const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined], replacementFails, closeFails: true });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
@@ -3905,8 +4238,7 @@ test.each([
 
   await expect(submitPage(page.state)).rejects.toThrow(error);
   expect({ navigations: page.state.gemination!.navigations, closed: page.trace.closed, sends: page.trace.sends, level: page.thinking.selected[quick.id] }).toEqual({
-    navigations, closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + primary.id, "tab-1 " + primary.id],
-    sends: [quick.id], level: "Low",
+    navigations, closed: closed.map(tab => tab + " " + primary.id), sends: [quick.id], level: "Low",
   });
 });
 
@@ -3932,7 +4264,9 @@ test.each([
 
   if (error) {
     await expect(submitPage(page.state)).rejects.toThrow(error);
-    expect({ frames: page.trace.frames, sends: page.trace.sends }).toEqual({ frames: ["GEMINATION_RESEND/1", restoredFrame(primary, null)], sends: [quick.id] });
+    // After Google's refusal no cleanup tab opens, so nothing is put back.
+    expect({ frames: page.trace.frames, sends: page.trace.sends })
+      .toEqual({ frames: ["GEMINATION_RESEND/1", ...(error === "google_sorry" ? [] : [restoredFrame(primary, null)])], sends: [quick.id] });
     return;
   }
 
@@ -3940,7 +4274,7 @@ test.each([
   await page.state.gemination!.finish();
   expect({ frames: page.trace.frames, sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
     frames: ["GEMINATION_RESEND/1", listedReply("the first reply arrived", quick, quickLevels), restoredFrame(primary, null)],
-    sends: [quick.id], closed: ["tab-2 " + quick.id, "tab-1 " + primary.id], level: "Low",
+    sends: [quick.id], closed: ["tab-2 " + quick.id, "tab-3 " + primary.id, "tab-1 " + primary.id], level: "Low",
   });
 });
 
@@ -3965,11 +4299,13 @@ test.each([false, true])("keeps a first reply that starts during replacement pic
   await page.state.gemination!.finish();
   expect({ sends: page.trace.sends, frames: page.trace.frames, closed: page.trace.closed }).toEqual({
     sends: [quick.id], frames: ["GEMINATION_RESEND/1", listedReply("original reply", quick, quickLevels), ...(pickerFails ? [] : [restoredFrame(primary, null)])],
-    closed: pickerFails ? ["tab-2 " + carbon.id, "tab-1 " + carbon.id] : ["tab-2 " + quick.id, "tab-1 " + primary.id],
+    closed: pickerFails ? ["tab-2 " + carbon.id, "tab-3 " + carbon.id, "tab-1 " + carbon.id] : ["tab-2 " + quick.id, "tab-3 " + primary.id, "tab-1 " + primary.id],
   });
 });
 
-test("restores the requested picker changes before closing a stalled chat during a cooldown", async () => {
+// A shared cooldown opens no cleanup tab: the stalled fresh chat closes and the
+// account keeps the request's choices.
+test("leaves the requested picker changes in place when a cooldown closes a stalled fresh chat", async () => {
   const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined] });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
@@ -3977,8 +4313,8 @@ test("restores the requested picker changes before closing a stalled chat during
   expect(page.trace.frames).toEqual(["GEMINATION_RESEND/1"]);
 
   await expect(page.state.gemination!.finish(true)).rejects.toThrow("google_sorry_cooldown");
-  expect({ sends: page.trace.sends, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
-    sends: [quick.id], closed: ["tab-1 " + primary.id], level: "Low",
+  expect({ sends: page.trace.sends, opened: page.trace.opened, closed: page.trace.closed, level: page.thinking.selected[quick.id] }).toEqual({
+    sends: [quick.id], opened: ["tab-1"], closed: ["tab-1 " + quick.id], level: "High",
   });
 });
 
@@ -4430,9 +4766,12 @@ test.each([
     } else {
       expect(result).toEqual({ raw: "", error: `navigations=${navigations}\ngoogle_sorry_cooldown`, code: 76 });
     }
+    // A chat that sent before the shared cooldown opens no cleanup tab, so the
+    // account keeps the request's mode and level.
+    const kept = navigations === 2 && !duringReady;
     expect(JSON.parse(readFileSync(tracePath, "utf8"))).toEqual({
-      fills: navigations === 1 ? [model] : [model, model], sends: navigations === 1 ? [] : [model], level: "Low",
-      closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply ? model : primary.id), "tab-1 " + primary.id],
+      fills: navigations === 1 ? [model] : [model, model], sends: navigations === 1 ? [] : [model], level: kept ? "High" : "Low",
+      closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply || kept ? model : primary.id), "tab-1 " + (kept ? model : primary.id)],
     });
   } finally {
     await removeMockCliDir(dir);
