@@ -522,14 +522,23 @@ type FakeStyle = { readonly display?: string; readonly visibility?: string };
 class FakeElement {
   readonly nodeType = 1;
   readonly childNodes: FakeNode[];
-  // Set when a document mounts the element: it stays connected while that
-  // document still holds it.
-  connection?: () => boolean;
+  parent?: FakeElement;
+  // Set when a document mounts the element: the document that holds it,
+  // while it does.
+  holder?: () => object | undefined;
   get isConnected(): boolean {
-    return this.connection?.() ?? true;
+    return this.holder ? this.holder() !== undefined : true;
+  }
+  get ownerDocument(): object | undefined {
+    return this.holder?.();
   }
   constructor(readonly tag: string, readonly attributes: Record<string, string>, children: (FakeNode | string)[], readonly style: FakeStyle = {}) {
     this.childNodes = children.map(child => typeof child === "string" ? { nodeType: 3, textContent: child } : child);
+    for (const child of this.childNodes) if (child instanceof FakeElement) child.parent = this;
+  }
+  // The element itself or its nearest ancestor that matches.
+  closest(selectors: string): FakeElement | null {
+    return this.matches(selectors) ? this : this.parent?.closest(selectors) ?? null;
   }
   // A browser's computed style: phrasing elements are inline unless styled otherwise.
   computedStyle(): Required<FakeStyle> {
@@ -2110,17 +2119,23 @@ function historyPage(options: HistoryFixture = {}) {
   };
   const responsesOf = (blocks: FakeElement[]) => blocks.filter(block => block.tag !== "user-query");
   const additions = new WeakMap<FakeElement[], Set<(node: object) => void>>();
+  // The document of the tab that shows each transcript.
+  const shownIn = new WeakMap<FakeElement[], () => object>();
   const observed = (blocks: FakeElement[]) => {
     const listeners = new Set<(node: object) => void>();
-    // A block is connected while the transcript still holds it.
-    for (const block of blocks) block.connection = () => blocks.includes(block);
+    // A block belongs to the document showing the transcript while the
+    // transcript holds it.
+    const mount = (block: FakeElement) => {
+      block.holder = () => blocks.includes(block) ? shownIn.get(blocksWithObservers)?.() : undefined;
+    };
     const blocksWithObservers = new Proxy(blocks, { set(target, key, value) {
       const added = typeof key === "string" && /^\d+$/.test(key) && !target.includes(value);
       Reflect.set(target, key, value);
-      if (added && value instanceof FakeElement) value.connection = () => target.includes(value);
+      if (added && value instanceof FakeElement) mount(value);
       if (added) for (const listener of listeners) listener(turnNode(value));
       return true;
     } });
+    blocks.forEach(mount);
     additions.set(blocksWithObservers, listeners);
     return blocksWithObservers;
   };
@@ -2221,6 +2236,7 @@ function historyPage(options: HistoryFixture = {}) {
       },
     });
     let doc = makeDocument();
+    shownIn.set(transcript, () => doc);
     // The picker's elements belong to the same document as the turns, so they
     // see the binding the page stores there; a reloaded document has none.
     const verifiedTurn = Symbol.for("gemination.verifiedTurn");
@@ -2437,6 +2453,7 @@ test("refuses a renamed mode at dispatch after the host rechecks the cooldown", 
 type FixtureTab = {
   evaluate(read: unknown, input?: unknown): unknown;
   getByRole(...args: unknown[]): { evaluate(read: unknown, spec: unknown): unknown };
+  locator(selector: string): unknown;
 };
 
 test.each([
@@ -3185,6 +3202,74 @@ test.each(["the reply is read", "the client cancels before any reply read"] as c
   page.transcript.splice(0, page.transcript.length, userTurn("another prompt"), element("div", "answer from chat B"));
   if (stage === "the reply is read") await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
   else await page.state.gemination!.cancel();
+  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
+// A progress read can see the request's turn at an unlinked chat the user
+// opened before the new chat's ID. Restoration keeps nothing from that read:
+// once the chat shows its own turn, no restoring click reaches it.
+test.each(["the client cancels", "the reply times out"] as const)("leaves the picker of an unlinked chat that replaced the request's turn after a progress read untouched when %s", async stage => {
+  const page = historyPage({ fresh: true, webModel: quick, answers: [undefined] });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  // The user opens chat B before Gemini assigns the new chat's ID; the request's turn is still shown there.
+  page.view.href = savedRoot + "/chat-b";
+  let progressRead = false;
+  let cleanup: Promise<void> | undefined;
+  page.afterProgress(() => {
+    progressRead = true;
+    // Gemini then shows B's own turn and answer, before any reply read.
+    page.transcript.splice(0, page.transcript.length, userTurn("another prompt"), element("div", "answer from chat B"));
+    if (stage === "the client cancels") cleanup = page.state.gemination!.cancel();
+  });
+  await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
+  await cleanup;
+  expect({ progressRead, choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ progressRead: true, choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
+// The request's turn can stay mounted beside another chat's own turn. Only a
+// document whose last displayed user turn is the request's, in a fresh chat
+// its only one, shows the request's chat.
+test.each([
+  { scenario: "stays mounted but is no longer displayed", hidden: true },
+  { scenario: "stays displayed", hidden: false },
+])("leaves the picker of an unlinked chat untouched when the request's turn $scenario beside that chat's own turn", async ({ hidden }) => {
+  const style: { display?: string } = {};
+  const page = historyPage({ fresh: true, webModel: quick, userTurn: prompt => new FakeElement("user-query", {}, [prompt], style) });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  // The user opens chat B before Gemini assigns the new chat's ID. B's
+  // distinct turn and answer render in another part of the document.
+  page.view.href = savedRoot + "/chat-b";
+  if (hidden) style.display = "none";
+  page.transcript.push(userTurn("another prompt"), element("div", "answer from chat B"));
+  // The client disconnects before any reply check.
+  await page.state.gemination!.cancel();
+  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
+// Restoration clicks only at the exact chat root or at a chat ID path the
+// strict parser reads; a chat at any other path keeps its picker.
+test.each([
+  savedRoot + "/chat-b/",
+  savedRoot + "/folder/chat-b",
+  savedRoot + "/chat-b/?view=chat#section",
+])("leaves the picker of a chat the user loads at %s untouched after a send at the root", async href => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  expect(page.view.href).toBe(savedRoot);
+  // The user loads that chat in a new document, which shows this account and
+  // Quick, and the client disconnects.
+  page.reloadDocument();
+  page.view.href = href;
+  await page.state.gemination!.cancel();
   expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
     .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
 });
@@ -4168,6 +4253,42 @@ test("reports Google's refusal when the client disconnects during a picker wait 
     await removeMockCliDir(dir);
   }
 }, 14_000);
+
+// A saved chat that opens once cancellation has started waits for nothing in
+// it: cancel reads it for Google's refusal at once, so a challenge shown in
+// place of its account link still reaches the host's cooldown report.
+test("reports Google's refusal when the saved chat opens with a challenge after the client disconnected", async () => {
+  const page = historyPage();
+  const savedHref = savedRoot + "/" + savedId;
+  const opening = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = async (url: string) => {
+    if (url !== savedHref) return openTab(url);
+    opening.resolve();
+    await opened.promise;
+    const tab = openTab(url);
+    return { ...tab, locator(selector: string) {
+      if (!selector.startsWith("a.mavatar-footer-left")) return tab.locator(selector);
+      // Google's challenge replaced the account link: a wait for it ends only at its own timeout.
+      return { waitFor: ({ timeout }: { timeout: number }) => new Promise((_, reject) => {
+        setTimeout(() => reject(new Error(`locator.waitFor: Timeout ${timeout}ms exceeded.`)), timeout);
+      }) };
+    } };
+  };
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  const prepared = api.prepare().catch((error: Error) => error.message);
+  // The chat root has closed and the saved chat's tab is still opening when the client disconnects.
+  await opening.promise;
+  const cancelled = api.cancel();
+  page.view.challenge = true;
+  opened.resolve();
+  await cancelled;
+  // The host's cleanup reports the cooldown when cancel returns with a latched refusal.
+  expect({ googleSorry: api.googleSorry, closed: page.trace.closed }).toEqual({ googleSorry: true, closed: ["tab-1 " + primary.id, "tab-2 " + quick.id] });
+  expect({ prepared: await prepared, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ prepared: "google_sorry", fills: [], sends: [] });
+}, 12_000);
 
 test.each([
   { scenario: "filling the first chat", target: "tab-1", navigations: 1, lateReply: false },

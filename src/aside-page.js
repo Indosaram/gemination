@@ -92,10 +92,6 @@ const closedTabs = new Set();
 // a later other ID, or a document at the root after one, is refused. A
 // replacement tab has its own conversation.
 const replyChatIds = new WeakMap();
-// The ID the sending document's binding proved for each tab's turn: the path
-// its first navigation committed to, while that turn was still displayed and
-// the binding had refused nothing.
-const provenChatIds = new WeakMap();
 let tab;
 let stalled;
 // After a replacement has sent, both chats hold this prompt. Each chat in the
@@ -162,12 +158,10 @@ function savedChatId(href) {
   return !url.search && !url.hash ? chatIdFromPath(url) : undefined;
 }
 
-// Pins the first chat ID any observation of this tab sees, and records it as
-// proven only where the document's binding committed that path for the
-// request's turn (provenPath). Restoration requires both, so a chat the
-// binding refused, or one only the tab handle reported, never receives a
-// restoring click.
-function observeReplyAddress(chat, href, fromDocument, provenPath) {
+// Pins the first chat ID any observation of this tab sees. A pinned ID only
+// narrows where a reply or restoration may act; it never proves that a chat
+// shows the request's turn.
+function observeReplyAddress(chat, href, fromDocument) {
   checkAddress(href, false);
   const url = new URL(href);
   const id = chatIdFromPath(url);
@@ -180,7 +174,6 @@ function observeReplyAddress(chat, href, fromDocument, provenPath) {
     throw new Error("conversation_mismatch");
   } else {
     replyChatIds.set(chat, id);
-    if (provenPath === url.pathname) provenChatIds.set(chat, id);
   }
   return id;
 }
@@ -350,12 +343,12 @@ function readMode(node, includeDocument) {
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
   const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  // The chat path the document's binding proves for the request's turn: only
-  // while it has refused nothing and the turn it recorded is still displayed.
+  // The chat path where this document shows the request's turn right now,
+  // by the rule its binding stored at Send, and whether the binding refused
+  // the chat it shows.
   const bound = page[Symbol.for("gemination.verifiedTurn")];
   const refused = Boolean(bound?.chatChanged || bound?.movedAway || bound?.mismatched);
-  const chatPath = !refused && bound?.query?.isConnected ? bound.chatPath : undefined;
-  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), chatPath, refused };
+  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), chatPath: bound?.shownChatPath?.(), refused };
 }
 
 // Opens the picker, reads the checked mode ID and the listed modes in menu
@@ -398,14 +391,15 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
     checkLabel(selected.account);
     location = expectedLocation ?? selected.href;
     if (restoreTab) {
-      // A fresh chat's preferences are put back only where every observation
-      // agrees: the ID first observed in this tab, the ID its binding proved
-      // for the request's turn and the chat this document shows; at the root,
-      // only while no ID has been observed. Any other chat is left untouched.
+      // A fresh chat's preferences are put back only at the exact chat root
+      // while no ID has been observed in this tab, or at a chat ID path where
+      // the ID first observed in this tab, the document's ID and the chat
+      // this document shows the request's turn in right now all agree. Any
+      // other chat or path is left untouched.
       if (selected.refused) throw new Error("conversation_mismatch");
-      if (replyChatIds.has(restoreTab) || chatIdFromPath(new URL(selected.href))) {
-        const chatId = observeReplyAddress(restoreTab, selected.href, true, selected.chatPath);
-        if (!chatId || provenChatIds.get(restoreTab) !== chatId) throw new Error("conversation_mismatch");
+      const chatId = observeReplyAddress(restoreTab, selected.href, true);
+      if (chatId) {
+        if (!selected.chatPath || chatIdFromPath(new URL(selected.chatPath, selected.href)) !== chatId) throw new Error("conversation_mismatch");
         location = { chatId };
       }
     }
@@ -486,8 +480,11 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     if (typeof expected.location === "string") {
       if (state.href !== expected.location) return state;
     } else {
+      // A fresh chat's restoring click also needs this document to show the
+      // request's turn at this path as it clicks.
       const url = new URL(state.href);
-      if (url.origin !== "https://gemini.google.com" || !expected.paths.includes(url.pathname)) return state;
+      if (url.origin !== "https://gemini.google.com" || !expected.paths.includes(url.pathname) ||
+          page[Symbol.for("gemination.verifiedTurn")]?.shownChatPath?.() !== url.pathname) return state;
     }
     const modes = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
     const mode = modes.length === 1 ? modes[0].getAttribute("data-mode-id") : undefined;
@@ -815,6 +812,7 @@ function inspectTurn(root, spec) {
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
     Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+  const words = text => text.replace(/\s+/g, " ").trim();
   // A challenge in a document that sends, in a chat that has not answered, or
   // in the chat whose reply is read stops every send, including a replacement.
   if ((spec.action === "send" || spec.action === "ready" || spec.action === "progress" || spec.action === "reply") &&
@@ -856,16 +854,11 @@ function inspectTurn(root, spec) {
     if (response) {
       const order = Array.from(document.querySelectorAll("user-query, model-response"));
       const at = order.indexOf(response);
-      const words = text => text.replace(/\s+/g, " ").trim();
       if (!bound.query || bound.chatChanged || order[at - 1] !== bound.query ||
           words(shownText(bound.query)) !== words(spec.prompt) || order.slice(at + 1).some(node => node.matches("user-query"))) {
         return mismatch();
       }
     }
-    // The chat path this document's binding proves for the request's turn:
-    // only while the binding has refused nothing and the turn it recorded is
-    // still displayed.
-    if (!bound.chatChanged && bound.query?.isConnected) identity.chatPath = bound.chatPath;
   }
   if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
   if (spec.action === "historyState") {
@@ -1040,6 +1033,18 @@ function inspectTurn(root, spec) {
     // A continuation's chat already has its path; a fresh chat's is the first
     // other path it navigates to.
     if (navigation && spec.turns) sent.chatPath = location.pathname;
+    // The chat path where this document shows the request's turn right now,
+    // or nothing: the binding has refused nothing, the document is at the
+    // path its first navigation committed to, and the turn it recorded is
+    // displayed, shows this prompt and is the last displayed user turn, in a
+    // fresh chat the only one. A fresh chat's restoration reads it in the
+    // document it acts in, before it decides and again as it clicks.
+    sent.shownChatPath = () => {
+      if (sent.chatChanged || sent.movedAway || sent.mismatched || !sent.chatPath || location.pathname !== sent.chatPath) return undefined;
+      const shown = Array.from(document.querySelectorAll("user-query")).filter(visible);
+      return sent.query && shown.at(-1) === sent.query && (spec.turns || shown.length === 1) &&
+        words(shownText(sent.query)) === words(spec.prompt) ? sent.chatPath : undefined;
+    };
     sent.sent = true;
     document[binding] = sent;
     buttons[0].click();
@@ -1076,7 +1081,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
   checkAddress(result.href, action === "history" || dispatch);
   checkLabel(result.label);
   if (result.error && action !== "send") throw new Error(result.error);
-  if (freshReply) observeReplyAddress(chat, result.href, true, result.chatPath);
+  if (freshReply) observeReplyAddress(chat, result.href, true);
   if (action !== "send") remainingTime(deadline);
   return result;
 }
@@ -1111,6 +1116,9 @@ async function openSavedChat() {
   savedHref = root.origin + root.pathname + "/" + continuation.id;
   tab = await openTab(savedHref);
   navigations++;
+  // A tab that opens after cancellation started waits for nothing: cancel
+  // reads it for Google's refusal as soon as this operation stops.
+  active();
   await verifyAccount(false);
   const opened = await readPicker(() => true, { original });
   canResume &&= opened.levels !== undefined;
