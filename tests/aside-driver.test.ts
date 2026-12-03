@@ -349,6 +349,33 @@ test.each(["account", "editor"])("preserves google_sorry when the $scenario wait
   expect({ sends, closed }).toEqual({ sends: 0, closed: [sorryPage] });
 });
 
+test.each(["account", "editor"])("stops with Google's refusal when Gemini shows a challenge at its own address instead of the %s it waits for", async stage => {
+  let now = 0;
+  const chat = chatTurns();
+  chat.challenge = true;
+  const closed: string[] = [];
+  const timedOut = (waitingFor: string, timeout: number) => {
+    if (stage !== waitingFor) return;
+    now += timeout;
+    throw new Error(`locator.waitFor: Timeout ${timeout}ms exceeded.`);
+  };
+  await expect(runPage({
+    URL, Date: { now: () => now },
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => ({
+      url: () => url,
+      // The challenge covers the page; no account link is shown.
+      evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, chat, label: null, now: () => now }),
+      locator: () => ({ waitFor: ({ timeout }: { timeout: number }) => timedOut("account", timeout), count: () => 0, getAttribute: () => "Google Account (" + email + ")" }),
+      getByRole: () => ({ waitFor: ({ timeout }: { timeout: number }) => timedOut("editor", timeout), fill: () => {} }),
+    }),
+    closeTab: (tab: { url(): string }) => { closed.push(tab.url()); },
+  })).rejects.toThrow(/^google_sorry$/);
+  expect(closed).toEqual([savedRoot]);
+});
+
 test.each([
   { stage: "at the resend decision", sentAt: 0 },
   // Too little budget remains for a resend decision, so the page waits with beforeDeadline.
@@ -700,6 +727,12 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   // Tabs whose Stop button stays visible after their toolbar shows.
   const generating = new Set<string>();
   let tieReadHangs = false;
+  // How many more toolbar waits find the original's toolbar mounted.
+  let firstToolbarWaits: number | undefined;
+  let firstAccountHidden = false;
+  let firstReplyStalls = false;
+  let replacementHref: string | undefined;
+  let turnScanDelay = 0;
   let destroyFirstRead = false;
   // A locator wait ends when its timeout passes, after anything that completes
   // sooner. A zero-delay task orders it after the page's pending work; the fake
@@ -745,12 +778,23 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       const href = () => {
         if (!sent) return address;
         if (first && firstHref) return firstHref;
+        if (!first && replacementHref) return replacementHref;
         const shown = chatId || firstProgress() === "chat ID" || firstProgress() === "chat ID only";
         return shown && assigned ? address + "/c" + id : address;
       };
       const responseCount = () => Number(sent && (answer !== undefined || response || firstProgress() === "response element"));
       const chat = chatTurns();
       chats.set(id, chat);
+      // The replacement's document can take its time listing the user turns it
+      // shows while it prepares Send.
+      const select = chat.select;
+      chat.select = (selector, ownerDocument) => {
+        if (!first && selector === "user-query" && turnScanDelay) {
+          now += turnScanDelay;
+          turnScanDelay = 0;
+        }
+        return select(selector, ownerDocument);
+      };
       // A changed address is a same-document navigation the tab's Navigation
       // API reports; its navigate listeners run before the address commits.
       let shownHref = address;
@@ -805,6 +849,10 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             stalledRead = undefined;
             return new Promise<T>(() => {});
           }
+          if (first && input?.action === "reply" && firstReplyStalls) {
+            // The original's reply evaluation does not arrive.
+            return new Promise<T>(() => {});
+          }
           // Gemini shows its response after the user turn it sent.
           if (responseCount() && !chat.select("model-response", chat)!.length) chat.answer(() => answer ?? "");
           const label = first ? undefined : replacementAccountChanged ? "Google Account (other@example.org)" : replacementOnOpen?.label;
@@ -817,7 +865,10 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         },
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
+            if (first && firstAccountHidden && selector.startsWith("a.mavatar-footer-left")) return expire(timeout, "the account link to be visible");
             if (!selector.includes("copy-button")) return;
+            // The original's toolbar unmounts once the race has seen it.
+            if (first && firstToolbarWaits !== undefined && firstToolbarWaits-- <= 0) return expire(timeout, `Locator@${selector} to be visible`);
             // Google's refusal replaces the original while the chats race.
             if (!first && redirectFirstDuringRace) firstHref = sorryPage;
             if (writing.has(id)) return new Promise<never>(() => {});
@@ -875,6 +926,12 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
     keepGenerating: (id: string) => { generating.add(id); },
     hangTieRead: () => { tieReadHangs = true; },
     destroyFirstRead: () => { destroyFirstRead = true; },
+    unmountFirstToolbarAfterRace: () => { firstToolbarWaits = 1; },
+    hideFirstAccount: () => { firstAccountHidden = true; },
+    stallFirstReply: () => { firstReplyStalls = true; },
+    moveReplacement: (href: string) => { replacementHref = href; },
+    delayTurnScan: (ms: number) => { turnScanDelay = ms; },
+    bindingOf: (id: string) => chats.get(id)!.binding,
   };
 }
 
@@ -947,6 +1004,23 @@ test.each(["chat ID", "response element"] as const)("reads a first reply with a 
 
   // The original starts answering after the page hands the send to the host.
   fixture.startFirst(progress);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
+  await page.finish();
+  expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1"], closed: ["tab-2", "tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
+  });
+});
+
+test("reads a first reply that starts during replacement preparation when the replacement's close never settles", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
+  fixture.startFirst("response element");
+  fixture.hangClose("tab-2");
   expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   await page.finish();
   expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
@@ -1110,6 +1184,42 @@ test("reads the replacement's reply when the ineligible original's close never s
   });
 });
 
+// While the replacement's completed reply is available, the original that won
+// the race cannot spend it waiting on any step of its own read.
+test.each([
+  { scenario: "its toolbar unmounts after the race", change: (fixture: ReturnType<typeof resendPage>) => fixture.unmountFirstToolbarAfterRace() },
+  { scenario: "its account link disappears", change: (fixture: ReturnType<typeof resendPage>) => fixture.hideFirstAccount() },
+  { scenario: "its reply evaluation does not arrive", change: (fixture: ReturnType<typeof resendPage>) => fixture.stallFirstReply() },
+])("reads the replacement's reply when the original wins the race and $scenario", async ({ change }) => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  fixture.startFirstOnSend("response element");
+  await submitPage(fixture.state);
+  change(fixture);
+  await page.finish();
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  });
+}, 10_000);
+
+test("stops with Google's refusal when finish fails its first address check after the replacement sent while the original shows a challenge", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  await submitPage(fixture.state);
+  fixture.moveReplacement("https://gemini.google.com/u/2/app");
+  fixture.challengeFirst();
+  await expect(page.finish()).rejects.toThrow(/^google_sorry$/);
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), frames: fixture.frames }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], frames: ["GEMINATION_RESEND/1"],
+  });
+});
+
 test("reports browser_timeout without another send when neither chat completes after the replacement sends", async () => {
   const fixture = resendPage({ answers: [] });
   await pageScript.runInNewContext(fixture.state);
@@ -1171,6 +1281,28 @@ test("returns the send to the host when the call that may send reaches the page 
   expect(await page.submit(false, expiry)).toBe(false);
   expect({ frames: fixture.frames, presses: fixture.presses }).toEqual({
     frames: ["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"], presses: ["tab-1"],
+  });
+});
+
+test("returns the send to the host when the replacement's setup before Send crosses the cooldown read's expiry", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
+  // Listing the document's user turns before Send takes the rest of the second.
+  fixture.delayTurnScan(1_000);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
+  expect({ frames: fixture.frames, presses: fixture.presses, binding: fixture.bindingOf("tab-2") }).toEqual({
+    frames: ["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"], presses: ["tab-1"], binding: undefined,
+  });
+  // A fresh cooldown read then sends once, and that turn's reply is read.
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(true);
+  await page.finish();
+  expect({ presses: fixture.presses, reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
   });
 });
 
@@ -2815,6 +2947,33 @@ test("refuses the reply and its chat receipt when the tab leaves the new chat fo
   page.view.href = savedRoot + "/another-chat";
   await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
   expect(page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "))).toEqual([]);
+});
+
+// A fresh chat whose turn and answer mounted at the root, before Gemini gave it
+// an ID, is followed to the chat the tab opens next while that transcript is
+// still displayed. The reply is this request's answer; a continuation from its
+// receipt is refused before any fill or send unless that chat's own history
+// has the same number of answers and a last answer with the same text.
+test.each([
+  { scenario: "its last answer differs", initialTurns: 1 },
+  { scenario: "it has another number of answers", initialTurns: 2 },
+])("refuses a continuation from the receipt a fresh chat took from the chat it moved to before its ID when $scenario", async ({ initialTurns }) => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.transcript.push(element("div", "new answer"));
+  // The tab opens the other chat (savedId) while this transcript is still displayed.
+  page.view.href = savedRoot + "/" + savedId;
+  await page.state.gemination!.finish();
+  const reply = JSON.parse(page.trace.frames[0]!.slice("GEMINATION_REPLY/1 ".length));
+  expect(reply).toEqual({ text: "new answer", conversation: { id: savedId, turns: 1 } });
+
+  // That chat's own history is displayed once it loads.
+  const next = historyPage({ hash: replyHash(reply.text), expectedTurns: reply.conversation.turns, initialTurns });
+  await expect(runPage(next.state)).rejects.toThrow("conversation_mismatch");
+  expect({ fills: next.trace.fills, sends: next.trace.sends, frames: next.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 ")) })
+    .toEqual({ fills: [], sends: [], frames: [] });
 });
 
 // The displayed prompt is laid out as a browser shows it: block-level elements,

@@ -53,6 +53,12 @@ const resendSendMargin = 30_000;
 // original's eligibility check or a check for Google's challenge, gets this
 // time. A replacement's Send uses the freshness limit the host passes instead.
 const finalReadBudget = 1_000;
+// While two chats race, the chosen one's whole reply read (toolbar, Stop
+// button, account link and the reply evaluation) gets this time. A chat whose
+// toolbar already shows answers each of those few document calls in well under
+// a second, so two seconds is a wide margin that still leaves the other chat
+// nearly all of its time to verify.
+const candidateReadBudget = 2_000;
 // A response shows its toolbar once Gemini has finished writing it.
 const replyToolbar = "message-actions copy-button button";
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
@@ -179,11 +185,11 @@ function checkLabel(label) {
   if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
 }
 
-async function verifyAccount(freshChat, expectedHref = savedHref) {
+async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline) {
   checkAddress(tab.url(), freshChat, expectedHref);
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }));
-  const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }));
+  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }), deadline);
+  const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline);
   checkLabel(label);
 }
 
@@ -888,8 +894,6 @@ function inspectTurn(root, spec) {
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     if (buttons.length !== 1) return { ...identity, waitingForSend: true };
     if (spec.action === "ready") return identity;
-    // A replacement sends only while the host's cooldown read is still fresh.
-    if (spec.freshUntil !== undefined && !(Date.now() < spec.freshUntil)) return { ...identity, stale: true };
     // A legacy document is bound when it sends. The Navigation API's navigate
     // event fires synchronously before a same-document navigation commits,
     // including history.pushState and replaceState, so the first navigation to
@@ -901,21 +905,19 @@ function inspectTurn(root, spec) {
     // which fails closed. Residual: a navigate listener the page registered
     // earlier could synchronously mount another chat's turn in the same
     // dispatch, before this listener runs.
-    const sent = bound ?? (document[binding] = {});
-    sent.sent = true;
+    const sent = bound ?? {};
     const navigation = globalThis.navigation;
+    let observer;
+    let navigated;
+    const stop = () => {
+      observer?.disconnect();
+      navigation?.removeEventListener("navigate", navigated);
+    };
     if (navigation) {
       const path = location.pathname;
-      // A continuation's chat already has its path; a fresh chat's is the
-      // first other path it navigates to.
-      if (spec.turns) sent.chatPath = path;
       const earlier = new Set(document.querySelectorAll("user-query"));
       const isNew = node => node && !earlier.has(node);
-      const stop = () => {
-        sent.observer.disconnect();
-        navigation.removeEventListener("navigate", sent.navigated);
-      };
-      sent.navigated = event => {
+      navigated = event => {
         const destination = new URL(event.destination.url).pathname;
         if (sent.chatPath) {
           if (destination === sent.chatPath) return;
@@ -926,7 +928,7 @@ function inspectTurn(root, spec) {
         if (destination === path) return;
         if (!sent.query) {
           sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
-          sent.observer.disconnect();
+          observer.disconnect();
           if (!sent.query) {
             sent.chatChanged = true;
             stop();
@@ -935,7 +937,7 @@ function inspectTurn(root, spec) {
         }
         sent.chatPath = destination;
       };
-      sent.capture = records => {
+      observer = new MutationObserver(records => {
         if (sent.query || sent.chatChanged) return;
         for (const { addedNodes } of records) {
           for (const node of addedNodes) {
@@ -943,15 +945,26 @@ function inspectTurn(root, spec) {
             const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
             if (!isNew(query)) continue;
             sent.query = query;
-            sent.observer.disconnect();
+            observer.disconnect();
             return;
           }
         }
-      };
-      sent.observer = new MutationObserver(sent.capture);
-      sent.observer.observe(document, { childList: true, subtree: true });
-      navigation.addEventListener("navigate", sent.navigated);
+      });
+      observer.observe(document, { childList: true, subtree: true });
+      navigation.addEventListener("navigate", navigated);
     }
+    // A replacement sends only while the host's cooldown read is still fresh.
+    // The check follows all setup and immediately precedes the click, in the
+    // same synchronous run; a stale read undoes the setup and binds nothing.
+    if (spec.freshUntil !== undefined && !(Date.now() < spec.freshUntil)) {
+      stop();
+      return { ...identity, stale: true };
+    }
+    // A continuation's chat already has its path; a fresh chat's is the first
+    // other path it navigates to.
+    if (navigation && spec.turns) sent.chatPath = location.pathname;
+    sent.sent = true;
+    document[binding] = sent;
     buttons[0].click();
     return identity;
   }
@@ -1050,7 +1063,7 @@ async function resumeFirstChat(deadline = replyDeadline, accountDeadline = deadl
   const replacement = tab;
   ({ tab, models, canResume } = stalled);
   stalled = undefined;
-  await closeQuietly(replacement);
+  await closeAll([replacement]);
   return true;
 }
 
@@ -1096,17 +1109,17 @@ async function firstCompleted(chats) {
 
 // Reads the reply once its response shows the completed toolbar and Gemini has
 // stopped generating, with the address, account and user turn of one document.
-// While another candidate remains, a chat whose Stop button stays visible gets
-// only a short wait, so it cannot spend the other's time to verify.
-async function readReply(shortStop = false) {
-  await beforeDeadline(timeout => completedReply().waitFor({ state: "visible", timeout }));
+// While another candidate remains, the whole read of the chosen chat has one
+// short deadline, so it cannot spend the other's time to verify.
+async function readReply(deadline) {
+  const limit = deadline ?? actionDeadline;
+  await beforeDeadline(timeout => completedReply().waitFor({ state: "visible", timeout }), limit);
   const stop = tab.getByRole("button", { name: stopButton });
-  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }),
-    shortStop ? Math.min(actionDeadline, Date.now() + finalReadBudget) : actionDeadline);
+  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }), limit);
   if (!continuation) observeReplyAddress(tab, tab.url(), false);
-  await verifyAccount(false);
+  await verifyAccount(false, savedHref, limit);
   active();
-  const result = await inspectChat("reply");
+  const result = await inspectChat("reply", deadline ?? replyDeadline);
   if (!result.text) throw new Error("empty_response");
   return result;
 }
@@ -1170,6 +1183,13 @@ async function failSubmit(error, recoverFirst = false) {
     } catch (pageError) {
       if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
     }
+  }
+  // Google can also show its challenge at Gemini's own address, in place of
+  // the account link or composer a preparation wait timed out on.
+  if (!googleSorry) {
+    const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
+    await Promise.all(owned.filter(chat => chat && !closedTabs.has(chat)).map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+    if (googleSorry) failure = new Error("google_sorry");
   }
   // A failure before the replacement can click leaves the first reply eligible
   // for recovery after checking both tabs again.
@@ -1393,17 +1413,18 @@ globalThis.gemination = {
         // An ineligible original stays open until the request ends, so its
         // close cannot hold the replacement's reply.
         if (!(await originalEligible(original))) candidates = [replacement];
-        // The first chat to complete is read. If its reply does not verify, or
-        // its generation does not stop within its short wait, the other one
-        // can still supply it within the reply deadline.
+        // The first chat to complete is read. While another remains, the whole
+        // read gets candidateReadBudget, and a read that fails or runs out
+        // leaves the other one to be read within the reply deadline. A refusal,
+        // another account or a cancellation still stops the request.
         for (;;) {
           ({ tab, models, canResume } = await firstCompleted(candidates));
           try {
-            result = await readReply(candidates.length > 1);
+            result = await readReply(candidates.length > 1 ? Math.min(replyDeadline, Date.now() + candidateReadBudget) : undefined);
             break;
           } catch (error) {
-            if (candidates.length < 2 || Date.now() >= replyDeadline ||
-                !["conversation_mismatch", "empty_response", "browser_timeout"].includes(error?.message)) throw error;
+            if (candidates.length < 2 || Date.now() >= replyDeadline || googleSorry || cancelled ||
+                error?.message === "account_mismatch") throw error;
             candidates = candidates.filter(chat => chat.tab !== tab);
           }
         }
@@ -1444,16 +1465,17 @@ globalThis.gemination = {
     } finally {
       if (!resend) {
         await putBack();
-        // When the request fails, including a race that ran out, the
-        // request's own chat and every chat in the race are checked for
-        // Google's refusal.
+        // Every still-open tab the request owns: its own chat, a stalled
+        // original that has not entered a race yet, and every raced chat.
+        const owned = [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+        // When the request fails, including a race that ran out, each of them
+        // is checked for Google's refusal.
         if (failed && !googleSorry) {
           const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
-          const owned = [...new Set([tab, ...raced])].filter(chat => !closedTabs.has(chat));
           await Promise.all(owned.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
         }
         // The reply frame is already printed; closing never replaces it.
-        await closeAll([tab, ...raced]);
+        await closeAll(owned);
         // A refusal seen while restoring the picker still starts the network
         // cooldown, after a reply too.
         if (googleSorry) throw new Error("google_sorry");
