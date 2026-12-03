@@ -140,11 +140,16 @@ export async function openApprovedGitRepository(
       if (alternates && (!alternates.isFile() || alternates.size > 0)) {
         throw new SecurityError("Git alternate object storage cannot be verified");
       }
-      // A split index also reads entries from a shared index file in the Git directory. Match
-      // the name without case, as a case-insensitive volume opens it under any spelling.
-      const indexFiles = [index, ...[...new Set([gitDir, commonDir])].flatMap((directory) => readdirSync(directory)
-        .filter((name) => name.toLowerCase().startsWith("sharedindex.")).map((name) => join(directory, name)))];
-      for (const file of indexFiles) {
+      // A split index also reads entries from a shared index file in the Git directory. Git
+      // opens it as `sharedindex.<hex>`, and a case-folding volume resolves that name to any
+      // entry that folds to it, such as one spelled in another case or with `ſ`. Each entry
+      // whose compatibility-normalized lowercase name could fold to it is checked as listed
+      // and under the canonical spelling Git opens.
+      const sharedIndexes = [...new Set([gitDir, commonDir])].flatMap((directory) => readdirSync(directory).flatMap((name) => {
+        const folded = name.normalize("NFKC").toLowerCase();
+        return folded.startsWith("sharedindex.") ? [join(directory, name), join(directory, folded)] : [];
+      }));
+      for (const file of [index, ...sharedIndexes]) {
         const stat = lstatSync(file, { throwIfNoEntry: false });
         if (stat && !stat.isFile()) {
           throw new SecurityError("Git index cannot be verified");

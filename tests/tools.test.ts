@@ -1030,7 +1030,7 @@ console.log("written");`;
     }
   });
 
-  test.skipIf(process.platform === "win32").each(["sharedindex.", "SharedIndex."])("git_inspect declines a shared index linked outside the repository (%s)", async (prefix) => {
+  test.skipIf(process.platform === "win32").each(["sharedindex.", "SharedIndex.", "ſharedIndex."])("git_inspect declines a shared index linked outside the repository (%s)", async (prefix) => {
     const base = realpathSync(workspaceDir);
     const repo = join(base, "split index checkout");
     const outside = join(base, "unapproved shared index");
@@ -1041,7 +1041,7 @@ console.log("written");`;
     runFixtureGit(repo, "add", "sample.txt");
     runFixtureGit(repo, "commit", "-qm", "split index fixture");
     writeFileSync(join(outside, "shared"), "outside\n");
-    // A case-insensitive volume opens a differently cased name as the shared index.
+    // A case-folding volume opens a name in another case, or spelled with `ſ`, as the shared index.
     symlinkSync(join(outside, "shared"), join(repo, ".git", `${prefix}${"0".repeat(40)}`), "file");
 
     const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
