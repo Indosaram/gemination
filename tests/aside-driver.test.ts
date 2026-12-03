@@ -760,6 +760,16 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   const state: PageState = {
     URL,
     Date: { now: () => now },
+    // A page timer that fires has let its delay pass on the page's clock too,
+    // as it would in a browser: a read that never arrives spends its time.
+    setTimeout: (callback: () => void, delay = 0) => {
+      const due = now + delay;
+      return setTimeout(() => {
+        now = Math.max(now, due);
+        callback();
+      }, delay);
+    },
+    clearTimeout,
     request: { email, prompt: "fixture", allowResend, minSendIntervalMs },
     console: { log: (line: string) => { if (line.startsWith("GEMINATION_")) frames.push(line); } },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
@@ -1220,6 +1230,24 @@ test("reads the replacement's reply when both chats are ready near the reply dea
   // One second, less than candidateReadBudget, is left before the reply deadline.
   fixture.advance(109_000 - fixture.elapsed());
   fixture.hideFirstAccount();
+  await page.finish();
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  });
+});
+
+test("reads the replacement's reply when it completes half a second before the reply deadline and the original's tie read does not arrive", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  fixture.startFirstOnSend("response element");
+  await submitPage(fixture.state);
+  // The replacement's reply completes with 500 ms left; the original is still writing.
+  fixture.advance(109_500 - fixture.elapsed());
+  fixture.keepWriting("tab-1");
+  fixture.hangTieRead();
   await page.finish();
   expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
     presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
@@ -1990,6 +2018,8 @@ type HistoryFixture = {
   readonly navigation?: false;
   // Chat links the document shows, such as Gemini's saved-chat sidebar.
   readonly links?: readonly string[];
+  // The document's <base href>, which its links resolve against.
+  readonly base?: string;
 };
 
 type HistoryView = {
@@ -2140,7 +2170,11 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
           return [{ closest: () => null, getClientRects: () => [{ width: 12, height: 12 }] }];
         }
-        if (selector === "a[href]") return (options.links ?? []).map(href => ({ getAttribute: (name: string) => name === "href" ? href : null }));
+        if (selector === "a[href]") {
+          // An anchor resolves against its document's base URL.
+          const baseURI = options.base === undefined ? view.href : new URL(options.base, view.href).href;
+          return (options.links ?? []).map(href => ({ baseURI, getAttribute: (name: string) => name === "href" ? href : null }));
+        }
         if (selector.includes("recaptcha")) {
           return view.challenge ? [{ ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
         }
@@ -2160,6 +2194,10 @@ function historyPage(options: HistoryFixture = {}) {
       },
     });
     let doc = makeDocument();
+    // The picker's elements belong to the same document as the turns, so they
+    // see the binding the page stores there; a reloaded document has none.
+    const verifiedTurn = Symbol.for("gemination.verifiedTurn");
+    Object.defineProperty(tab.pickerDocument, verifiedTurn, { configurable: true, get: () => (doc as Record<symbol, unknown>)[verifiedTurn] });
     const makeEditor = () => ({ ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } });
     let editor = makeEditor();
     reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); navigation = fakeNavigation(); });
@@ -3045,11 +3083,14 @@ test.each([
 // ID only when an ID assignment could produce it. Here the tab opens chat B,
 // whose single turn has the same prompt; the renderer reuses this request's
 // user-turn element and shows B's answer beside it.
-test.each([
+test.each<{ route: string; links: string[]; base?: string; type: NavigationType }>([
   { route: "a push to a chat the sidebar linked at Send", links: [savedRoot + "/chat-b"], type: "push" },
   { route: "a history traversal to an unlinked chat", links: [], type: "traverse" },
-] as const)("refuses another chat's answer beside this request's reused turn after $route", async ({ links, type }) => {
-  const page = historyPage({ fresh: true, links: [...links] });
+  { route: "a push to a chat the sidebar links relative to the document's <base href>", links: ["u/1/app/chat-b"], base: "/", type: "push" },
+  { route: "a push to a chat the sidebar links with a trailing slash", links: [savedRoot + "/chat-b/"], type: "push" },
+  { route: "a push to a chat the sidebar links percent-encoded", links: [savedRoot + "/chat%2Db"], type: "push" },
+])("refuses another chat's answer beside this request's reused turn after $route", async ({ links, base, type }) => {
+  const page = historyPage({ fresh: true, links, base });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
@@ -3063,7 +3104,7 @@ test.each([
 
 // Control: a genuine ID assignment names a chat no link pointed to at Send.
 test.each(["push", "replace"] as const)("reads the reply when Gemini assigns the new chat's ID by %s while the sidebar links other chats", async type => {
-  const page = historyPage({ fresh: true, links: [savedRoot + "/chat-b", "/app/chat-c", "https://myaccount.google.com/"] });
+  const page = historyPage({ fresh: true, base: "/", links: [savedRoot + "/chat-b/", "u/1/app/chat-c", "/app/chat%2Dd", "https://myaccount.google.com/"] });
   await pageScript.runInNewContext(page.state);
   const api = page.state.gemination!;
   expect(await api.prepare()).toBe(true);
@@ -3072,6 +3113,30 @@ test.each(["push", "replace"] as const)("reads the reply when Gemini assigns the
   await api.finish();
   expect(page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length))))
     .toEqual([{ text: "new answer", conversation: { id: savedId, turns: 1 } }]);
+});
+
+// A chat the binding refused never becomes the request's reply chat, so the
+// request's picker change is not put back there.
+test("leaves the picker of a linked chat the user opens before the new chat's ID untouched", async () => {
+  const page = historyPage({ fresh: true, webModel: quick, links: [savedRoot + "/chat-b"] });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  expect(page.trace.choices).toEqual([quick.id]);
+  page.view.href = savedRoot + "/chat-b";
+  page.transcript.push(element("div", "answer from chat B"));
+  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
+// Control: the new chat Gemini assigned an ID still gets the account's mode
+// back when its reply does not complete in time.
+test("puts the account's mode back in the new chat when its reply times out after Gemini assigned its ID", async () => {
+  const page = historyPage({ fresh: true, webModel: quick, answers: [undefined] });
+  await expect(runPage(page.state)).rejects.toThrow("browser_timeout");
+  expect({ href: page.view.href, choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ href: savedRoot + "/" + savedId, choices: [quick.id, primary.id], frames: [restoredFrame(primary, null)], closed: ["tab-1 " + primary.id] });
 });
 
 // The displayed prompt is laid out as a browser shows it: block-level elements,
@@ -3888,8 +3953,9 @@ test.each([
 
 // The real page program handles the host's cancellation: a challenge Gemini
 // shows at its own address while the host waits to retry Send still reaches
-// the gateway as a refusal.
-test("reports Google's refusal when the client disconnects while the host waits for Send and Gemini shows a challenge", async () => {
+// the gateway as a refusal, also when the cancellation arrives after the
+// request's restoration deadline, as it does at the driver's own timeout.
+test.each([false, true])("reports Google's refusal when the client disconnects while the host waits for Send and Gemini shows a challenge (late %p)", async late => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-control-"));
   const waiting = Promise.withResolvers<void>();
   const signal = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { socket.end(); waiting.resolve(); }, data() {} } });
@@ -3916,11 +3982,17 @@ test("reports Google's refusal when the client disconnects while the host waits 
         return tab;
       };
       const context = createContext(page.state);
+      let driverDeadline;
       return async code => {
         const start = page.trace.frames.length;
         const text = value => [{ type: "text", text: value }];
-        // By the time the host cancels, Gemini shows its challenge in place of the composer.
-        if (code.includes("await globalThis.gemination?.cancel();")) for (const tab of tabs) tab.chat.challenge = true;
+        if (code.startsWith("const request = ")) driverDeadline = JSON.parse(code.split("\\n", 1)[0].slice("const request = ".length, -1)).driverDeadline;
+        if (code.includes("await globalThis.gemination?.cancel();")) {
+          // By the time the host cancels, Gemini shows its challenge in place of the composer.
+          for (const tab of tabs) tab.chat.challenge = true;
+          // A late cancellation arrives once the driver's own deadline has come.
+          if (${late}) page.advance(driverDeadline - page.elapsed());
+        }
         try {
           await new Script("(async () => {\\n" + code + "\\n})()").runInContext(context);
           const frames = page.trace.frames.slice(start);

@@ -156,17 +156,24 @@ function savedChatId(href) {
   return !url.search && !url.hash ? chatIdFromPath(url) : undefined;
 }
 
-function observeReplyAddress(chat, href, fromDocument) {
+// A fresh chat's ID is recorded only from proof: provenPath is the chat path
+// the sending document's binding committed for this request's turn. The tab
+// handle and any other read can only confirm or contradict a recorded ID, so a
+// chat whose first navigation the binding refused, or that the document moved
+// to afterwards, never becomes the request's reply chat. Restoration acts only
+// in a recorded chat.
+function observeReplyAddress(chat, href, fromDocument, provenPath) {
   checkAddress(href, false);
-  const id = chatIdFromPath(new URL(href));
+  const url = new URL(href);
+  const id = chatIdFromPath(url);
   const assigned = replyChatIds.get(chat);
   if (!id) {
     checkAddress(href, true);
     // The tab handle can still report the root after the DOM acquired an ID.
     if (fromDocument && assigned) throw new Error("conversation_mismatch");
-  } else if (assigned && id !== assigned) {
+  } else if (assigned ? id !== assigned : provenPath !== undefined && provenPath !== url.pathname) {
     throw new Error("conversation_mismatch");
-  } else {
+  } else if (!assigned && provenPath === url.pathname) {
     replyChatIds.set(chat, id);
   }
   return id;
@@ -337,7 +344,11 @@ function readMode(node, includeDocument) {
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
   const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label") };
+  // The chat path the document's binding proves for the request's turn, and
+  // whether it refused the chat the document shows.
+  const bound = page[Symbol.for("gemination.verifiedTurn")];
+  const refused = Boolean(bound?.chatChanged || bound?.movedAway);
+  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), chatPath: refused ? undefined : bound?.chatPath, refused };
 }
 
 // Opens the picker, reads the checked mode ID and the listed modes in menu
@@ -379,8 +390,16 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
     checkAddress(selected.href, freshRoot, requiredLocation);
     checkLabel(selected.account);
     location = expectedLocation ?? selected.href;
-    if (restoreTab && (replyChatIds.has(restoreTab) || chatIdFromPath(new URL(selected.href)))) {
-      location = { chatId: observeReplyAddress(restoreTab, selected.href, true) };
+    if (restoreTab) {
+      // A fresh chat's preferences are put back only in the chat the binding
+      // proved for this request's turn; any other chat is left untouched.
+      if (selected.refused) throw new Error("conversation_mismatch");
+      if (replyChatIds.has(restoreTab) || chatIdFromPath(new URL(selected.href))) {
+        observeReplyAddress(restoreTab, selected.href, true, selected.chatPath);
+        const chatId = replyChatIds.get(restoreTab);
+        if (!chatId) throw new Error("conversation_mismatch");
+        location = { chatId };
+      }
     }
     id = selected.id;
     if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
@@ -798,6 +817,9 @@ function inspectTurn(root, spec) {
   if (email?.toLowerCase() !== spec.email) return { ...identity, error: "account_mismatch" };
   const binding = Symbol.for("gemination.verifiedTurn");
   const bound = document[binding];
+  // The chat path this document's binding proves for the request's turn,
+  // unless it refused the chat the document shows.
+  if (bound?.sent && !bound.chatChanged && !bound.movedAway) identity.chatPath = bound.chatPath;
   // An unmounted bound editor returns the send to the host, which rechecks the
   // composer and the shared cooldown before another send.
   if (spec.action === "send" && !spec.legacy && root?.isConnected === false) return { ...identity, waitingForSend: true };
@@ -923,12 +945,23 @@ function inspectTurn(root, spec) {
       const path = location.pathname;
       const earlier = new Set(document.querySelectorAll("user-query"));
       const isNew = node => node && !earlier.has(node);
-      const chatId = pathname => pathname.match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{1,128})$/)?.[1];
+      // A link and a navigation name the same chat when their paths do after
+      // percent-decoding, with or without a trailing slash. A malformed escape
+      // names no chat.
+      const chatId = pathname => {
+        try {
+          return decodeURIComponent(pathname).match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{1,128})\/?$/)?.[1];
+        } catch {
+          return undefined;
+        }
+      };
       const linked = new Set();
       for (const anchor of document.querySelectorAll("a[href]")) {
         let id;
         try {
-          id = chatId(new URL(anchor.getAttribute("href"), location.href).pathname);
+          // An anchor resolves against its document's base URL, which a
+          // <base href> can change.
+          id = chatId(new URL(anchor.getAttribute("href"), anchor.baseURI).pathname);
         } catch {
           // A link that is not a URL names no chat.
         }
@@ -1027,7 +1060,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
   checkAddress(result.href, action === "history" || dispatch);
   checkLabel(result.label);
   if (result.error && action !== "send") throw new Error(result.error);
-  if (freshReply) observeReplyAddress(chat, result.href, true);
+  if (freshReply) observeReplyAddress(chat, result.href, true, result.chatPath);
   if (action !== "send") remainingTime(deadline);
   return result;
 }
@@ -1075,9 +1108,12 @@ async function cancelAndClose() {
   }
   // Every still-open tab the request owns. A challenge the client never saw,
   // for example one shown while the host waited for Send, still starts the
-  // network cooldown: the host reports a latched refusal after cancel.
+  // network cooldown: the host reports a latched refusal after cancel. The read
+  // uses cancel's own window, which a late cancellation still has after the
+  // request's restoration deadline. Restoration is bounded by the same
+  // absolute window, so this read never makes it run later.
   const chats = [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
-  const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
+  const deadline = Math.min(actionDeadline, Date.now() + finalReadBudget);
   await Promise.all(chats.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
   tab = stalled?.tab ?? tab;
   await putBack();
@@ -1135,8 +1171,10 @@ async function firstCompleted(chats) {
   }
   if (first === chats[0]) return first;
   // A visibility read that fails or does not arrive within its own short
-  // budget leaves the chat that completed, with its time to verify.
-  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(), Math.min(replyDeadline, Date.now() + finalReadBudget)).catch(() => false);
+  // budget, never more than half the time left before the reply deadline,
+  // leaves the chat that completed with at least as much time to verify.
+  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(),
+    Date.now() + Math.min(finalReadBudget, (replyDeadline - Date.now()) / 2)).catch(() => false);
   return tie ? chats[0] : first;
 }
 

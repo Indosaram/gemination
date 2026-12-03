@@ -354,30 +354,34 @@ setInterval(() => {}, 1000);
     );
 
     let out = "";
+    let exited = "";
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
     const deadline = Date.now() + 10_000;
+    let code: number;
     try {
       while (Date.now() < deadline) {
         const { value, done } = await reader.read();
         if (done) {
-          // The CLI should still be serving; if it exited, show why in the failure.
-          out += `\n[exited ${await proc.exited}] ${await new Response(proc.stderr).text()}`;
+          exited = `exit code ${await proc.exited}, stderr: ${await new Response(proc.stderr).text()}`;
           break;
         }
         if (value) out += decoder.decode(value, { stream: true });
         if (out.includes("Press Ctrl+C to stop.")) break;
       }
 
+      // The CLI keeps serving after it shifts the port; an early exit shows its code and stderr.
+      expect(exited).toBe("");
       expect(out).toContain(`포트 ${heldPort}이 이미 사용 중이어서`);
       expect(out).toMatch(/Gemini MCP URL:\s+http:\/\/127\.0\.0\.1:\d+\/mcp/);
       expect(out).not.toContain(`http://127.0.0.1:${heldPort}/mcp`);
     } finally {
       reader.releaseLock();
-      const code = await stopCliProcess(proc);
+      code = await stopCliProcess(proc);
       await new Promise<void>((r) => holder.close(() => r()));
-      expectCleanStopExitCode(code);
     }
+    // Checked after cleanup so a failure above is reported rather than replaced.
+    expectCleanStopExitCode(code);
   });
 
   test("gui subcommand serves ZCode-style Studio UI and shuts down cleanly", async () => {
