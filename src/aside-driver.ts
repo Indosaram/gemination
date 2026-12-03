@@ -46,7 +46,7 @@ const cleanupCode = `
   finally { if (globalThis.gemination?.googleSorry === true) console.log(${JSON.stringify(cooldownFrame)}); }`;
 const submitPrefix = "GEMINATION_SUBMIT/1 ";
 const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
-const pageReason = /^(?:account_unavailable|account_mismatch|ambiguous_response|expected_new_chat|empty_response|browser_timeout|google_sorry|google_sorry_cooldown|web_model_mismatch|conversation_mismatch)$/;
+const pageReason = /^(?:account_unavailable|account_mismatch|expected_new_chat|empty_response|browser_timeout|google_sorry|google_sorry_cooldown|web_model_mismatch|conversation_mismatch)$/;
 // Errors thrown outside submit arrive as Aside error results.
 const pageError = /^Error: Error: ([a-z_]+)(?:\n|$)/;
 

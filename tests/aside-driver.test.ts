@@ -25,24 +25,86 @@ type PageState = Record<string, unknown> & {
   gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
+type ChatTurn = { nodeType: 1; textContent?: string; matches(selector: string): boolean; querySelectorAll(selector: string): object[] };
+
+type ChatTurns = {
+  nodes: ChatTurn[];
+  binding: unknown;
+  challenge: boolean;
+  add(turn: ChatTurn): void;
+  ask(prompt: string): void;
+  answer(content: () => string | object): void;
+  select(selector: string, ownerDocument: object): object[] | undefined;
+  Observer: new () => object;
+};
+
+// The turns a tab's document shows in document order: Gemini adds the user
+// turn it sends, then its response. Observers the page starts see each turn
+// added later. The page's binding and any displayed challenge stay with the tab.
+function chatTurns(): ChatTurns {
+  const observers = new Set<{ records: { addedNodes: ChatTurn[] }[] }>();
+  const chat: ChatTurns = {
+    nodes: [],
+    binding: undefined,
+    challenge: false,
+    add(turn) {
+      chat.nodes.push(turn);
+      for (const observer of observers) observer.records.push({ addedNodes: [turn] });
+    },
+    ask(prompt: string) {
+      chat.add({ nodeType: 1, textContent: prompt, matches: selector => selector === "user-query", querySelectorAll: () => [] });
+    },
+    // content returns the response's text or its rendered Markdown root.
+    answer(content: () => string | object) {
+      const block = () => {
+        const value = content();
+        return typeof value === "string" ? { childNodes: [{ nodeType: 3, textContent: value }] } : value;
+      };
+      chat.add({ nodeType: 1, matches: selector => selector === "model-response",
+        querySelectorAll: selector => selector === "message-content .markdown" ? [block()] : [] });
+    },
+    select(selector: string, ownerDocument: object): object[] | undefined {
+      if (selector === "model-response") return chat.nodes.filter(turn => turn.matches(selector));
+      if (selector === "user-query, model-response") return chat.nodes;
+      if (!selector.includes("recaptcha")) return undefined;
+      return chat.challenge ? [{ ownerDocument, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
+    },
+    Observer: class {
+      records: { addedNodes: ChatTurn[] }[] = [];
+      observe() { observers.add(this); }
+      takeRecords() { return this.records.splice(0); }
+      disconnect() { observers.delete(this); this.records = []; }
+    },
+  };
+  return chat;
+}
+
 function evaluateInPage<T>(read: (input: never) => T, href: string, {
-  label = "Google Account: Example (" + email + ")", input, send, ready, responses, now = Date.now, document, globals,
+  label = "Google Account: Example (" + email + ")", input, send, ready, now = Date.now, document, globals, chat = chatTurns(),
 }: {
-  label?: string | null; input?: unknown; send?: () => void; ready?: () => boolean; responses?: () => number;
-  now?: () => number; document?: object; globals?: object;
+  label?: string | null; input?: unknown; send?: () => void; ready?: () => boolean;
+  now?: () => number; document?: object; globals?: object; chat?: ChatTurns;
 } = {}): T {
   const selector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
   const account = label === null ? null : { getAttribute: (name: string) => name === "aria-label" ? label : null };
+  const click = () => {
+    chat.ask((input as { prompt?: string } | undefined)?.prompt ?? "");
+    send?.();
+  };
   const page = {
+    get [Symbol.for("gemination.verifiedTurn")]() { return chat.binding; },
+    set [Symbol.for("gemination.verifiedTurn")](binding: unknown) { chat.binding = binding; },
     querySelector: (candidate: string) => candidate === selector ? account : null,
     querySelectorAll: (candidate: string): object[] => {
-      if (candidate === "model-response") return Array.from({ length: responses?.() ?? 0 }, () => ({}));
+      const turns = chat.select(candidate, page);
+      if (turns) return turns;
       if (!candidate.includes("send-button-container") || !send || ready?.() === false) return [];
-      return [{ ownerDocument: page, isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }], click: send }];
+      return [{ ownerDocument: page, isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }], click }];
     },
   };
   return new Script(`(${read.toString()})(input)`).runInNewContext({
-    ...globals, input, location: { href }, document: document ?? page, Date: { now }, getComputedStyle: () => ({ visibility: "visible" }),
+    Node: { TEXT_NODE: 3 }, MutationObserver: chat.Observer, ...globals,
+    input, location: { href }, document: document ?? page, Date: { now }, getComputedStyle: () => ({ visibility: "visible" }),
   });
 }
 
@@ -342,14 +404,17 @@ test("opens one chat tab at the account's chat root per request and moves no tab
     openTab: (url: string) => {
       opened.push(url);
       let sent = false;
+      const chat = chatTurns();
       return {
         url: () => url,
-        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sent = true; } }),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, chat, send: () => {
+          sent = true;
+          chat.answer(() => "answer");
+        } }),
         goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
-          nth: () => ({ evaluate: () => ({ href: url + "/c1", label: "Google Account: Example (" + email + ")", text: "answer" }) }),
+          count: () => Number(sent && selector === "model-response"),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
@@ -403,7 +468,8 @@ class FakeElement {
 
 const element = (tag: string, ...children: (FakeNode | string)[]) => new FakeElement(tag, {}, children);
 const codeBlock = (text: string) => element("code-block", element("pre", element("code", text)));
-// The page document as the reply renderer sees it: only the account link.
+const userTurn = (prompt: string) => new FakeElement("user-query", {}, [prompt]);
+// A document's account link.
 function fakeDocument(label: string) {
   return {
     querySelector: (selector: string) => selector.startsWith("a.mavatar-footer-left") ? new FakeElement("a", { "aria-label": label }, []) : null,
@@ -415,23 +481,23 @@ async function renderedReply(root: FakeElement): Promise<string> {
   const output: string[] = [];
   const browserState: PageState = {
     URL,
-    Node: { TEXT_NODE: 3 },
-    Element: FakeElement,
-    document: fakeDocument("Google Account: Example (" + email + ")"),
-    location: { href: "https://gemini.google.com/u/1/app/c1" },
     request: { email, prompt: "fixture" },
     console: { log: (line: string) => output.push(line) },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
       let sent = false;
+      const chat = chatTurns();
       return {
         url: () => url,
-        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sent = true; } }),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, chat, globals: { Element: FakeElement },
+          send: () => {
+            sent = true;
+            chat.answer(() => root);
+          } }),
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
-          nth: () => ({ evaluate: <T>(render: (node: FakeElement) => T) => render(root) }),
+          count: () => Number(sent && selector === "model-response"),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
@@ -492,23 +558,25 @@ test.each([
   const reply = element("p", "another account's reply");
   const browserState: PageState = {
     URL,
-    Node: { TEXT_NODE: 3 },
-    Element: FakeElement,
     request: { email, prompt: "fixture" },
     console: { log: (line: string) => output.push(line) },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
-    document: fakeDocument("Google Account: Example (" + label + ")"),
-    location: { href },
     openTab: (url: string) => {
       let sent = false;
+      const chat = chatTurns();
       return {
         url: () => url,
-        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sent = true; } }),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, sent ? href : url, {
+          input, chat, globals: { Element: FakeElement }, label: "Google Account: Example (" + (sent ? label : email) + ")",
+          send: () => {
+            sent = true;
+            chat.answer(() => element("div", reply));
+          },
+        }),
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
-          nth: () => ({ evaluate: <T>(render: (node: FakeElement) => T) => render(element("div", reply)) }),
+          count: () => Number(sent && selector === "model-response"),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
@@ -542,6 +610,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   let firstHref: string | undefined;
   let firstReplyHref: string | undefined;
   const opened: string[] = [];
+  const chats = new Map<string, ChatTurns>();
   const closed: string[] = [];
   const frames: string[] = [];
   const presses: string[] = [];
@@ -573,6 +642,8 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         return chatId || firstProgress() === "chat ID" ? address + "/c" + id : address;
       };
       const responseCount = () => Number(sent && (answer !== undefined || response || firstProgress() === "response element"));
+      const chat = chatTurns();
+      chats.set(id, chat);
       const send = () => {
         sent = true;
         presses.push(id);
@@ -589,8 +660,11 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
           } else if (input?.action === "progress" && replacementInspected && accountChangesDuringProgressCheck) {
             replacementAccountChanged = true;
           }
+          // Gemini shows its response after the user turn it sent.
+          if (responseCount() && !chat.select("model-response", chat)!.length) chat.answer(() => answer ?? "");
           const label = first ? undefined : replacementAccountChanged ? "Google Account (other@example.org)" : replacementOnOpen?.label;
-          return evaluateInPage(read, href(), { input, label, now: () => now, send, responses: responseCount, ready: () => {
+          const at = first && input?.action === "reply" ? firstReplyHref ?? href() : href();
+          return evaluateInPage(read, at, { input, label, now: () => now, send, chat, ready: () => {
             if (!first && progressWhilePreparingComposer) lateProgress = progressWhilePreparingComposer;
             now = Math.max(now, readyAt);
             return true;
@@ -605,8 +679,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             now += timeout + overrun;
             throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
           },
-          count: () => selector === "model-response" || selector.endsWith(".markdown") ? responseCount() : 0,
-          nth: () => ({ evaluate: () => ({ href: first ? firstReplyHref ?? href() : href(), label: "Google Account: Example (" + email + ")", text: answer }) }),
+          count: () => selector === "model-response" ? responseCount() : 0,
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({
@@ -623,6 +696,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   return { state, opened, closed, frames, presses, pressTimes, timeouts,
     startFirst: (progress: LateProgress) => { lateProgress = progress; },
     moveFirst: (href: string, replyHref?: string) => { firstHref = href; firstReplyHref = replyHref; },
+    challengeFirst: () => { chats.get("tab-1")!.challenge = true; },
   };
 }
 
@@ -681,6 +755,51 @@ test.each([
     opened: extraTab ? ["tab-1", "tab-2"] : ["tab-1"], closed: extraTab ? ["tab-2", "tab-1"] : ["tab-1"],
     presses: ["tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
   });
+});
+
+test.each(["chat ID", "response element"] as const)("reads a first reply with a %s that starts while the host rechecks the replacement's cooldown", async progress => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+  expect(await page.submit(false)).toBe(false);
+  expect(fixture.frames).toEqual(["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
+
+  // The original starts answering after the page hands the send to the host.
+  fixture.startFirst(progress);
+  expect(await page.submit(false)).toBe(false);
+  await page.finish();
+  expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1"], closed: ["tab-2", "tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
+  });
+});
+
+test.each(["at the resend decision", "while the replacement prepares", "while the host rechecks the replacement's cooldown"] as const)("stops every send when the stalled original chat shows a challenge %s", async stage => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  if (stage === "at the resend decision") {
+    fixture.challengeFirst();
+    await expect(page.finish()).rejects.toThrow(/^google_sorry$/);
+  } else {
+    await page.finish();
+    expect(fixture.frames).toEqual(["GEMINATION_RESEND/1"]);
+    if (stage === "while the replacement prepares") {
+      fixture.challengeFirst();
+      await expect(page.prepare()).rejects.toThrow(/^google_sorry$/);
+    } else {
+      expect(await page.prepare()).toBe(true);
+      expect(await page.submit(false)).toBe(false);
+      fixture.challengeFirst();
+      await expect(page.submit(false)).rejects.toThrow(/^google_sorry$/);
+    }
+  }
+  expect(page.googleSorry).toBe(true);
+  expect(fixture.presses).toEqual(["tab-1"]);
+  expect(fixture.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "))).toEqual([]);
 });
 
 test.each([
@@ -964,7 +1083,9 @@ function pickerPage({
         }
         return Number(sent && answer() !== undefined);
       };
+      const chat = chatTurns();
       const send = () => {
+        chat.ask("fixture");
         sent = true;
         trace.sends.push(checked);
         thinking.sent.push(thinking.selected[checked] ?? "");
@@ -1007,7 +1128,13 @@ function pickerPage({
           return null;
         },
         querySelectorAll(selector: string): object[] {
-          if (selector === "model-response") return Array.from({ length: responseCount() }, () => ({}));
+          // Gemini shows its response after the user turn it sent.
+          if ((selector === "model-response" || selector === "user-query, model-response") &&
+              responseCount() && !chat.select("model-response", pickerDocument)!.length) {
+            chat.answer(() => answer() ?? "");
+          }
+          const turns = chat.select(selector, pickerDocument);
+          if (turns) return turns;
           if (selector.includes("send-button-container")) {
             onComposerReady?.(id);
             return [{ ...geometry, ownerDocument: pickerDocument, click: send }];
@@ -1146,8 +1273,7 @@ function pickerPage({
               timedOut("waitFor");
             }
           },
-          count: () => selector === "model-response" || selector.endsWith(".markdown") ? responseCount() : 0,
-          nth: () => ({ evaluate: () => ({ href: pickerDocument.location.href, label: accountLabel(), text: answer() }) }),
+          count: () => selector === "model-response" ? responseCount() : 0,
           getAttribute: (_name: string, options?: { timeout: number }) => {
             if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
               delayPreparation("account label", options?.timeout);
@@ -1157,9 +1283,9 @@ function pickerPage({
         };
       };
       return {
-        id, url: () => visibleHref, locator, pickerDocument, send,
+        id, url: () => visibleHref, locator, pickerDocument, send, chat,
         evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, pickerDocument.location.href, {
-          input, document: pickerDocument, now: () => now,
+          input, document: pickerDocument, now: () => now, chat,
         }),
         getByRole: () => ({
           waitFor: () => {},
@@ -1221,6 +1347,7 @@ type HistoryFixture = {
   readonly onSavedLevelRead?: (view: HistoryState["view"]) => void;
   readonly failOpenedModeRead?: boolean;
   readonly answers?: readonly (string | undefined)[];
+  readonly afterFill?: PickerSelectionChange;
 };
 
 type HistoryState = {
@@ -1250,21 +1377,28 @@ function historyPage(options: HistoryFixture = {}) {
     continuation: options.fresh ? undefined : { id: savedId, turns: options.expectedTurns ?? 1, replyHash: options.hash ?? replyHash(quotedReply) },
   } };
   const oldResponse = () => element("div", element("blockquote", codeBlock(oldCall)));
-  // Each block keeps one response element. Its tab's observers see every block
-  // a transcript gains, as a document records added nodes.
+  // Each block keeps one response element. A user turn is its own element.
+  // Its tab's observers see every turn a transcript gains, as a document
+  // records added nodes.
   const responseNodes = new WeakMap<FakeElement, object>();
-  const responseNode = (block: FakeElement) => {
+  const turnNode = (block: FakeElement) => {
+    if (block.tag === "user-query") return block;
     let node = responseNodes.get(block);
-    if (!node) responseNodes.set(block, node = { matches: (selector: string) => selector === "model-response", querySelectorAll: () => [block], querySelector: () => ({}) });
+    if (!node) {
+      node = { nodeType: 1, matches: (selector: string) => selector === "model-response",
+        querySelectorAll: (selector: string) => selector === "message-content .markdown" ? [block] : [] };
+      responseNodes.set(block, node);
+    }
     return node;
   };
+  const responsesOf = (blocks: FakeElement[]) => blocks.filter(block => block.tag !== "user-query");
   const additions = new WeakMap<FakeElement[], Set<(node: object) => void>>();
   const observed = (blocks: FakeElement[]) => {
     const listeners = new Set<(node: object) => void>();
     const blocksWithObservers = new Proxy(blocks, { set(target, key, value) {
       const added = typeof key === "string" && /^\d+$/.test(key) && !target.includes(value);
       Reflect.set(target, key, value);
-      if (added) for (const listener of listeners) listener(responseNode(value));
+      if (added) for (const listener of listeners) listener(turnNode(value));
       return true;
     } });
     additions.set(blocksWithObservers, listeners);
@@ -1291,6 +1425,7 @@ function historyPage(options: HistoryFixture = {}) {
     const role = tab.getByRole();
     const send = () => {
       tab.send();
+      transcript.push(userTurn(view.prompt));
       if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
       if (view.answered) transcript.push(element("div", "new answer"));
     };
@@ -1313,7 +1448,8 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector.includes("recaptcha")) {
           return view.challenge ? [{ ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
         }
-        if (selector === "model-response") return transcript.map(responseNode);
+        if (selector === "model-response") return responsesOf(transcript).map(turnNode);
+        if (selector === "user-query, model-response") return transcript.map(turnNode);
         if (selector.includes("send-button-container")) {
           if (!view.sendEnabled && selector.includes(":enabled")) return [];
           return [{ ownerDocument: doc, isConnected: true, closest: () => null,
@@ -1337,9 +1473,12 @@ function historyPage(options: HistoryFixture = {}) {
     });
     return { ...tab,
       url: () => options.reportedHref ?? view.href,
-      evaluate<T>(read: (input: never) => T, input?: object) {
+      evaluate<T>(read: (input: never) => T, input?: { action?: string }) {
+        if (input?.action === "progress") { onProgress?.(); onProgress = undefined; }
+        if (input?.action === "reply") { onReply?.(); onReply = undefined; }
         const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc,
-          globals: { Node: { TEXT_NODE: 3 }, Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver } });
+          globals: { Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver } });
+        if (input?.action === "progress") { afterProgress?.(); afterProgress = undefined; }
         if (nextDocumentAccount) {
           view.email = nextDocumentAccount;
           nextDocumentAccount = undefined;
@@ -1349,21 +1488,14 @@ function historyPage(options: HistoryFixture = {}) {
         return snapshot;
       },
       locator(selector: string) {
-        if (selector === "body") return { evaluate(read: Parameters<typeof evaluate>[0], spec: { action: string }) {
-          if (spec.action === "progress") { onProgress?.(); onProgress = undefined; }
-          if (spec.action === "reply") { onReply?.(); onReply = undefined; }
-          const result = evaluate(read, spec);
-          if (spec.action === "progress") { afterProgress?.(); afterProgress = undefined; }
-          return result;
-        } };
         if (selector === "model-response") return {
-          count: () => transcript.length,
+          count: () => responsesOf(transcript).length,
           nth: (index: number) => ({ locator: () => ({ waitFor: ({ timeout }: { timeout: number }) => {
             historyWaits.push(timeout);
-            if (transcript[index]) return;
+            if (responsesOf(transcript)[index]) return;
             if (mountAt !== undefined && mountAt - page.elapsed() <= timeout) {
               page.advance(mountAt - page.elapsed());
-              while (transcript.length <= index) transcript.push(oldResponse());
+              while (responsesOf(transcript).length <= index) transcript.push(oldResponse());
               mountAt = undefined;
               return;
             }
@@ -1536,6 +1668,21 @@ type FixtureTab = {
   evaluate(read: unknown, input?: unknown): unknown;
   getByRole(...args: unknown[]): { evaluate(read: unknown, spec: unknown): unknown };
 };
+
+test.each([
+  { scenario: "selecting the requested mode", afterFill: undefined, choices: [quick.id] },
+  { scenario: "reselecting a mode changed during the fill", afterFill: { mode: carbon.id }, choices: [quick.id, quick.id] },
+])("restores a fresh chat's preference only in the chat it changed after $scenario", async ({ afterFill, choices }) => {
+  const page = historyPage({ fresh: true, webModel: quick, afterFill });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  expect(await api.prepare()).toBe(true);
+  // Before anything is sent, the tab opens another chat on this account.
+  page.view.href = savedRoot + "/another-chat";
+  await api.cancel();
+  expect({ choices: page.trace.choices, sends: page.trace.sends, closed: page.trace.closed })
+    .toEqual({ choices: [...choices], sends: [], closed: ["tab-1 " + quick.id] });
+});
 
 test("rereads the shared cooldown after the account read of a bound send", async () => {
   const page = historyPage({ fresh: true });
@@ -1738,14 +1885,15 @@ test.each(["before the visibility wait", "during Escape"] as const)("preserves a
   expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
 });
 
+// A complete reread of the same chat may use the request's reselection budget.
 test.each([
-  { stage: "after the checked row", change: "mode", error: "web_model_mismatch" },
-  { stage: "during Escape", change: "level", error: "web_model_mismatch" },
+  { stage: "after the checked row", change: "mode", reselected: true },
+  { stage: "during Escape", change: "level", reselected: true },
   { stage: "after the checked row", change: "account", error: "account_mismatch" },
   { stage: "during Escape", change: "chat", error: "conversation_mismatch" },
   { stage: "during Escape", change: "neither" },
   { stage: "during Escape", change: "persistent dismissal", error: "web_model_mismatch" },
-])("revalidates the picker closed $stage when the change is $change", async ({ stage, change, error }) => {
+])("revalidates the picker closed $stage when the change is $change", async ({ stage, change, error, reselected }) => {
   let dismissals = 0;
   let remaining = 0;
   function userClosesMenu(at: string) {
@@ -1776,10 +1924,10 @@ test.each([
     expect(page.trace.sends).toEqual([]);
   } else {
     expect(await api.submit(false)).toBe(false);
-    expect(page.trace.menuClicks - clicks).toBe(3);
+    if (!reselected) expect(page.trace.menuClicks - clicks).toBe(3);
     expect(await api.submit(false)).toBe(true);
     await api.finish();
-    expect(page.trace.sends).toEqual([quick.id]);
+    expect({ sends: page.trace.sends, sent: page.thinking.sent }).toEqual({ sends: [quick.id], sent: ["High"] });
   }
   expect(dismissals).toBe(change === "persistent dismissal" ? 2 : 1);
 });
@@ -2005,20 +2153,60 @@ test.each(["progress", "after progress", "final reply"] as const)("refuses anoth
   expect(page.trace.frames).toEqual([]);
 });
 
-test.each(["same document", "new document"] as const)("refuses another chat's first ID and reply when the fresh tab leaves the root before Gemini assigns one (%s)", async move => {
+test.each([
+  { scenario: "after Gemini starts the submitted response", started: true, move: "same document" },
+  { scenario: "after Gemini starts the submitted response", started: true, move: "new document" },
+  { scenario: "before Gemini adds the submitted response", started: false, move: "same document" },
+])("refuses another chat's first ID and reply when the fresh tab opens it $scenario ($move)", async ({ started, move }) => {
   const page = historyPage({ fresh: true });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   expect(page.view.href).toBe(savedRoot);
-  // Gemini starts the submitted turn while the tab still reports the root.
-  page.transcript.push(element("div", "submitted answer"));
+  // The tab still reports the root when another one-turn chat opens.
+  if (started) page.transcript.push(element("div", "submitted answer"));
   if (move === "new document") page.reloadDocument();
   page.view.href = savedRoot + "/another-chat";
-  page.transcript.splice(0, page.transcript.length, element("div", "another chat response"));
+  page.transcript.splice(0, page.transcript.length, userTurn("another prompt"), element("div", "another chat response"));
   await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
   expect(page.trace.sends).toHaveLength(1);
   expect(page.trace.frames).toEqual([]);
+});
+
+test("reads a plain request's reply only after its own user turn when another chat opens first", async () => {
+  const output: string[] = [];
+  const chat = chatTurns();
+  const root = "https://gemini.google.com/u/1/app";
+  let href = root;
+  let sent = false;
+  const label = "Google Account: Example (" + email + ")";
+  const state: PageState = {
+    URL,
+    request: { email, prompt: "fixture" },
+    console: { log: (line: string) => output.push(line) },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: () => ({
+      url: () => href,
+      evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, href, { input, chat, send: () => {
+        sent = true;
+        // Before Gemini shows the submitted turn, the tab opens another chat on this account.
+        href = root + "/another-chat";
+        chat.nodes.splice(0);
+        chat.ask("another prompt");
+        chat.answer(() => "another chat response");
+      } }),
+      locator: (selector: string) => ({
+        waitFor: () => {},
+        count: () => Number(sent && selector === "model-response"),
+        getAttribute: () => label,
+      }),
+      getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+    }),
+    closeTab: () => {},
+  };
+  await expect(runPage(state)).rejects.toThrow("conversation_mismatch");
+  expect({ sent, output }).toEqual({ sent: true, output: [] });
 });
 
 test("continues reading the same chat across query and fragment changes", async () => {
@@ -2302,6 +2490,31 @@ test.each([
   else await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
   expect({ sends: fixture.trace.sends, sent: fixture.thinking.sent, closed: fixture.trace.closed }).toEqual({
     sends: reselected ? [quick.id] : [], sent: reselected ? ["High"] : [], closed: ["tab-1 " + final],
+  });
+});
+
+test.each([
+  { scenario: "another mode", change: { mode: carbon.id }, reselected: true },
+  { scenario: "another thinking level", change: { thinking: "Medium" }, reselected: true },
+  { scenario: "a renamed mode", change: { label: "Quick Pro" }, reselected: false },
+])("rereads a dismissed post-fill picker and reselects $scenario only if it stays verifiable", async ({ change, reselected }) => {
+  let filled = false;
+  const fixture = pickerPage({
+    webModel: { ...quick, thinking: "High" }, checkedMode: quick, level: "High",
+    onFill() { filled = true; },
+    // The user changes the picker and closes it before the page dismisses it.
+    onCheckedModeRead() {
+      if (!filled) return;
+      filled = false;
+      fixture.changeSelection(change);
+      fixture.setPickerOpen(false);
+    },
+  });
+
+  if (reselected) await runPage(fixture.state);
+  else await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
+  expect({ sends: fixture.trace.sends, sent: fixture.thinking.sent }).toEqual({
+    sends: reselected ? [quick.id] : [], sent: reselected ? ["High"] : [],
   });
 });
 
@@ -2742,6 +2955,7 @@ test.each([
       const pickerModes = ${JSON.stringify(pickerModes)};
       const [primary, quick] = pickerModes;
       const quickLevels = ${JSON.stringify(quickLevels)};
+      const chatTurns = ${chatTurns.toString()};
       const evaluateInPage = ${evaluateInPage.toString()};
       const pickerPage = ${pickerPage.toString()};
       let cooldownOnModeRead = false;
@@ -2809,6 +3023,7 @@ test("exits with Google's refusal observed while restoring the picker after a re
       const pickerModes = ${JSON.stringify(pickerModes)};
       const [primary, quick] = pickerModes;
       const quickLevels = ${JSON.stringify(quickLevels)};
+      const chatTurns = ${chatTurns.toString()};
       const evaluateInPage = ${evaluateInPage.toString()};
       const pickerPage = ${pickerPage.toString()};
       // Google answers the restoration read with its unusual-traffic page.

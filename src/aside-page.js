@@ -319,7 +319,7 @@ async function readPicker(levelsOf = () => false, options = {}) {
     await verifyDispatchAccount(false, first.location, deadline);
     const second = await readPickerOnce(levelsOf, { deadline, expectedLocation: first.location });
     remainingTime(deadline);
-    if (second.picker) return { ...second.picker, reopened: true };
+    if (second.picker) return second.picker;
     throw new Error("web_model_mismatch");
   } catch (error) {
     // A locator may time out on its own before the request deadline.
@@ -464,8 +464,9 @@ async function clickPickerOption(option, target, { restoring, deadline, location
   if (!restoring) {
     if (!current.original) throw new Error("web_model_mismatch");
     if (current.clicked) {
-      if (target.level === undefined) restore = { ...restore, mode: { original: current.original, selected: target.mode } };
-      else restore = { ...restore, level: { mode: wanted.id, original: current.original, selected: target.level } };
+      // Cleanup before a send finds no chat ID, so it binds to this address.
+      if (target.level === undefined) restore = { ...restore, location: expectedLocation, mode: { original: current.original, selected: target.mode } };
+      else restore = { ...restore, location: expectedLocation, level: { mode: wanted.id, original: current.original, selected: target.level } };
     }
   }
   return current.clicked;
@@ -588,7 +589,7 @@ async function applyWebModel(initial, deadline) {
   let picker = initial;
   const options = { deadline, expectedLocation: savedHref };
   if (modelSelected && !isWantedModel(picker)) {
-    if (picker.reopened || reselections >= 3) throw new Error("web_model_mismatch");
+    if (reselections >= 3) throw new Error("web_model_mismatch");
     reselections++;
   }
   if (picker.id !== wanted.id) {
@@ -638,8 +639,9 @@ async function restorePreferences() {
   if (!cancelled) actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
   const restoreTab = !continuation && sentAt !== undefined ? tab : undefined;
   // Preferences belong to the account. Each action binds to the observed fresh
-  // chat, or to the saved chat's exact address for a continuation.
-  const options = { restoreTab, expectedLocation: savedHref };
+  // chat, to the saved chat's exact address for a continuation, or before any
+  // send to the address where the request changed the picker.
+  const options = { restoreTab, expectedLocation: savedHref ?? (restoreTab ? undefined : restore?.location) };
   try {
     for (const pending of [restore, savedPreference]) {
       if (!pending?.mode && !pending?.level) continue;
@@ -662,15 +664,15 @@ async function restorePreferences() {
   }
 }
 
-// Runs inside the tab. Legacy single blocks, history checks, and appended replies
-// all use precisely the same Markdown renderer.
+// Runs inside the tab. History checks and replies use precisely the same
+// Markdown renderer.
 function inspectTurn(root, spec) {
-  // A document-level call passes only its spec. A legacy request observes and
-  // dispatches through the document directly. A bound send uses the editor its
-  // history check stored, so it never waits for a locator to resolve.
+  // A document-level call passes only its spec. Progress and reply reads and a
+  // legacy request's dispatch act on the document. A bound send uses the editor
+  // its history check stored, so it never waits for a locator to resolve.
   if (typeof root?.email === "string") {
     spec = root;
-    root = spec.legacy ? undefined : document[Symbol.for("gemination.verifiedTurn")]?.editor;
+    root = spec.action === "send" && !spec.legacy ? document[Symbol.for("gemination.verifiedTurn")]?.editor : undefined;
   }
   // Recover fenced code as well as prose. Gemini renders fences as HTML and
   // drops their labels. The gateway runs only a column-0 fence carrying the
@@ -718,13 +720,13 @@ function inspectTurn(root, spec) {
   }
   const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   const identity = { href: location.href, label: account?.getAttribute("aria-label") };
-  if (!spec) return { ...identity, text: renderBlock(root) };
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
     Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
   // Google can show its challenge inside the Gemini document as well as on its
-  // /sorry/ page. Nothing is sent from a document that displays one.
-  if ((spec.action === "send" || spec.action === "ready") &&
+  // /sorry/ page. Nothing is sent from a document that displays one, and a
+  // challenge in a chat that has not answered stops any replacement as well.
+  if ((spec.action === "send" || spec.action === "ready" || spec.action === "progress") &&
       Array.from(document.querySelectorAll('iframe[src*="recaptcha"], #captcha-form, form[action*="sorry"]')).some(visible)) {
     return { ...identity, challenge: true };
   }
@@ -735,14 +737,28 @@ function inspectTurn(root, spec) {
   // An unmounted bound editor returns the send to the host, which rechecks the
   // composer and the shared cooldown before another send.
   if (spec.action === "send" && !spec.legacy && root?.isConnected === false) return { ...identity, waitingForSend: true };
-  if ((!spec.legacy && (root?.ownerDocument !== document || !root.isConnected || document.defaultView?.document !== document)) ||
+  const editorAction = spec.action !== "progress" && spec.action !== "reply";
+  if ((!spec.legacy && ((editorAction && (root?.ownerDocument !== document || !root.isConnected)) || document.defaultView?.document !== document)) ||
       (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
-  // The first response added after Send belongs to the submitted turn. A route
-  // change to another chat in the same document replaces it.
-  if (bound?.observer) bound.capture(bound.observer.takeRecords());
-  if (bound?.sent && responses[spec.turns] && responses[spec.turns] !== bound.reply) return { ...identity, error: "conversation_mismatch" };
+  // Gemini adds the user turn it sends, then its response. A response belongs
+  // to this request only if it directly follows a user turn that this document
+  // added after Send and that shows this prompt, and no later user turn exists.
+  if (bound?.sent) {
+    bound.capture(bound.observer.takeRecords());
+    const response = responses[spec.turns];
+    if (response) {
+      const order = Array.from(document.querySelectorAll("user-query, model-response"));
+      const at = order.indexOf(response);
+      const query = order[at - 1];
+      const squash = text => (text ?? "").replace(/\s+/g, "");
+      if (!bound.queries.has(query) || !squash(query.textContent).includes(squash(spec.prompt)) ||
+          order.slice(at + 1).some(node => node.matches("user-query"))) {
+        return { ...identity, error: "conversation_mismatch" };
+      }
+    }
+  }
   if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
   if (spec.action === "historyState") {
     const loading = document.readyState !== "complete" ||
@@ -751,7 +767,7 @@ function inspectTurn(root, spec) {
         Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
     return { ...identity, turns, loading };
   }
-  if (spec.legacy && turns) return { ...identity, error: "expected_new_chat" };
+  if (spec.legacy && turns && spec.action !== "reply") return { ...identity, error: "expected_new_chat" };
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
   const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
@@ -808,22 +824,21 @@ function inspectTurn(root, spec) {
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     if (buttons.length !== 1) return { ...identity, waitingForSend: true };
     if (spec.action === "ready") return identity;
-    if (bound) {
-      bound.sent = true;
-      // Observe before clicking so the submitted turn's response is the first one added.
-      bound.capture = records => {
-        for (const { addedNodes } of records) {
-          for (const node of addedNodes) {
-            const response = node.matches?.("model-response") ? node : node.querySelector?.("model-response");
-            if (!response || bound.reply) continue;
-            bound.reply = response;
-            bound.observer.disconnect();
-          }
+    // A legacy document is bound when it sends. Observe before clicking so the
+    // user turn Gemini adds for this prompt is recorded.
+    const sent = bound ?? (document[binding] = {});
+    sent.sent = true;
+    sent.queries = new WeakSet();
+    sent.capture = records => {
+      for (const { addedNodes } of records) {
+        for (const node of addedNodes) {
+          if (node.nodeType !== 1) continue;
+          for (const query of node.matches("user-query") ? [node] : node.querySelectorAll("user-query")) sent.queries.add(query);
         }
-      };
-      bound.observer = new MutationObserver(bound.capture);
-      bound.observer.observe(document, { childList: true, subtree: true });
-    }
+      }
+    };
+    sent.observer = new MutationObserver(sent.capture);
+    sent.observer.observe(document, { childList: true, subtree: true });
     buttons[0].click();
     return identity;
   }
@@ -832,23 +847,23 @@ function inspectTurn(root, spec) {
 
 async function inspectChat(action, deadline = replyDeadline, chat = tab) {
   const dispatch = action === "ready" || action === "send";
-  const legacy = !bindEditor && (dispatch || action === "progress");
+  const legacy = !bindEditor && (dispatch || action === "progress" || action === "reply");
   const freshReply = !continuation && (action === "progress" || action === "reply");
   const reportedHref = chat.url();
   if (freshReply) observeReplyAddress(chat, reportedHref, false);
   else if (dispatch) checkAddress(reportedHref, true);
   const spec = {
     action, legacy, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
-    replyHash: continuation?.replyHash, prompt: dispatch && bindEditor ? request.prompt : undefined, deadline,
+    replyHash: continuation?.replyHash, prompt: request.prompt, deadline,
     model: action === "send" ? wanted : undefined,
     sendButton: '[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])',
   };
   if (legacy && dispatch) spec.sendButton += ', button.send-button:enabled:not([aria-disabled="true"])';
   const result = await beforeDeadline(() => evaluateBeforeDeadline(() => {
-    // A send acts on its document at once; only earlier checks wait for the editor.
-    if (legacy || action === "send") return chat.evaluate(inspectTurn, spec);
-    const root = action === "reply" || action === "progress" ? chat.locator("body") : chat.getByRole("textbox", { name: /Gemini/i });
-    return root.evaluate(inspectTurn, spec);
+    // A send acts on its document at once, and progress and replies read the
+    // document. Only the editor's history checks wait for it to resolve.
+    if (legacy || action === "send" || action === "progress" || action === "reply") return chat.evaluate(inspectTurn, spec);
+    return chat.getByRole("textbox", { name: /Gemini/i }).evaluate(inspectTurn, spec);
   }, deadline), deadline, chat);
   if (result.challenge) {
     googleSorry = true;
@@ -1084,6 +1099,9 @@ globalThis.gemination = {
       }
       active();
       remainingTime(deadline);
+      // The original can start answering while the host rereads the cooldown.
+      // One document read of it, without a locator wait, precedes the send.
+      if (stalled && await resumeFirstChat(deadline)) return false;
     } catch (error) {
       return failSubmit(error, true);
     }
@@ -1168,31 +1186,13 @@ globalThis.gemination = {
       if (!continuation) observeReplyAddress(tab, tab.url(), false);
       await verifyAccount(false);
       active();
-      if (bindEditor) {
-        const result = await inspectChat("reply");
-        if (!result.text) throw new Error("empty_response");
-        const id = savedChatId(result.href);
-        const conversation = (continuation || canResume) && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
-        const resumable = continuation && conversation && !canResume ? false : undefined;
-        console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation, resumable }));
-        return;
-      }
-      const responses = tab.locator("model-response");
-      if (await responses.count() !== 1) throw new Error("ambiguous_response");
-      const answer = tab.locator("model-response message-content .markdown");
-      const blocks = await answer.count();
-      const parts = [];
-      for (let i = 0; i < blocks; i++) {
-        // Each block is read with the address and the account link of the same
-        // document, so a navigation after verifyAccount cannot hand over
-        // another account's reply.
-        const block = await evaluateBeforeDeadline(() => answer.nth(i).evaluate(inspectTurn), replyDeadline);
-        observeReplyAddress(tab, block.href, true);
-        checkLabel(block.label);
-        if (block.text) parts.push(block.text);
-      }
-      if (!parts.length) throw new Error("empty_response");
-      console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: parts.join("\n\n"), models }));
+      // The reply is read with the address, account and user turn of the same document.
+      const result = await inspectChat("reply");
+      if (!result.text) throw new Error("empty_response");
+      const id = savedChatId(result.href);
+      const conversation = (continuation || canResume) && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
+      const resumable = continuation && conversation && !canResume ? false : undefined;
+      console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation, resumable }));
     } catch (error) {
       failed = true;
       throw error;
