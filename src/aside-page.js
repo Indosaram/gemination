@@ -671,12 +671,15 @@ async function restorePreferences() {
   // chat, to the saved chat's exact address for a continuation, or before any
   // send to the address where the request changed the picker.
   const options = { restoreTab, expectedLocation: savedHref ?? (restoreTab ? undefined : restore?.location) };
+  // Set once a restoring click was attempted.
+  let restored = false;
   try {
     for (const pending of [restore, savedPreference]) {
       if (!pending?.mode && !pending?.level) continue;
       await verifyAccount(false);
       let picker = await readPicker(id => pending.level?.mode === id, options);
       if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
+        restored = true;
         await chooseLevel(pending.level.original, { location: picker.location, restoring: { mode: picker.id, level: pending.level } });
         if (!pending.mode) continue;
         await verifyAccount(!restoreTab && !continuation);
@@ -684,9 +687,19 @@ async function restorePreferences() {
       }
       if (pending.mode) {
         if (picker.id === pending.mode.selected) {
-          if (picker.id !== pending.mode.original) await chooseMode(pending.mode.original, { location: picker.location, restoring: { mode: picker.id } });
+          if (picker.id !== pending.mode.original) {
+            restored = true;
+            await chooseMode(pending.mode.original, { location: picker.location, restoring: { mode: picker.id } });
+          }
         } else if (pending.mode.applied || picker.id !== pending.mode.original) break;
       }
+    }
+    // Report the picker as restoration left it, read in this tab with the same
+    // address and account checks. The driver passes this frame over; the
+    // Aside session output keeps it as the record of the restored choice.
+    if (restored) {
+      const after = await readPicker(() => true, options);
+      console.log("GEMINATION_RESTORED/1 " + JSON.stringify({ mode: after.id, level: after.levels ? selectedLevel(after) ?? null : undefined }));
     }
   } catch {
     // The request's outcome stands if the picker or account is no longer available.
