@@ -938,6 +938,63 @@ console.log("written");`;
     }
   });
 
+  // File symbolic links need a privilege that Windows runners do not grant by default.
+  test.skipIf(process.platform === "win32")("git_inspect declines an index linked outside the approved folder", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "linked index checkout");
+    const external = join(base, "unapproved index repository");
+    mkdirSync(repo);
+    mkdirSync(external);
+    runFixtureGit(external, "init", "-q", "-b", "main");
+    writeFileSync(join(external, "external-only-name.txt"), "external\n");
+    runFixtureGit(external, "add", "external-only-name.txt");
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "approved fixture");
+    rmSync(join(repo, ".git", "index"));
+    symlinkSync(join(external, ".git", "index"), join(repo, ".git", "index"), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      const inspected = await client.callTool({ name: "git_inspect", arguments: { action: "status" } });
+      expect(inspected.isError).toBe(true);
+      expect(JSON.stringify(inspected.content)).not.toContain("external-only-name");
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect does not run filter commands defined in repository config", async () => {
+    const repo = realpathSync(workspaceDir);
+    const markers = mkdtempSync(join(tmpdir(), "gemination-filter-marker-"));
+    // Git runs filters through its POSIX shell, which takes forward slashes on Windows too.
+    const marker = join(markers, "ran").replaceAll("\\", "/");
+    try {
+      runFixtureGit(repo, "init", "-q", "-b", "main");
+      writeFileSync(join(repo, ".gitattributes"), "* filter=fixture\n");
+      writeFileSync(join(repo, "sample.txt"), "before\n");
+      runFixtureGit(repo, "add", ".gitattributes", "sample.txt");
+      runFixtureGit(repo, "commit", "-qm", "filter fixture");
+      runFixtureGit(repo, "config", "filter.fixture.clean", `sh -c 'echo clean >> "${marker}"; cat'`);
+      runFixtureGit(repo, "config", "filter.fixture.process", `sh -c 'echo process >> "${marker}"; exit 1'`);
+      writeFileSync(join(repo, "sample.txt"), "after change\n");
+
+      const { client, close } = await connectTestClient({ roots: [repo], allowShell: false, allowWrite: false });
+      try {
+        const inspect = async (action: string) =>
+          parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action } }));
+        expect(await inspect("status")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("sample.txt") });
+        expect(await inspect("diff")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("+after change") });
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await close();
+      }
+    } finally {
+      rmSync(markers, { recursive: true, force: true });
+    }
+  });
+
   test.skipIf(process.platform === "win32")("git_inspect declines ambiguous newline-delimited repository paths", async () => {
     // Discovery reports paths relative to the folder, so the newline must be in a reported path.
     const repo = join(realpathSync(workspaceDir), "newline metadata checkout");
@@ -1072,6 +1129,32 @@ console.log("written");`;
         arguments: { path: ".git/hooks./pre-commit", content: "#!/bin/sh\necho pwn\n" },
       });
       expect(gitTrailingDotWrite.isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("blocks planted Git redirects and bare repository layouts when --no-shell", async () => {
+    const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
+    const refused = async (path: string) =>
+      (await client.callTool({ name: "write_file", arguments: { path, content: "fixture\n" } })).isError === true;
+    try {
+      // Write order matters: a layout is refused at the write that would make Git accept it.
+      expect({
+        commondir: await refused(".git/commondir"),
+        infoAttributes: await refused(".git/info/attributes"),
+        gitfile: await refused("nested checkout/.git"),
+        bareObjects: await refused("planted/objects/info/packs"),
+        bareRefs: await refused("planted/refs/heads/main"),
+        bareHead: await refused("planted/HEAD"),
+        bareConfigWithoutHead: await refused("planted/config"),
+        redirectFirst: await refused("redirected/commondir"),
+        redirectHead: await refused("redirected/HEAD"),
+        ordinaryConfig: await refused("notes/config"),
+      }).toEqual({
+        commondir: true, infoAttributes: true, gitfile: true, bareObjects: false, bareRefs: false, bareHead: true,
+        bareConfigWithoutHead: false, redirectFirst: false, redirectHead: true, ordinaryConfig: false,
+      });
     } finally {
       await close();
     }

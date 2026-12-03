@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
 import type { GeminationConfig } from "./types.ts";
@@ -99,7 +99,7 @@ export async function openApprovedGitRepository(
   // Discovery emits newline-delimited paths. Keep the paths verbatim and reject an ambiguous frame.
   const discovery = await run([
     gitBin, ...SAFE_GIT_ARGS, "rev-parse", "--path-format=relative",
-    "--show-toplevel", "--git-dir", "--git-common-dir", "--git-path", "objects",
+    "--show-toplevel", "--git-dir", "--git-common-dir", "--git-path", "objects", "--git-path", "index",
   ], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
   if (discovery.timedOut || discovery.stdoutTruncated) {
     throw new SecurityError("Git repository discovery did not complete");
@@ -107,8 +107,8 @@ export async function openApprovedGitRepository(
   if (discovery.exitCode !== 0) return null;
 
   const lines = discovery.stdout.split(process.platform === "win32" ? /\r?\n/ : "\n");
-  const [worktreePath, gitPath, commonPath, objectsPath, terminator] = lines;
-  if (lines.length !== 5 || terminator !== "" || discovery.stderr) {
+  const [worktreePath, gitPath, commonPath, objectsPath, indexPath, terminator] = lines;
+  if (lines.length !== 6 || terminator !== "" || discovery.stderr) {
     throw new SecurityError("Git returned ambiguous repository discovery output");
   }
   const worktree = canonicalGitDirectory(cwd, worktreePath);
@@ -118,9 +118,15 @@ export async function openApprovedGitRepository(
   if (!isPathInside(cwd, worktree)) {
     throw new SecurityError("Git discovered a worktree that does not contain the requested directory");
   }
+  // Git opens the index separately from these directories. It must be the worktree's own
+  // index, and later commands read only that file.
+  if (basename(indexPath) !== "index" || canonicalGitDirectory(cwd, dirname(indexPath)) !== gitDir) {
+    throw new SecurityError("Git reported an index outside the repository directory");
+  }
+  const index = join(gitDir, "index");
 
   const directories = new Set([cwd, worktree, gitDir, commonDir, objects]);
-  const verifyDirectories = (): string[] => {
+  const verifyRepository = (): string[] => {
     const deniedPaths = getSensitiveDeniedPaths(options.configDir);
     const policy = { roots: options.config.roots, deniedPaths };
     try {
@@ -134,6 +140,10 @@ export async function openApprovedGitRepository(
       if (alternates && (!alternates.isFile() || alternates.size > 0)) {
         throw new SecurityError("Git alternate object storage cannot be verified");
       }
+      const indexFile = lstatSync(index, { throwIfNoEntry: false });
+      if (indexFile && !indexFile.isFile()) {
+        throw new SecurityError("Git index cannot be verified");
+      }
     } catch (err) {
       if (err instanceof Error) throw new SecurityError("Git repository paths must be available and within approved, unprotected workspace folders");
       throw err;
@@ -141,20 +151,48 @@ export async function openApprovedGitRepository(
     return deniedPaths;
   };
 
-  verifyDirectories();
+  verifyRepository();
   const worktreeDepth = worktree.split(sep).filter(Boolean).length;
   const exclude = CASE_INSENSITIVE_PATHS ? ":(top,exclude,literal,icase)" : ":(top,exclude,literal)";
   // Pin subsequent commands to the approved paths returned by discovery.
-  const repoEnv = { ...env, GIT_COMMON_DIR: commonDir, GIT_OBJECT_DIRECTORY: objects };
+  const repoEnv = { ...env, GIT_COMMON_DIR: commonDir, GIT_OBJECT_DIRECTORY: objects, GIT_INDEX_FILE: index };
+  const repoGit = [gitBin, ...SAFE_GIT_ARGS, `--git-dir=${gitDir}`, `--work-tree=${worktree}`];
+  // Filter drivers run commands from config while status and diff read the worktree. Neutralize
+  // every driver that repository-scoped config (local, worktree and the files they include)
+  // defines; the owner's global and system drivers, such as Git LFS, stay in effect.
+  const neutralizeRepositoryFilters = async (): Promise<Record<string, string>> => {
+    const listed = await run([
+      ...repoGit, "config", "-z", "--show-scope", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$",
+    ], cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+    if (listed.timedOut || listed.stdoutTruncated || (listed.exitCode !== 0 && listed.exitCode !== 1)) {
+      throw new SecurityError("Git filter configuration could not be read");
+    }
+    // Each entry is `scope NUL key LF value NUL`; a key holds no line feed.
+    const fields = listed.stdout.split("\0");
+    const drivers = new Set<string>();
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const [scope, entry = ""] = [fields[i], fields[i + 1]];
+      if (scope !== "local" && scope !== "worktree") continue;
+      const key = entry.split("\n", 1)[0] ?? "";
+      drivers.add(key.slice("filter.".length, key.lastIndexOf(".")));
+    }
+    // Separate key and value variables keep driver names that contain `=` intact.
+    const settings = [["clean", ""], ["smudge", ""], ["process", ""], ["required", "false"]] as const;
+    const overrides = [...drivers].flatMap((driver) => settings.map(([name, value]) => [`filter.${driver}.${name}`, value] as const));
+    return Object.fromEntries([
+      ["GIT_CONFIG_COUNT", String(overrides.length)],
+      ...overrides.flatMap(([key, value], position) => [[`GIT_CONFIG_KEY_${position}`, key], [`GIT_CONFIG_VALUE_${position}`, value]] as const),
+    ]);
+  };
   return {
     async read(request) {
-      const exclusions = verifyDirectories()
+      const exclusions = verifyRepository()
         .filter((path) => isPathInside(path, worktree, process.platform, CASE_INSENSITIVE_PATHS))
         .map((path) => `${exclude}${path.split(sep).filter(Boolean).slice(worktreeDepth).join("/")}`);
-      const result = await run([
-        gitBin, ...SAFE_GIT_ARGS, `--git-dir=${gitDir}`, `--work-tree=${worktree}`, ...gitArgs(request, exclusions),
-      ], cwd, repoEnv, options.timeoutMs, options.config.maxOutputBytes);
-      verifyDirectories();
+      const filterEnv = await neutralizeRepositoryFilters();
+      const result = await run([...repoGit, ...gitArgs(request, exclusions)],
+        cwd, { ...repoEnv, ...filterEnv }, options.timeoutMs, options.config.maxOutputBytes);
+      verifyRepository();
       const succeeded = result.exitCode === 0 && !result.timedOut;
       return {
         exitCode: result.timedOut ? 1 : result.exitCode,

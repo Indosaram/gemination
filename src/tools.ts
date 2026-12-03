@@ -55,29 +55,28 @@ function normalizeGitSegment(seg: string): string {
   return seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase();
 }
 
-export function isProtectedGitMetadataPath(absPath: string): boolean {
-  const rawParts = absPath.split(/[/\\]+/).filter(Boolean);
-  const parts = rawParts.map(normalizeGitSegment);
-  for (let i = 0; i < parts.length; i += 1) {
-    if (parts[i] !== ".git") continue;
-    // Block NTFS ADS syntax anywhere under .git
-    for (let j = i + 1; j < rawParts.length; j += 1) {
-      if (rawParts[j]!.includes(":")) return true;
-    }
-    const next = parts[i + 1];
-    if (next === "config" || next?.startsWith("config.") || next === "hooks") {
-      return true;
-    }
-    if (next === "modules") {
-      for (let j = i + 2; j < parts.length; j += 1) {
-        const sub = parts[j];
-        if (sub === "config" || sub?.startsWith("config.") || sub === "hooks") {
-          return true;
-        }
-      }
-    }
+// Git accepts a directory as a repository when it has HEAD with objects and refs, or a
+// commondir redirect, and then reads that directory's config and hooks (setup.c
+// is_git_directory). Count the entry this write would create.
+function landsInGitDirectory(target: string): boolean {
+  for (let dir = dirname(target); dir !== dirname(dir); dir = dirname(dir)) {
+    const has = (entry: string) => {
+      const path = join(dir, entry);
+      return isPathInside(target, path, process.platform, CASE_INSENSITIVE_FS) || existsSync(path);
+    };
+    if (has("HEAD") && ((has("objects") && has("refs")) || has("commondir"))) return true;
   }
   return false;
+}
+
+// Without a shell, a client must not plant anything Git would read as repository metadata:
+// files inside or named `.git` (including commondir and gitfile redirects, and the Windows
+// 8.3 alias such as `GIT~1`), and anything inside a directory that is or would become a Git
+// directory, such as a bare layout.
+export function isProtectedGitMetadataPath(absPath: string): boolean {
+  const parts = absPath.split(/[/\\]+/).filter(Boolean).map(normalizeGitSegment);
+  return parts.some((part) => part === ".git" || (process.platform === "win32" && /^git~\d+$/.test(part)))
+    || landsInGitDirectory(absPath);
 }
 
 const readOnlyAnn = {
@@ -638,7 +637,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           });
           if (!ctx.config.allowShell && isProtectedGitMetadataPath(target)) {
             throw new SecurityError(
-              "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
+              "Modifying Git repository metadata is blocked when shell execution is disabled (--no-shell)",
             );
           }
           const payload = Buffer.from(content, "utf8");
@@ -696,7 +695,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           });
           if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
             throw new SecurityError(
-              "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
+              "Modifying Git repository metadata is blocked when shell execution is disabled (--no-shell)",
             );
           }
           const st = statSync(safePath);
