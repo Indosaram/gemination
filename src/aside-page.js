@@ -46,6 +46,9 @@ let actionDeadline = replyDeadline;
 const resendDecisionDelay = Math.max(40_000, request.minSendIntervalMs ?? 0);
 const resendDecisionMargin = 45_000;
 const resendSendMargin = 30_000;
+// The replacement's last read of the original chat before Send. A slower read
+// returns to the host, which rereads the shared cooldown before trying again.
+const finalReadBudget = 1_000;
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
 const matches = (await googleAccounts.list()).filter(
   account => account.email.trim().toLowerCase() === request.email,
@@ -175,12 +178,24 @@ async function verifyAccount(freshChat, expectedHref = savedHref) {
   checkLabel(label);
 }
 
-// Read the active document and account without waiting for a locator.
+// Google can show its challenge inside the Gemini document as well as on its
+// /sorry/ page. Nothing is sent from, or recovered past, a document showing one.
+const challengeSelector = 'iframe[src*="recaptcha"], #captcha-form, form[action*="sorry"]';
+
+// Read the active document, its account and any visible challenge without
+// waiting for a locator.
 async function verifyDispatchAccount(freshChat = true, expectedLocation = savedHref, deadline = actionDeadline) {
-  const current = await beforeDeadline(() => evaluateBeforeDeadline(() => tab.evaluate(() => {
+  const current = await beforeDeadline(() => evaluateBeforeDeadline(() => tab.evaluate(selector => {
     const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-    return { href: location.href, label: account?.getAttribute("aria-label") };
-  }), deadline), deadline);
+    const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
+      !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+      Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    return { href: location.href, label: account?.getAttribute("aria-label"), challenge };
+  }, challengeSelector), deadline), deadline);
+  if (current.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
   checkAddress(current.href, freshChat, expectedLocation);
   checkLabel(current.label);
   remainingTime(deadline);
@@ -718,16 +733,25 @@ function inspectTurn(root, spec) {
       .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(\x60{3}|~{3})/, "$1\\$2"))
       .join("\n").replaceAll(own, "");
   }
+  // Gemini labels each turn for screen readers ("You said") in an element
+  // clipped to one pixel, and a turn's controls carry icon text. Only the text
+  // a user turn displays is compared with the prompt.
+  function shownText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+    if (node.nodeType !== 1 || node.matches('button,script,style,mat-icon,[aria-hidden="true"]')) return "";
+    const boxes = Array.from(node.getClientRects());
+    if (boxes.length && boxes.every(box => box.width <= 1 && box.height <= 1)) return "";
+    return Array.from(node.childNodes, shownText).join("");
+  }
   const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   const identity = { href: location.href, label: account?.getAttribute("aria-label") };
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
     Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
-  // Google can show its challenge inside the Gemini document as well as on its
-  // /sorry/ page. Nothing is sent from a document that displays one, and a
-  // challenge in a chat that has not answered stops any replacement as well.
+  // A challenge in a document that sends, or in a chat that has not answered,
+  // stops every send, including a replacement.
   if ((spec.action === "send" || spec.action === "ready" || spec.action === "progress") &&
-      Array.from(document.querySelectorAll('iframe[src*="recaptcha"], #captcha-form, form[action*="sorry"]')).some(visible)) {
+      Array.from(document.querySelectorAll(spec.challengeSelector)).some(visible)) {
     return { ...identity, challenge: true };
   }
   const email = identity.label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
@@ -742,18 +766,19 @@ function inspectTurn(root, spec) {
       (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
-  // Gemini adds the user turn it sends, then its response. A response belongs
-  // to this request only if it directly follows a user turn that this document
-  // added after Send and that shows this prompt, and no later user turn exists.
+  // Gemini adds the user turn it sends, then its response. The first user turn
+  // this document mounts after Send is this request's turn. A response belongs
+  // to this request only if it directly follows that same element, the element
+  // shows exactly this prompt, and no later user turn exists. Another chat or a
+  // remounted turn replaces the element, which leaves the reply unproven.
   if (bound?.sent) {
-    bound.capture(bound.observer.takeRecords());
+    if (!bound.query) bound.capture(bound.observer.takeRecords());
     const response = responses[spec.turns];
     if (response) {
       const order = Array.from(document.querySelectorAll("user-query, model-response"));
       const at = order.indexOf(response);
-      const query = order[at - 1];
       const squash = text => (text ?? "").replace(/\s+/g, "");
-      if (!bound.queries.has(query) || !squash(query.textContent).includes(squash(spec.prompt)) ||
+      if (!bound.query || order[at - 1] !== bound.query || squash(shownText(bound.query)) !== squash(spec.prompt) ||
           order.slice(at + 1).some(node => node.matches("user-query"))) {
         return { ...identity, error: "conversation_mismatch" };
       }
@@ -825,15 +850,17 @@ function inspectTurn(root, spec) {
     if (buttons.length !== 1) return { ...identity, waitingForSend: true };
     if (spec.action === "ready") return identity;
     // A legacy document is bound when it sends. Observe before clicking so the
-    // user turn Gemini adds for this prompt is recorded.
+    // first user turn mounted afterwards is recorded.
     const sent = bound ?? (document[binding] = {});
     sent.sent = true;
-    sent.queries = new WeakSet();
     sent.capture = records => {
       for (const { addedNodes } of records) {
         for (const node of addedNodes) {
-          if (node.nodeType !== 1) continue;
-          for (const query of node.matches("user-query") ? [node] : node.querySelectorAll("user-query")) sent.queries.add(query);
+          if (sent.query || node.nodeType !== 1) continue;
+          const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
+          if (!query) continue;
+          sent.query = query;
+          sent.observer.disconnect();
         }
       }
     };
@@ -854,7 +881,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab) {
   else if (dispatch) checkAddress(reportedHref, true);
   const spec = {
     action, legacy, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
-    replyHash: continuation?.replyHash, prompt: request.prompt, deadline,
+    replyHash: continuation?.replyHash, prompt: request.prompt, deadline, challengeSelector,
     model: action === "send" ? wanted : undefined,
     sendButton: '[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])',
   };
@@ -924,11 +951,13 @@ async function cancelAndClose() {
   await Promise.allSettled(chats.map(closeOwned));
 }
 
-async function resumeFirstChat(deadline = replyDeadline) {
+// A replacement that has already sent may show its own chat ID.
+async function resumeFirstChat(deadline = replyDeadline, replacementSent = false) {
   if (sentAt === undefined || !(await chatStarted(stalled?.tab ?? tab, deadline))) return false;
   if (!stalled) return true;
-  checkAddress(tab.url(), true);
-  await verifyDispatchAccount(true, savedHref, deadline);
+  // The replacement's document is read, with any challenge it shows, before it closes.
+  checkAddress(tab.url(), !replacementSent);
+  await verifyDispatchAccount(!replacementSent, savedHref, deadline);
   active();
   const replacement = tab;
   ({ tab, models, canResume } = stalled);
@@ -1100,8 +1129,16 @@ globalThis.gemination = {
       active();
       remainingTime(deadline);
       // The original can start answering while the host rereads the cooldown.
-      // One document read of it, without a locator wait, precedes the send.
-      if (stalled && await resumeFirstChat(deadline)) return false;
+      // One bounded document read of it precedes the send. A read that does
+      // not arrive in time returns to the host, which rereads the cooldown.
+      if (stalled) {
+        try {
+          if (await resumeFirstChat(Math.min(deadline, Date.now() + finalReadBudget))) return false;
+        } catch (error) {
+          if (error?.message !== "browser_timeout" || Date.now() >= deadline) throw error;
+          return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
+        }
+      }
     } catch (error) {
       return failSubmit(error, true);
     }
@@ -1147,8 +1184,12 @@ globalThis.gemination = {
       active();
       if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
       if (stalled) {
-        await closeOwned(stalled.tab);
-        stalled = undefined;
+        // The original can start after the page's last read of it and before
+        // the replacement's click. Its reply is then read instead of discarded.
+        if (!(await resumeFirstChat(replyDeadline, true))) {
+          await closeOwned(stalled.tab);
+          stalled = undefined;
+        }
       }
       if (wanted && readyTab === tab) {
         readyTab = undefined;

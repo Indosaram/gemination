@@ -25,7 +25,10 @@ type PageState = Record<string, unknown> & {
   gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
-type ChatTurn = { nodeType: 1; textContent?: string; matches(selector: string): boolean; querySelectorAll(selector: string): object[] };
+type ChatTurn = {
+  nodeType: 1; childNodes?: { nodeType: 3; textContent: string }[];
+  matches(selector: string): boolean; querySelectorAll(selector: string): object[]; getClientRects?(): { width: number; height: number }[];
+};
 
 type ChatTurns = {
   nodes: ChatTurn[];
@@ -51,8 +54,10 @@ function chatTurns(): ChatTurns {
       chat.nodes.push(turn);
       for (const observer of observers) observer.records.push({ addedNodes: [turn] });
     },
+    // Self-contained: driver-process tests serialize this fixture into the mock Aside.
     ask(prompt: string) {
-      chat.add({ nodeType: 1, textContent: prompt, matches: selector => selector === "user-query", querySelectorAll: () => [] });
+      chat.add({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: prompt }], matches: selector => selector === "user-query",
+        querySelectorAll: () => [], getClientRects: () => [{ width: 120, height: 20 }] });
     },
     // content returns the response's text or its rendered Markdown root.
     answer(content: () => string | object) {
@@ -464,11 +469,22 @@ class FakeElement {
     }
     return null;
   }
+  // Angular CDK's visually hidden class clips an element to one pixel.
+  getClientRects(): { width: number; height: number }[] {
+    return [this.classList.includes("cdk-visually-hidden") ? { width: 1, height: 1 } : { width: 120, height: 20 }];
+  }
 }
 
 const element = (tag: string, ...children: (FakeNode | string)[]) => new FakeElement(tag, {}, children);
 const codeBlock = (text: string) => element("code-block", element("pre", element("code", text)));
 const userTurn = (prompt: string) => new FakeElement("user-query", {}, [prompt]);
+// Gemini's user turn as rendered: a screen-reader label clipped to one pixel,
+// an edit control whose icon is text, then the prompt.
+const labelledTurn = (prompt: string) => new FakeElement("user-query", {}, [
+  new FakeElement("span", { class: "cdk-visually-hidden" }, ["You said "]),
+  element("button", element("mat-icon", "edit")),
+  new FakeElement("div", { class: "query-text" }, [element("p", prompt)]),
+]);
 // A document's account link.
 function fakeDocument(label: string) {
   return {
@@ -609,6 +625,8 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   let replacementAccountChanged = false;
   let firstHref: string | undefined;
   let firstReplyHref: string | undefined;
+  let progressOnSend: LateProgress | undefined;
+  let stalledRead: (() => void) | undefined;
   const opened: string[] = [];
   const chats = new Map<string, ChatTurns>();
   const closed: string[] = [];
@@ -657,8 +675,15 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
           if (!first) {
             replacementInspected = true;
             if (progressOnDispatch) lateProgress = progressOnDispatch;
+            if (input?.action === "send" && progressOnSend) lateProgress = progressOnSend;
           } else if (input?.action === "progress" && replacementInspected && accountChangesDuringProgressCheck) {
             replacementAccountChanged = true;
+          }
+          if (first && input?.action === "progress" && stalledRead) {
+            // The original document's snapshot does not arrive.
+            stalledRead();
+            stalledRead = undefined;
+            return new Promise<T>(() => {});
           }
           // Gemini shows its response after the user turn it sent.
           if (responseCount() && !chat.select("model-response", chat)!.length) chat.answer(() => answer ?? "");
@@ -697,6 +722,10 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
     startFirst: (progress: LateProgress) => { lateProgress = progress; },
     moveFirst: (href: string, replyHref?: string) => { firstHref = href; firstReplyHref = replyHref; },
     challengeFirst: () => { chats.get("tab-1")!.challenge = true; },
+    challengeReplacement: () => { chats.get("tab-2")!.challenge = true; },
+    // The original starts answering after the page's last read of it, as the replacement clicks Send.
+    startFirstOnSend: (progress: LateProgress) => { progressOnSend = progress; },
+    stallNextFirstRead: (onRead: () => void) => { stalledRead = onRead; },
   };
 }
 
@@ -774,6 +803,59 @@ test.each(["chat ID", "response element"] as const)("reads a first reply with a 
   expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
     presses: ["tab-1"], closed: ["tab-2", "tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
   });
+});
+
+test.each(["chat ID", "response element"] as const)("recovers a first reply with a %s that starts after the page's last read of it as the replacement sends", async progress => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  fixture.startFirstOnSend(progress);
+  await submitPage(fixture.state);
+  await page.finish();
+  expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-2", "tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
+  });
+});
+
+test("returns the send to the host when the final read of the original chat does not arrive", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+  expect(await page.submit(false)).toBe(false);
+  // Another gateway records a cooldown while the original's snapshot is outstanding.
+  let cooldown = false;
+  fixture.stallNextFirstRead(() => { cooldown = true; });
+  expect(await page.submit(false)).toBe(false);
+  expect(fixture.frames).toEqual(["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
+  await expect(page.submit(cooldown)).rejects.toThrow("google_sorry_cooldown");
+  expect(fixture.presses).toEqual(["tab-1"]);
+});
+
+test.each(["while the host rechecks the replacement's cooldown", "after the replacement sends"] as const)("stops with Google's refusal when the replacement shows a challenge as the original reply is recovered %s", async stage => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  if (stage === "after the replacement sends") {
+    fixture.startFirstOnSend("response element");
+    await submitPage(fixture.state);
+    fixture.challengeReplacement();
+    await expect(page.finish()).rejects.toThrow(/^google_sorry$/);
+  } else {
+    expect(await page.prepare()).toBe(true);
+    expect(await page.submit(false)).toBe(false);
+    fixture.startFirst("response element");
+    fixture.challengeReplacement();
+    await expect(page.submit(false)).rejects.toThrow(/^google_sorry$/);
+  }
+  expect(page.googleSorry).toBe(true);
+  expect(fixture.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "))).toEqual([]);
 });
 
 test.each(["at the resend decision", "while the replacement prepares", "while the host rechecks the replacement's cooldown"] as const)("stops every send when the stalled original chat shows a challenge %s", async stage => {
@@ -1348,6 +1430,7 @@ type HistoryFixture = {
   readonly failOpenedModeRead?: boolean;
   readonly answers?: readonly (string | undefined)[];
   readonly afterFill?: PickerSelectionChange;
+  readonly userTurn?: (prompt: string) => FakeElement;
 };
 
 type HistoryState = {
@@ -1425,7 +1508,7 @@ function historyPage(options: HistoryFixture = {}) {
     const role = tab.getByRole();
     const send = () => {
       tab.send();
-      transcript.push(userTurn(view.prompt));
+      transcript.push((options.userTurn ?? userTurn)(view.prompt));
       if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
       if (view.answered) transcript.push(element("div", "new answer"));
     };
@@ -1693,7 +1776,7 @@ test("rereads the shared cooldown after the account read of a bound send", async
     const tab = openTab(url);
     return { ...tab, evaluate(read: unknown, input?: unknown) {
       // Another gateway records a cooldown while the page reads the account.
-      if (prepared && input === undefined) cooldown = true;
+      if (prepared && typeof input === "string") cooldown = true;
       return tab.evaluate(read, input);
     } };
   };
@@ -2154,10 +2237,11 @@ test.each(["progress", "after progress", "final reply"] as const)("refuses anoth
 });
 
 test.each([
-  { scenario: "after Gemini starts the submitted response", started: true, move: "same document" },
-  { scenario: "after Gemini starts the submitted response", started: true, move: "new document" },
-  { scenario: "before Gemini adds the submitted response", started: false, move: "same document" },
-])("refuses another chat's first ID and reply when the fresh tab opens it $scenario ($move)", async ({ started, move }) => {
+  { scenario: "after Gemini starts the submitted response", started: true, move: "same document", prompt: "another prompt" },
+  { scenario: "after Gemini starts the submitted response", started: true, move: "new document", prompt: "another prompt" },
+  { scenario: "before Gemini adds the submitted response", started: false, move: "same document", prompt: "another prompt" },
+  { scenario: "with the same prompt after Gemini shows the submitted turn", started: false, move: "same document", prompt: "fixture" },
+])("refuses another chat's first ID and reply when the fresh tab opens it $scenario ($move)", async ({ started, move, prompt }) => {
   const page = historyPage({ fresh: true });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
@@ -2167,13 +2251,25 @@ test.each([
   if (started) page.transcript.push(element("div", "submitted answer"));
   if (move === "new document") page.reloadDocument();
   page.view.href = savedRoot + "/another-chat";
-  page.transcript.splice(0, page.transcript.length, userTurn("another prompt"), element("div", "another chat response"));
+  page.transcript.splice(0, page.transcript.length, userTurn(prompt), element("div", "another chat response"));
   await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
   expect(page.trace.sends).toHaveLength(1);
   expect(page.trace.frames).toEqual([]);
 });
 
-test("reads a plain request's reply only after its own user turn when another chat opens first", async () => {
+// Equal text is not identity: the reply must follow the user turn this Send mounted.
+test("fails closed when the submitted user turn is mounted again, as a re-rendered conversation would be", async () => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.view.href = savedRoot + "/" + savedId;
+  page.transcript.splice(0, page.transcript.length, userTurn("fixture"), element("div", "new answer"));
+  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.frames).toEqual([]);
+});
+
+test.each(["another prompt", "fixture report"])("reads a plain request's reply only after its own user turn when a chat for %p opens first", async prompt => {
   const output: string[] = [];
   const chat = chatTurns();
   const root = "https://gemini.google.com/u/1/app";
@@ -2193,7 +2289,7 @@ test("reads a plain request's reply only after its own user turn when another ch
         // Before Gemini shows the submitted turn, the tab opens another chat on this account.
         href = root + "/another-chat";
         chat.nodes.splice(0);
-        chat.ask("another prompt");
+        chat.ask(prompt);
         chat.answer(() => "another chat response");
       } }),
       locator: (selector: string) => ({
@@ -2207,6 +2303,24 @@ test("reads a plain request's reply only after its own user turn when another ch
   };
   await expect(runPage(state)).rejects.toThrow("conversation_mismatch");
   expect({ sent, output }).toEqual({ sent: true, output: [] });
+});
+
+// Gemini's screen-reader label and edit control are not part of the prompt it
+// shows. Both runs hold the same answer; only the submitted turn differs.
+test.each<{ shown: string; observed: string | string[] }>([
+  { shown: "fixture", observed: ["labelled answer"] },
+  { shown: "fixture report", observed: "conversation_mismatch" },
+])("reads the reply after a labelled user turn with an edit control only when it shows $shown as the prompt", async ({ shown, observed }) => {
+  const page = historyPage({ fresh: true, userTurn: () => labelledTurn(shown) });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.view.href = savedRoot + "/" + savedId;
+  page.transcript.push(element("div", "labelled answer"));
+  expect(await page.state.gemination!.finish().then(
+    () => page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text),
+    (error: Error) => error.message,
+  )).toEqual(observed);
 });
 
 test("continues reading the same chat across query and fragment changes", async () => {
