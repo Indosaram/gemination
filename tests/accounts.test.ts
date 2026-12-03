@@ -695,7 +695,7 @@ describe("work-scoped context across account switches", () => {
     ]);
   });
 
-  test("preserves cached work history when a record disagrees with its tuple key", async () => {
+  test.each(["mismatched tuple key", "duplicate profile", "duplicate work key"] as const)("preserves cached work history with a %s", async (damage) => {
     const base = makeBase([]);
     const path = join(base, WORK_CONTEXT_FILENAME);
     const cached = {
@@ -704,10 +704,16 @@ describe("work-scoped context across account switches", () => {
     };
     const newer = { workKey: "resume", updatedAt: FIXED_NOW + 1, openFiles: ["later.ts"] };
     const shared = { version: 1, legacyProfilesImported: false, contexts: {} };
-    const damaged = { ...newer, workKey: "different-key" };
-    const writeCache = (record: typeof newer) => {
+    const olderProfile = ["a", [["resume", cached]]] as const;
+    const newerProfile = ["b", [["resume", newer]]] as const;
+    const damaged = {
+      "mismatched tuple key": [olderProfile, ["b", [["resume", { ...newer, workKey: "different-key" }]]]],
+      "duplicate profile": [olderProfile, newerProfile, ["a", [["resume", null]]]],
+      "duplicate work key": [["a", [["resume", cached], ["resume", null]]], newerProfile],
+    }[damage];
+    const writeCache = (profiles: unknown) => {
       const bytes = Buffer.from(`${JSON.stringify({
-        ...shared, legacyProfileContexts: [["a", [["resume", cached]]], ["b", [["resume", record]]]],
+        ...shared, legacyProfileContexts: profiles,
       }, null, 2)}\n`);
       writeFileSync(path, bytes);
       return bytes;
@@ -722,7 +728,7 @@ describe("work-scoped context across account switches", () => {
       file: before, attempt: { status: "rejected", reason: { name: "InvalidWorkContextFileError", path } },
     });
 
-    writeCache(newer);
+    writeCache([olderProfile, newerProfile]);
     await recordWorkContext(base, "unrelated", patch, options);
     expect(await listWorkContexts(base, { client })).toMatchObject([
       { workKey: "unrelated", ...patch },

@@ -918,7 +918,19 @@ const workContextFile = z.object({
 // Older versions left a tombstone after folding a profile record into the shared copy.
 const pendingLegacyRecord = z.tuple([z.string(), storedWorkContext.nullable()])
   .refine(([key, record]) => record === null || record.workKey === key);
-const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(pendingLegacyRecord)]));
+const pendingLegacyProfiles = z.array(z.tuple([z.string(), z.array(pendingLegacyRecord)]))
+  .transform((profiles, context) => {
+    const pending: LegacyProfileContexts = new Map();
+    for (const [profile, entries] of profiles) {
+      const records = new Map(entries);
+      if (pending.has(profile) || records.size !== entries.length) {
+        context.addIssue({ code: "custom", message: "Duplicate legacy profile or work key" });
+        return z.NEVER;
+      }
+      pending.set(profile, records);
+    }
+    return pending;
+  });
 type LegacyProfileContexts = Map<string, Map<string, WorkContext | null>>;
 
 class InvalidWorkContextFileError extends Error {
@@ -1033,10 +1045,7 @@ async function readWorkContexts(
   if (shared?.legacyProfilesImported) return { contexts: stored, stored, raw };
 
   // Retain each profile's position in the merge until all eligible sources are imported.
-  const pending: LegacyProfileContexts = new Map();
-  if (cached?.success) {
-    for (const [profile, records] of cached.data) pending.set(profile, new Map(records));
-  }
+  const pending: LegacyProfileContexts = cached?.success ? cached.data : new Map();
   const profilesComplete = collectLegacyProfiles(getProfilesRoot(dirname(path)), pending);
   const updates = new Map(shared?.pendingSharedUpdates);
   const imported = new Map<string, WorkContext[]>();
