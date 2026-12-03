@@ -1057,6 +1057,57 @@ console.log("written");`;
     }
   });
 
+  // Git follows the shared index while it reads the index, so a linked one must be refused
+  // before any Git command runs: a Git process that opened the FIFO behind this link would
+  // wait for a writer that never comes.
+  test.skipIf(process.platform === "win32")("git_inspect refuses a linked shared index before any Git command opens it", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "fifo shared index checkout");
+    const fifo = join(base, "outside fifo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "fifo fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    const [shared, ...others] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
+    expect({ shared: shared?.length, others }).toEqual({ shared: "sharedindex.".length + 40, others: [] });
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    rmSync(join(repo, ".git", shared!));
+    symlinkSync(fifo, join(repo, ".git", shared!), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  // Other volumes also fold dotless `ı`, drop zero-width characters or apply compatibility
+  // forms, and would open such a name as the shared index. Each is refused before Git runs.
+  test.skipIf(process.platform === "win32").each(["sharedındex.", "shared\u200Bindex.", "\uFF33haredIndex."])("git_inspect declines a split index beside a link a case-folding volume could open as its shared index (%s)", async (prefix) => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "folded name checkout");
+    const outside = join(base, "unapproved file");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "folded name fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    const [shared] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
+    writeFileSync(outside, "outside\n");
+    symlinkSync(outside, join(repo, ".git", prefix + shared!.slice("sharedindex.".length)), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
   // Only the shared index Git names is checked, and a regular one is read. A name whose
   // compatibility form holds a path separator is never turned into a path.
   test("git_inspect reads a split index beside an unreferenced file named like a shared index with a fullwidth solidus", async () => {

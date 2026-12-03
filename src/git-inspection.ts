@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
@@ -144,6 +144,17 @@ export async function openApprovedGitRepository(
       if (indexStat && !indexStat.isFile()) {
         throw new SecurityError("Git index cannot be verified");
       }
+      // Git follows a split index's shared file while it reads the index, before any later
+      // check. Every entry of the Git directory whose name a case-folding volume could open
+      // as `sharedindex.<hex>` must therefore be a regular file before Git runs. Names are
+      // compared after compatibility normalization, without default-ignorable characters
+      // and without case; each check uses the entry's own listed name.
+      for (const name of readdirSync(gitDir)) {
+        const folded = name.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").toUpperCase().toLowerCase();
+        if (folded.startsWith("sharedindex.") && !lstatSync(join(gitDir, name)).isFile()) {
+          throw new SecurityError("Git index cannot be verified");
+        }
+      }
     } catch (err) {
       if (err instanceof Error) throw new SecurityError("Git repository paths must be available and within approved, unprotected workspace folders");
       throw err;
@@ -192,10 +203,11 @@ export async function openApprovedGitRepository(
     ]);
   };
   // A split index reads entries from a shared index file, which Git opens by its canonical
-  // name `sharedindex.<hex>` in the repository's own Git directory. A case-folding volume
-  // resolves that name to entries spelled differently, so ask Git for the name and look it up
-  // the same way: the canonical name in the verified Git directory must be a regular file.
-  // Only the name is taken from Git's output; the directory it prints is not interpreted.
+  // name `sharedindex.<hex>` in the repository's own Git directory. Beyond the name scan in
+  // verifyRepository, which runs before Git, ask Git for the name it uses and look it up the
+  // same way: the canonical name in the verified Git directory must be a regular file, as the
+  // volume resolves it. Only the name is taken from Git's output; the directory it prints is
+  // not interpreted.
   const verifySharedIndex = async (): Promise<void> => {
     const shared = await run([...repoGit, "rev-parse", "--shared-index-path"], cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
     if (shared.timedOut || shared.stdoutTruncated || shared.exitCode !== 0 || shared.stderr) {
