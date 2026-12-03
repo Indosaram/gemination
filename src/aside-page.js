@@ -902,9 +902,15 @@ function inspectTurn(root, spec) {
     // same-path navigation (query or fragment) does not count. Until a turn is
     // recorded, the observer records the first new user turn when no such
     // navigation came first. Without the Navigation API nothing is recorded,
-    // which fails closed. Residual: a navigate listener the page registered
-    // earlier could synchronously mount another chat's turn in the same
-    // dispatch, before this listener runs.
+    // which fails closed. That first navigation is taken as Gemini assigning
+    // the new chat's ID unless it is one an ID assignment never produces: a
+    // history traversal, or a chat this document already linked to at Send,
+    // since a new chat's ID cannot be linked before it exists. Residuals: a
+    // navigate listener the page registered earlier could synchronously mount
+    // another chat's turn in the same dispatch, before this listener runs; and
+    // a chat not linked at Send, opened by an in-app push or replace before
+    // the ID arrives, passes only if Gemini reuses this request's turn
+    // elements for it.
     const sent = bound ?? {};
     const navigation = globalThis.navigation;
     let observer;
@@ -917,6 +923,17 @@ function inspectTurn(root, spec) {
       const path = location.pathname;
       const earlier = new Set(document.querySelectorAll("user-query"));
       const isNew = node => node && !earlier.has(node);
+      const chatId = pathname => pathname.match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{1,128})$/)?.[1];
+      const linked = new Set();
+      for (const anchor of document.querySelectorAll("a[href]")) {
+        let id;
+        try {
+          id = chatId(new URL(anchor.getAttribute("href"), location.href).pathname);
+        } catch {
+          // A link that is not a URL names no chat.
+        }
+        if (id) linked.add(id);
+      }
       navigated = event => {
         const destination = new URL(event.destination.url).pathname;
         if (sent.chatPath) {
@@ -926,6 +943,11 @@ function inspectTurn(root, spec) {
           return;
         }
         if (destination === path) return;
+        if (event.navigationType === "traverse" || linked.has(chatId(destination))) {
+          sent.chatChanged = true;
+          stop();
+          return;
+        }
         if (!sent.query) {
           sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
           observer.disconnect();
@@ -953,9 +975,15 @@ function inspectTurn(root, spec) {
       observer.observe(document, { childList: true, subtree: true });
       navigation.addEventListener("navigate", navigated);
     }
-    // A replacement sends only while the host's cooldown read is still fresh.
-    // The check follows all setup and immediately precedes the click, in the
-    // same synchronous run; a stale read undoes the setup and binds nothing.
+    // A replacement sends only while the host's cooldown read is still fresh,
+    // and no chat sends after its Send deadline, which keeps a replacement's
+    // reply margin. Both checks follow all setup and immediately precede the
+    // click, in the same synchronous run; a failed check undoes the setup and
+    // binds nothing.
+    if (!(Date.now() < spec.deadline)) {
+      stop();
+      return { ...identity, error: "browser_timeout" };
+    }
     if (spec.freshUntil !== undefined && !(Date.now() < spec.freshUntil)) {
       stop();
       return { ...identity, stale: true };
@@ -1045,7 +1073,12 @@ async function cancelAndClose() {
   } catch {
     // A failed picker change can still require restoration.
   }
-  const chats = [tab, stalled?.tab, ...raced];
+  // Every still-open tab the request owns. A challenge the client never saw,
+  // for example one shown while the host waited for Send, still starts the
+  // network cooldown: the host reports a latched refusal after cancel.
+  const chats = [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+  const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
+  await Promise.all(chats.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
   tab = stalled?.tab ?? tab;
   await putBack();
   await Promise.allSettled(chats.map(closeOwned));
@@ -1202,14 +1235,8 @@ async function failSubmit(error, recoverFirst = false) {
   }
   tab = stalled?.tab ?? tab;
   await putBack();
-  for (const chat of owned) {
-    if (!chat) continue;
-    try {
-      await closeOwned(chat);
-    } catch {
-      // Preserve the submit failure if either tab is already gone.
-    }
-  }
+  // A close that fails or never settles cannot replace the submit failure.
+  await closeAll(owned.filter(Boolean));
   throw failure;
 }
 
@@ -1414,13 +1441,17 @@ globalThis.gemination = {
         // close cannot hold the replacement's reply.
         if (!(await originalEligible(original))) candidates = [replacement];
         // The first chat to complete is read. While another remains, the whole
-        // read gets candidateReadBudget, and a read that fails or runs out
-        // leaves the other one to be read within the reply deadline. A refusal,
-        // another account or a cancellation still stops the request.
+        // read gets candidateReadBudget, but never more than half the time
+        // left before the reply deadline, so the other chat always keeps at
+        // least as much time as the first one spent. A read that fails or runs
+        // out leaves the other one to be read within the reply deadline. A
+        // refusal, another account or a cancellation still stops the request.
         for (;;) {
           ({ tab, models, canResume } = await firstCompleted(candidates));
           try {
-            result = await readReply(candidates.length > 1 ? Math.min(replyDeadline, Date.now() + candidateReadBudget) : undefined);
+            result = await readReply(candidates.length > 1
+              ? Date.now() + Math.min(candidateReadBudget, (replyDeadline - Date.now()) / 2)
+              : undefined);
             break;
           } catch (error) {
             if (candidates.length < 2 || Date.now() >= replyDeadline || googleSorry || cancelled ||
