@@ -373,8 +373,13 @@ setInterval(() => {}, 1000);
       // The CLI keeps serving after it shifts the port; an early exit shows its code and stderr.
       expect(exited).toBe("");
       expect(out).toContain(`포트 ${heldPort}이 이미 사용 중이어서`);
-      expect(out).toMatch(/Gemini MCP URL:\s+http:\/\/127\.0\.0\.1:\d+\/mcp/);
-      expect(out).not.toContain(`http://127.0.0.1:${heldPort}/mcp`);
+      const shifted = out.match(/Gemini MCP URL:\s+http:\/\/127\.0\.0\.1:(\d+)\/mcp/)?.[1];
+      expect(shifted).toBeDefined();
+      expect(Number(shifted)).not.toBe(heldPort);
+      // The banner alone does not show the CLI kept running: the shifted port must answer.
+      const health = await fetch(`http://127.0.0.1:${shifted}/healthz`);
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({ ok: true, name: "gemination" });
     } finally {
       reader.releaseLock();
       code = await stopCliProcess(proc);

@@ -87,9 +87,15 @@ let reselections = 0;
 let modelSelected = false;
 let cleanup;
 const closedTabs = new Set();
-// Each owned tab can move from the chat root to its first assigned ID.
-// A replacement tab has its own conversation.
+// Each owned tab can move from the chat root to its first assigned ID. Any
+// observation, of the tab handle or the document, pins the first ID it sees;
+// a later other ID, or a document at the root after one, is refused. A
+// replacement tab has its own conversation.
 const replyChatIds = new WeakMap();
+// The ID the sending document's binding proved for each tab's turn: the path
+// its first navigation committed to, while that turn was still displayed and
+// the binding had refused nothing.
+const provenChatIds = new WeakMap();
 let tab;
 let stalled;
 // After a replacement has sent, both chats hold this prompt. Each chat in the
@@ -156,12 +162,11 @@ function savedChatId(href) {
   return !url.search && !url.hash ? chatIdFromPath(url) : undefined;
 }
 
-// A fresh chat's ID is recorded only from proof: provenPath is the chat path
-// the sending document's binding committed for this request's turn. The tab
-// handle and any other read can only confirm or contradict a recorded ID, so a
-// chat whose first navigation the binding refused, or that the document moved
-// to afterwards, never becomes the request's reply chat. Restoration acts only
-// in a recorded chat.
+// Pins the first chat ID any observation of this tab sees, and records it as
+// proven only where the document's binding committed that path for the
+// request's turn (provenPath). Restoration requires both, so a chat the
+// binding refused, or one only the tab handle reported, never receives a
+// restoring click.
 function observeReplyAddress(chat, href, fromDocument, provenPath) {
   checkAddress(href, false);
   const url = new URL(href);
@@ -171,10 +176,11 @@ function observeReplyAddress(chat, href, fromDocument, provenPath) {
     checkAddress(href, true);
     // The tab handle can still report the root after the DOM acquired an ID.
     if (fromDocument && assigned) throw new Error("conversation_mismatch");
-  } else if (assigned ? id !== assigned : provenPath !== undefined && provenPath !== url.pathname) {
+  } else if (assigned && id !== assigned) {
     throw new Error("conversation_mismatch");
-  } else if (!assigned && provenPath === url.pathname) {
+  } else {
     replyChatIds.set(chat, id);
+    if (provenPath === url.pathname) provenChatIds.set(chat, id);
   }
   return id;
 }
@@ -344,11 +350,12 @@ function readMode(node, includeDocument) {
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
   const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  // The chat path the document's binding proves for the request's turn, and
-  // whether it refused the chat the document shows.
+  // The chat path the document's binding proves for the request's turn: only
+  // while it has refused nothing and the turn it recorded is still displayed.
   const bound = page[Symbol.for("gemination.verifiedTurn")];
-  const refused = Boolean(bound?.chatChanged || bound?.movedAway);
-  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), chatPath: refused ? undefined : bound?.chatPath, refused };
+  const refused = Boolean(bound?.chatChanged || bound?.movedAway || bound?.mismatched);
+  const chatPath = !refused && bound?.query?.isConnected ? bound.chatPath : undefined;
+  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), chatPath, refused };
 }
 
 // Opens the picker, reads the checked mode ID and the listed modes in menu
@@ -391,13 +398,14 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
     checkLabel(selected.account);
     location = expectedLocation ?? selected.href;
     if (restoreTab) {
-      // A fresh chat's preferences are put back only in the chat the binding
-      // proved for this request's turn; any other chat is left untouched.
+      // A fresh chat's preferences are put back only where every observation
+      // agrees: the ID first observed in this tab, the ID its binding proved
+      // for the request's turn and the chat this document shows; at the root,
+      // only while no ID has been observed. Any other chat is left untouched.
       if (selected.refused) throw new Error("conversation_mismatch");
       if (replyChatIds.has(restoreTab) || chatIdFromPath(new URL(selected.href))) {
-        observeReplyAddress(restoreTab, selected.href, true, selected.chatPath);
-        const chatId = replyChatIds.get(restoreTab);
-        if (!chatId) throw new Error("conversation_mismatch");
+        const chatId = observeReplyAddress(restoreTab, selected.href, true, selected.chatPath);
+        if (!chatId || provenChatIds.get(restoreTab) !== chatId) throw new Error("conversation_mismatch");
         location = { chatId };
       }
     }
@@ -817,9 +825,6 @@ function inspectTurn(root, spec) {
   if (email?.toLowerCase() !== spec.email) return { ...identity, error: "account_mismatch" };
   const binding = Symbol.for("gemination.verifiedTurn");
   const bound = document[binding];
-  // The chat path this document's binding proves for the request's turn,
-  // unless it refused the chat the document shows.
-  if (bound?.sent && !bound.chatChanged && !bound.movedAway) identity.chatPath = bound.chatPath;
   // An unmounted bound editor returns the send to the host, which rechecks the
   // composer and the shared cooldown before another send.
   if (spec.action === "send" && !spec.legacy && root?.isConnected === false) return { ...identity, waitingForSend: true };
@@ -839,7 +844,14 @@ function inspectTurn(root, spec) {
   // follows that element, the element displays exactly this prompt, and no
   // later user turn exists. Without that evidence the reply is unproven.
   if (bound?.sent) {
-    if (bound.movedAway || (bound.chatPath && location.pathname !== bound.chatPath)) return { ...identity, error: "conversation_mismatch" };
+    // A document that fails these checks never again proves its chat for the
+    // request, so neither a later read nor cleanup can treat it as the
+    // request's chat.
+    const mismatch = () => {
+      bound.mismatched = true;
+      return { ...identity, error: "conversation_mismatch" };
+    };
+    if (bound.mismatched || bound.movedAway || (bound.chatPath && location.pathname !== bound.chatPath)) return mismatch();
     const response = responses[spec.turns];
     if (response) {
       const order = Array.from(document.querySelectorAll("user-query, model-response"));
@@ -847,9 +859,13 @@ function inspectTurn(root, spec) {
       const words = text => text.replace(/\s+/g, " ").trim();
       if (!bound.query || bound.chatChanged || order[at - 1] !== bound.query ||
           words(shownText(bound.query)) !== words(spec.prompt) || order.slice(at + 1).some(node => node.matches("user-query"))) {
-        return { ...identity, error: "conversation_mismatch" };
+        return mismatch();
       }
     }
+    // The chat path this document's binding proves for the request's turn:
+    // only while the binding has refused nothing and the turn it recorded is
+    // still displayed.
+    if (!bound.chatChanged && bound.query?.isConnected) identity.chatPath = bound.chatPath;
   }
   if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
   if (spec.action === "historyState") {
@@ -1100,21 +1116,34 @@ async function openSavedChat() {
   canResume &&= opened.levels !== undefined;
 }
 
+// The request's still-open tabs.
+function ownedTabs() {
+  return [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+}
+
 async function cancelAndClose() {
+  // Every still-open tab the request owns is read first. A challenge the
+  // client never saw, for example one shown while the host waited for Send or
+  // while a picker operation was still pending, still starts the network
+  // cooldown: the host reports a latched refusal after cancel. The read only
+  // inspects the document, so it can run beside a pending picker evaluation,
+  // and it uses cancel's own window, which a late cancellation still has after
+  // the request's restoration deadline. Restoration is bounded by the same
+  // absolute window, so this read never makes it run later.
+  const refusalChecks = tabs => {
+    const deadline = Math.min(actionDeadline, Date.now() + finalReadBudget);
+    return Promise.all(tabs.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+  };
+  const checked = ownedTabs();
+  await refusalChecks(checked);
   try {
     await changingPreference;
   } catch {
     // A failed picker change can still require restoration.
   }
-  // Every still-open tab the request owns. A challenge the client never saw,
-  // for example one shown while the host waited for Send, still starts the
-  // network cooldown: the host reports a latched refusal after cancel. The read
-  // uses cancel's own window, which a late cancellation still has after the
-  // request's restoration deadline. Restoration is bounded by the same
-  // absolute window, so this read never makes it run later.
-  const chats = [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
-  const deadline = Math.min(actionDeadline, Date.now() + finalReadBudget);
-  await Promise.all(chats.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+  // A tab the pending operation opened meanwhile gets the same check.
+  const chats = ownedTabs();
+  if (!googleSorry) await refusalChecks(chats.filter(chat => !checked.includes(chat)));
   tab = stalled?.tab ?? tab;
   await putBack();
   await Promise.allSettled(chats.map(closeOwned));
@@ -1144,7 +1173,9 @@ async function resumeFirstChat(deadline = replyDeadline, accountDeadline = deadl
 // challenge stops the request.
 async function originalEligible(original) {
   try {
-    const state = await inspectChat("progress", Math.min(replyDeadline, Date.now() + finalReadBudget), original.tab);
+    // While the replacement remains a candidate, this read gets at most half
+    // the time left, so the replacement keeps at least as much to verify.
+    const state = await inspectChat("progress", Date.now() + Math.min(finalReadBudget, (replyDeadline - Date.now()) / 2), original.tab);
     return state.sent === true;
   } catch {
     if (googleSorry) throw new Error("google_sorry");
@@ -1536,7 +1567,7 @@ globalThis.gemination = {
         await putBack();
         // Every still-open tab the request owns: its own chat, a stalled
         // original that has not entered a race yet, and every raced chat.
-        const owned = [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+        const owned = ownedTabs();
         // When the request fails, including a race that ran out, each of them
         // is checked for Google's refusal.
         if (failed && !googleSorry) {

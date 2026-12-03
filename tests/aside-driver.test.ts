@@ -29,7 +29,7 @@ type PageState = Record<string, unknown> & {
 };
 
 type ChatTurn = {
-  nodeType: 1; childNodes?: { nodeType: 3; textContent: string }[];
+  nodeType: 1; childNodes?: { nodeType: 3; textContent: string }[]; readonly isConnected?: boolean;
   matches(selector: string): boolean; querySelectorAll(selector: string): object[]; getClientRects?(): { width: number; height: number }[];
 };
 
@@ -96,7 +96,9 @@ function chatTurns(): ChatTurns {
     // Self-contained: driver-process tests serialize this fixture into the mock Aside.
     ask(prompt: string) {
       chat.add({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: prompt }], matches: selector => selector === "user-query",
-        querySelectorAll: () => [], getClientRects: () => [{ width: 120, height: 20 }] });
+        querySelectorAll: () => [], getClientRects: () => [{ width: 120, height: 20 }],
+        // A turn the document removed is no longer connected.
+        get isConnected() { return chat.nodes.includes(this); } });
     },
     // content returns the response's text or its rendered Markdown root.
     answer(content: () => string | object) {
@@ -520,6 +522,12 @@ type FakeStyle = { readonly display?: string; readonly visibility?: string };
 class FakeElement {
   readonly nodeType = 1;
   readonly childNodes: FakeNode[];
+  // Set when a document mounts the element: it stays connected while that
+  // document still holds it.
+  connection?: () => boolean;
+  get isConnected(): boolean {
+    return this.connection?.() ?? true;
+  }
   constructor(readonly tag: string, readonly attributes: Record<string, string>, children: (FakeNode | string)[], readonly style: FakeStyle = {}) {
     this.childNodes = children.map(child => typeof child === "string" ? { nodeType: 3, textContent: child } : child);
   }
@@ -1248,6 +1256,22 @@ test("reads the replacement's reply when it completes half a second before the r
   fixture.advance(109_500 - fixture.elapsed());
   fixture.keepWriting("tab-1");
   fixture.hangTieRead();
+  await page.finish();
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  });
+});
+
+test("reads the replacement's reply when it completes half a second before the reply deadline and the original's eligibility read does not arrive", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  await submitPage(fixture.state);
+  // The replacement's reply has completed with 500 ms left; the original does not answer its read.
+  fixture.advance(109_500 - fixture.elapsed());
+  fixture.stallNextFirstRead(() => {});
   await page.finish();
   expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
     presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
@@ -2088,9 +2112,12 @@ function historyPage(options: HistoryFixture = {}) {
   const additions = new WeakMap<FakeElement[], Set<(node: object) => void>>();
   const observed = (blocks: FakeElement[]) => {
     const listeners = new Set<(node: object) => void>();
+    // A block is connected while the transcript still holds it.
+    for (const block of blocks) block.connection = () => blocks.includes(block);
     const blocksWithObservers = new Proxy(blocks, { set(target, key, value) {
       const added = typeof key === "string" && /^\d+$/.test(key) && !target.includes(value);
       Reflect.set(target, key, value);
+      if (added && value instanceof FakeElement) value.connection = () => target.includes(value);
       if (added) for (const listener of listeners) listener(turnNode(value));
       return true;
     } });
@@ -3130,6 +3157,38 @@ test("leaves the picker of a linked chat the user opens before the new chat's ID
     .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
 });
 
+// Any observation pins the first chat ID it sees: once the tab reported the new
+// chat's ID, a document at the chat root is not the request's chat.
+test("puts nothing back at a chat root the user loads after the tab reported the new chat's ID", async () => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  // Gemini assigned the new chat's ID as it sent; the tab reported it right after Send.
+  expect({ href: page.view.href, choices: page.trace.choices }).toEqual({ href: savedRoot + "/" + savedId, choices: [quick.id] });
+  // Before any document read, the user loads the chat root in a new document; the client disconnects.
+  page.reloadDocument();
+  page.view.href = savedRoot;
+  await page.state.gemination!.cancel();
+  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
+// A chat whose own turn replaced the request's is never proved, so neither a
+// rejected reply nor a cancellation puts the request's picker change back there.
+test.each(["the reply is read", "the client cancels before any reply read"] as const)("leaves the picker of an unlinked chat that replaced the request's turn untouched when %s", async stage => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  // The user opens chat B before Gemini assigns the new chat's ID; Gemini then shows B's own turn and answer.
+  page.view.href = savedRoot + "/chat-b";
+  page.transcript.splice(0, page.transcript.length, userTurn("another prompt"), element("div", "answer from chat B"));
+  if (stage === "the reply is read") await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  else await page.state.gemination!.cancel();
+  expect({ choices: page.trace.choices, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual({ choices: [quick.id], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
 // Control: the new chat Gemini assigned an ID still gets the account's mode
 // back when its reply does not complete in time.
 test("puts the account's mode back in the new chat when its reply times out after Gemini assigned its ID", async () => {
@@ -4032,6 +4091,83 @@ test.each([false, true])("reports Google's refusal when the client disconnects w
     await removeMockCliDir(dir);
   }
 }, 12_000);
+
+// A pending picker operation cannot use up cancel's window before its
+// challenge check: the page reads its documents first.
+test("reports Google's refusal when the client disconnects during a picker wait that a challenge replaced", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-control-"));
+  const waiting = Promise.withResolvers<void>();
+  const signal = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { socket.end(); waiting.resolve(); }, data() {} } });
+  const tracePath = join(dir, "page-trace.json");
+  try {
+    const aside = await makeMockAside(dir, `(() => {
+      const { createContext, Script } = require("node:vm");
+      const { writeFileSync } = require("node:fs");
+      const email = ${JSON.stringify(email)};
+      const pickerModes = ${JSON.stringify(pickerModes)};
+      const [primary, quick] = pickerModes;
+      const quickLevels = ${JSON.stringify(quickLevels)};
+      const fakeNavigation = ${fakeNavigation.toString()};
+      const chatTurns = ${chatTurns.toString()};
+      const evaluateInPage = ${evaluateInPage.toString()};
+      const pickerPage = ${pickerPage.toString()};
+      const page = pickerPage({});
+      const openTab = page.state.openTab;
+      page.state.openTab = url => {
+        const tab = openTab(url);
+        const locator = tab.locator;
+        tab.locator = selector => {
+          const found = locator(selector);
+          if (selector !== '[role="menuitemradio"][data-mode-id][aria-checked="true"]') return found;
+          return { ...found, waitFor: ({ state, timeout }) => {
+            if (state !== "visible") return found.waitFor({ state, timeout });
+            // A challenge replaces the picker while the page waits for its
+            // checked mode; the wait ends only at its own timeout.
+            tab.chat.challenge = true;
+            require("node:net").connect(${signal.port}, "127.0.0.1");
+            return new Promise((_, reject) => setTimeout(() => reject(new Error("locator.waitFor: Timeout " + timeout + "ms exceeded.")), timeout));
+          } };
+        };
+        return tab;
+      };
+      const context = createContext(page.state);
+      return async code => {
+        const start = page.trace.frames.length;
+        const text = value => [{ type: "text", text: value }];
+        try {
+          await new Script("(async () => {\\n" + code + "\\n})()").runInContext(context);
+          return { content: text(page.trace.frames.slice(start).join("\\n")) };
+        } catch (error) {
+          return { content: text("Error: " + error), isError: true };
+        } finally {
+          writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ sends: page.trace.sends }));
+        }
+      };
+    })()`);
+    const driver = Bun.spawn([process.execPath, join(import.meta.dir, "../src/aside-driver.ts")], {
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, GEMINATION_DRIVER_CONTROL: "stdin", GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email },
+    });
+    // The connection synchronizes the disconnect. Bound a broken child that never exits.
+    const timer = setTimeout(() => driver.kill(), 10_000);
+    try {
+      driver.stdin.write(JSON.stringify({ prompt: "fixture", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "network"), webModel: quick }) + "\n");
+      await driver.stdin.flush();
+      await Promise.race([waiting.promise, driver.exited.then(code => { throw new Error("driver exited before the picker wait: " + code); })]);
+      await driver.stdin.end();
+      const [code, stdout, stderr] = await Promise.all([driver.exited, new Response(driver.stdout).text(), new Response(driver.stderr).text()]);
+      expect({ code, stdout, refusal: stderr.trim().split("\n").at(-1) }).toEqual({ code: 75, stdout: "", refusal: "google_sorry" });
+      expect(JSON.parse(readFileSync(tracePath, "utf8"))).toEqual({ sends: [] });
+    } finally {
+      clearTimeout(timer);
+      driver.kill();
+      await driver.exited;
+    }
+  } finally {
+    signal.stop(true);
+    await removeMockCliDir(dir);
+  }
+}, 14_000);
 
 test.each([
   { scenario: "filling the first chat", target: "tab-1", navigations: 1, lateReply: false },
