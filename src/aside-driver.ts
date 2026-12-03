@@ -91,7 +91,10 @@ function pageFailure(reason = ""): BrowserDriverError {
 // Go owns the record and the HTTP retry deadline. Another gateway can write
 // the record while the browser prepares a chat.
 // Go writes RFC3339Nano with seconds, including when the fraction is absent.
-const cooldownRecord = z.object({ until: z.iso.datetime({ offset: true }).regex(/T\d{2}:\d{2}:/) });
+const cooldownRecord = z.object({
+  until: z.iso.datetime({ offset: true }).regex(/T\d{2}:\d{2}:/),
+  code: z.string().nullish(),
+});
 
 async function sharedCooldownActive(path: string): Promise<boolean> {
   try {
@@ -195,7 +198,7 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     if (!(await send("const request = " + input + ";\n" + pageProgram + "\n"))) {
       throw new BrowserDriverError("missing_verified_browser_submit");
     }
-    // Record a conservative send time only after the page confirms Enter.
+    // Record a conservative send time only after the page confirms dispatch.
     let lastSend = performance.now();
     let lines = await repl("await gemination.finish();");
     let sends = 1;

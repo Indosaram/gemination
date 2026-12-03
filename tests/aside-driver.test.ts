@@ -8,28 +8,70 @@ import { makeMockCli } from "./helpers/mock-cli.ts";
 
 const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");
-const pageScript = new Script(`(async () => {
+const program = new Script(`(async () => {
   request.driverDeadline ??= Date.now() + 115_000;
   ${readFileSync(pagePath, "utf8")}
 })()`);
+const pageScript = {
+  runInNewContext(state: PageState) {
+    state.setTimeout ??= setTimeout;
+    state.clearTimeout ??= clearTimeout;
+    return program.runInNewContext(state);
+  },
+};
 
 type PageState = Record<string, unknown> & {
+  console?: { log(line: string): void };
   gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
-function evaluateInPage<T>(read: () => T, href: string, label: string | null = "Google Account: Example (" + email + ")"): T {
+function evaluateInPage<T>(read: (input: never) => T, href: string, {
+  label = "Google Account: Example (" + email + ")", input, send, ready, responses, now = Date.now, document,
+}: {
+  label?: string | null; input?: unknown; send?: () => void; ready?: () => boolean; responses?: () => number;
+  now?: () => number; document?: object;
+} = {}): T {
   const selector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
   const account = label === null ? null : { getAttribute: (name: string) => name === "aria-label" ? label : null };
-  return new Script(`(${read.toString()})()`).runInNewContext({
-    location: { href },
-    document: { querySelector: (candidate: string) => candidate === selector ? account : null },
+  const page = {
+    querySelector: (candidate: string) => candidate === selector ? account : null,
+    querySelectorAll: (candidate: string): object[] => {
+      if (candidate === "model-response") return Array.from({ length: responses?.() ?? 0 }, () => ({}));
+      if (!candidate.includes("send-button-container") || !send || ready?.() === false) return [];
+      return [{ ownerDocument: page, isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }], click: send }];
+    },
+  };
+  return new Script(`(${read.toString()})(input)`).runInNewContext({
+    input, location: { href }, document: document ?? page, Date: { now }, getComputedStyle: () => ({ visibility: "visible" }),
   });
 }
 
 async function submitPage(state: PageState): Promise<void> {
   const page = state.gemination;
   if (!page) throw new Error("page program did not load");
-  if (await page.prepare()) await page.submit(false);
+  if (await page.prepare()) await dispatchPrepared(state);
+}
+
+async function dispatchPrepared(state: PageState): Promise<boolean> {
+  const page = state.gemination;
+  if (!page) throw new Error("page program did not load");
+  const logger = state.console;
+  let deferred = false;
+  state.console = { log(line) {
+    if (line === "GEMINATION_RECHECK_COOLDOWN/1" || line === "GEMINATION_WAIT_FOR_SEND/1") deferred = true;
+    else logger?.log(line);
+  } };
+  try {
+    for (let attempt = 0; attempt < 12; attempt++) {
+      deferred = false;
+      const sent = await page.submit(false);
+      if (sent || !deferred) return sent;
+    }
+    throw new Error("fixture never reached dispatch");
+  } finally {
+    if (logger) state.console = logger;
+    else delete state.console;
+  }
 }
 
 // Runs the page program and its phases as the driver's REPL calls do.
@@ -62,12 +104,12 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
       opened++;
       return {
         url: () => url,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sends++; } }),
         locator: () => ({
           waitFor: () => {}, count: () => 0,
           getAttribute: () => "Google Account: Example (" + ((sends ? afterSend : visible[checks++]) ?? email) + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => { fillsObserved++; }, press: () => { sends++; } }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => { fillsObserved++; } }),
       };
     },
     closeTab: () => { closed++; },
@@ -95,7 +137,7 @@ test("stops without sending when Google shows its unusual-traffic page instead o
       return {
         url: () => sorryPage,
         locator: () => ({ waitFor: () => { touched++; }, count: () => 0, getAttribute: () => { touched++; return null; } }),
-        getByRole: () => ({ waitFor: () => { touched++; }, fill: () => { touched++; }, press: () => { touched++; } }),
+        getByRole: () => ({ waitFor: () => { touched++; }, fill: () => { touched++; } }),
       };
     },
     closeTab: () => { closed++; closing.resolve(); return releaseClose.promise; },
@@ -119,7 +161,8 @@ test.each([
   { scenario: "the document switches account paths", href: "https://gemini.google.com/u/2/app", error: "account_mismatch" },
   { scenario: "the document redirects to Google unusual traffic", href: sorryPage, error: "google_sorry" },
   { scenario: "the snapshot completes at the page deadline", snapshotTime: 110_000, error: "browser_timeout" },
-])("checks the current account without a locator wait after preparation when $scenario", async ({ delayedLocator, label, href, snapshotTime, error }) => {
+  { scenario: "the evaluation never completes", evaluationStalls: true, error: "browser_timeout" },
+])("checks the current account without a locator wait after preparation when $scenario", async ({ delayedLocator, label, href, snapshotTime, evaluationStalls, error }) => {
   let now = 0;
   let prepared = false;
   let sends = 0;
@@ -133,8 +176,9 @@ test.each([
     openTab: (url: string) => ({
       // The tab's last reported URL can lag behind the current document.
       url: () => url,
-      evaluate: <T>(read: () => T) => {
-        const result = evaluateInPage(read, href ?? url, label);
+      evaluate: <T>(read: (input: never) => T, input?: unknown) => {
+        if (evaluationStalls) return new Promise<T>(() => {});
+        const result = evaluateInPage(read, href ?? url, { label, input, send: () => { sends++; }, now: () => now });
         if (snapshotTime !== undefined) now = snapshotTime;
         return result;
       },
@@ -148,7 +192,7 @@ test.each([
         count: () => 0,
         getAttribute: () => "Google Account: Example (" + email + ")",
       }),
-      getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sends++; } }),
+      getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
     }),
     closeTab: () => { closed++; },
   };
@@ -156,9 +200,10 @@ test.each([
   const page = state.gemination!;
   expect(await page.prepare()).toBe(true);
   prepared = true;
+  if (evaluationStalls) now = 109_999;
 
-  if (error) await expect(page.submit(false)).rejects.toThrow(error);
-  else await expect(page.submit(false)).resolves.toBe(true);
+  if (error) await expect(dispatchPrepared(state)).rejects.toThrow(error);
+  else await expect(dispatchPrepared(state)).resolves.toBe(true);
   expect({ navigations: page.navigations, sends, closed }).toEqual({ navigations: 1, sends: error ? 0 : 1, closed: error ? 1 : 0 });
 });
 
@@ -177,9 +222,10 @@ test.each(["account", "editor"])("preserves google_sorry when the $scenario wait
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: () => ({
+      evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, address, { input, send: () => { sends++; } }),
       url: () => address,
       locator: () => ({ waitFor: () => redirect("account"), getAttribute: () => "Google Account (" + email + ")" }),
-      getByRole: () => ({ waitFor: () => redirect("editor"), press: () => { sends++; } }),
+      getByRole: () => ({ waitFor: () => redirect("editor") }),
     }),
     closeTab: () => {
       closed.push(address);
@@ -206,12 +252,14 @@ test.each([
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: (url: string) => {
       let sent = false;
+      let address = url;
       return {
-        url: () => sent ? sorryPage : url,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
+        url: () => address,
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, address, { input, now: () => now, send: () => { sent = true; now = sentAt; } }),
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (sent && selector.includes("copy-button")) {
+              address = sorryPage;
               waits++;
               throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
             }
@@ -219,7 +267,7 @@ test.each([
           count: () => 0,
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; now = sentAt; } }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
       };
     },
     closeTab: () => {
@@ -255,7 +303,7 @@ test.each([
       let sent = false;
       return {
         url: () => url,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, now: () => now, send: () => { sent = true; } }),
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             // The reply completes 500 ms before the deadline.
@@ -268,7 +316,7 @@ test.each([
             return "Google Account: Example (" + email + ")";
           },
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
       };
     },
     closeTab: () => {
@@ -296,7 +344,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
       let sent = false;
       return {
         url: () => url,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sent = true; } }),
         goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
         locator: (selector: string) => ({
           waitFor: () => {},
@@ -304,7 +352,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
           nth: () => ({ evaluate: () => ({ href: url + "/c1", label: "Google Account: Example (" + email + ")", text: "answer" }) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
       };
     },
     closeTab: () => {},
@@ -379,14 +427,14 @@ async function renderedReply(root: FakeElement): Promise<string> {
       let sent = false;
       return {
         url: () => url,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sent = true; } }),
         locator: (selector: string) => ({
           waitFor: () => {},
           count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
           nth: () => ({ evaluate: <T>(render: (node: FakeElement) => T) => render(root) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
       };
     },
     closeTab: () => {},
@@ -456,14 +504,14 @@ test.each([
       let sent = false;
       return {
         url: () => url,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, url),
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, send: () => { sent = true; } }),
         locator: (selector: string) => ({
           waitFor: () => {},
           count: () => Number(sent && (selector === "model-response" || selector.endsWith(".markdown"))),
           nth: () => ({ evaluate: <T>(render: (node: FakeElement) => T) => render(element("div", reply)) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {}, press: () => { sent = true; } }),
+        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
       };
     },
     closeTab: () => {},
@@ -474,22 +522,25 @@ test.each([
 });
 
 // A Gemini page for the resend decision. Each chat answers with its entry in
-// answers or never shows a reply. Time moves only when the page sends, when a
-// reply wait times out (by its timeout plus overrun) and when resendOpenAt
-// sets it as the second chat opens.
+// answers or never shows a reply. Its clock advances during composer and
+// reply waits and when resendOpenAt sets it as the second chat opens.
 type LateProgress = "chat ID" | "response element";
 
-function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, accountChangesDuringProgressCheck = false, firstFillAt = 0, pressDelay = 0 }: {
+function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, accountChangesDuringProgressCheck = false, firstFillAt = 0, readyDelay = 0, replacementOnOpen, progressWhilePreparingComposer }: {
   allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
   progressOnOpen?: LateProgress; progressOnDispatch?: LateProgress;
   accountChangesDuringProgressCheck?: boolean;
-  firstFillAt?: number; pressDelay?: number;
+  firstFillAt?: number; readyDelay?: number;
+  replacementOnOpen?: { readonly href?: string; readonly label?: string };
+  progressWhilePreparingComposer?: LateProgress;
 }) {
   let now = 0;
   let lateProgress: LateProgress | undefined;
   let replacementInspected = false;
   let replacementAccountChanged = false;
+  let firstHref: string | undefined;
+  let firstReplyHref: string | undefined;
   const opened: string[] = [];
   const closed: string[] = [];
   const frames: string[] = [];
@@ -511,17 +562,39 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         if (resendOpenAt !== undefined) now = resendOpenAt;
         if (progressOnOpen) lateProgress = progressOnOpen;
       }
-      const firstProgress = () => id === "tab-1" ? lateProgress : undefined;
+      const first = id === "tab-1";
+      const firstProgress = () => first ? lateProgress : undefined;
+      const address = first ? url : replacementOnOpen?.href ?? url;
       let sent = false;
+      let readyAt = 0;
+      const href = () => {
+        if (!sent) return address;
+        if (first && firstHref) return firstHref;
+        return chatId || firstProgress() === "chat ID" ? address + "/c" + id : address;
+      };
+      const responseCount = () => Number(sent && (answer !== undefined || response || firstProgress() === "response element"));
+      const send = () => {
+        sent = true;
+        presses.push(id);
+        now = Math.max(now, sendAt);
+        pressTimes.push(now);
+      };
       return {
         id,
-        url: () => sent && (chatId || firstProgress() === "chat ID") ? url + "/c" + id : url,
-        evaluate: <T>(read: () => T) => {
-          if (id === "tab-1") return evaluateInPage(read, url);
-          replacementInspected = true;
-          if (progressOnDispatch) lateProgress = progressOnDispatch;
-          const label = replacementAccountChanged ? "Google Account: Example (other@example.org)" : undefined;
-          return evaluateInPage(read, url, label);
+        url: href,
+        evaluate: <T>(read: (input: never) => T, input?: { action: string }) => {
+          if (!first) {
+            replacementInspected = true;
+            if (progressOnDispatch) lateProgress = progressOnDispatch;
+          } else if (input?.action === "progress" && replacementInspected && accountChangesDuringProgressCheck) {
+            replacementAccountChanged = true;
+          }
+          const label = first ? undefined : replacementAccountChanged ? "Google Account (other@example.org)" : replacementOnOpen?.label;
+          return evaluateInPage(read, href(), { input, label, now: () => now, send, responses: responseCount, ready: () => {
+            if (!first && progressWhilePreparingComposer) lateProgress = progressWhilePreparingComposer;
+            now = Math.max(now, readyAt);
+            return true;
+          } });
         },
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
@@ -532,44 +605,33 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             now += timeout + overrun;
             throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
           },
-          count: () => {
-            if (id === "tab-1" && selector === "model-response" && replacementInspected && accountChangesDuringProgressCheck) {
-              replacementAccountChanged = true;
-            }
-            return Number(sent && (answer !== undefined
-              ? selector === "model-response" || selector.endsWith(".markdown")
-              : (response || firstProgress() === "response element") && selector === "model-response"));
-          },
-          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer }) }),
+          count: () => selector === "model-response" || selector.endsWith(".markdown") ? responseCount() : 0,
+          nth: () => ({ evaluate: () => ({ href: first ? firstReplyHref ?? href() : href(), label: "Google Account: Example (" + email + ")", text: answer }) }),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({
           waitFor: () => {},
-          fill: () => { if (id === "tab-1") now = firstFillAt; },
-          press: (_key: string, options?: { timeout: number }) => {
-            if (options && pressDelay > options.timeout) {
-              now += options.timeout;
-              throw new Error(`locator.press: timed out after ${options.timeout}ms`);
-            }
-            sent = true;
-            presses.push(id);
-            now = Math.max(now + pressDelay, sendAt);
-            pressTimes.push(now);
+          fill: () => {
+            if (first) now = firstFillAt;
+            readyAt = now + readyDelay;
           },
         }),
       };
     },
     closeTab: (tab: { id: string }) => { closed.push(tab.id); },
   };
-  return { state, opened, closed, frames, presses, pressTimes, timeouts, startFirst: (progress: LateProgress) => { lateProgress = progress; } };
+  return { state, opened, closed, frames, presses, pressTimes, timeouts,
+    startFirst: (progress: LateProgress) => { lateProgress = progress; },
+    moveFirst: (href: string, replyHref?: string) => { firstHref = href; firstReplyHref = replyHref; },
+  };
 }
 
 test.each([
-  { scenario: "prompt fill reaches the deadline", firstFillAt: 110_000, pressDelay: 0 },
-  { scenario: "prompt fill passes the deadline", firstFillAt: 110_001, pressDelay: 0 },
-  { scenario: "the editor still needs more time to press Enter", firstFillAt: 109_500, pressDelay: 501 },
-])("reports browser_timeout without a first send when $scenario", async ({ firstFillAt, pressDelay }) => {
-  const page = resendPage({ firstFillAt, pressDelay });
+  { scenario: "prompt fill reaches the deadline", firstFillAt: 110_000, readyDelay: 0 },
+  { scenario: "prompt fill passes the deadline", firstFillAt: 110_001, readyDelay: 0 },
+  { scenario: "the composer still needs more time to send", firstFillAt: 109_500, readyDelay: 501 },
+])("reports browser_timeout without a first send when $scenario", async ({ firstFillAt, readyDelay }) => {
+  const page = resendPage({ firstFillAt, readyDelay });
   await pageScript.runInNewContext(page.state);
   await expect(submitPage(page.state)).rejects.toThrow("browser_timeout");
   expect({ sends: page.presses, closed: page.closed }).toEqual({ sends: [], closed: ["tab-1"] });
@@ -619,6 +681,65 @@ test.each([
     opened: extraTab ? ["tab-1", "tab-2"] : ["tab-1"], closed: extraTab ? ["tab-2", "tab-1"] : ["tab-1"],
     presses: ["tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
   });
+});
+
+test.each([
+  { replacementOnOpen: { href: "https://gemini.google.com/u/2/app" } },
+  { replacementOnOpen: { label: "Google Account (other@example.org)" } },
+])("validates a newly opened replacement before recovering a late first reply %p", async ({ replacementOnOpen }) => {
+  const fixture = resendPage({ progressOnOpen: "chat ID", replacementOnOpen });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+
+  await expect(page.prepare()).rejects.toThrow("account_mismatch");
+  expect({ sends: fixture.presses, closed: fixture.closed, frames: fixture.frames }).toEqual({
+    sends: ["tab-1"], closed: ["tab-2", "tab-1"], frames: ["GEMINATION_RESEND/1"],
+  });
+});
+
+test.each([500, 2_000])("keeps a legacy reply that starts during replacement readiness in %i ms", async readyDelay => {
+  const fixture = resendPage({ resendOpenAt: 79_000, readyDelay, progressWhilePreparingComposer: "response element" });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  await submitPage(fixture.state);
+  await page.finish();
+
+  expect({ sends: fixture.presses, closed: fixture.closed, frames: fixture.frames }).toEqual({
+    sends: ["tab-1"], closed: ["tab-2", "tab-1"], frames: ["GEMINATION_RESEND/1", 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}'],
+  });
+});
+
+test("allows a stalled legacy chat to be replaced after a root query or fragment change", async () => {
+  const fixture = resendPage({ answers: [undefined, "replacement reply"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  fixture.moveFirst("https://gemini.google.com/u/1/app?view=chat#section");
+  await page.finish();
+  await submitPage(fixture.state);
+  await page.finish();
+
+  expect({ sends: fixture.presses, frames: fixture.frames }).toEqual({
+    sends: ["tab-1", "tab-2"], frames: ["GEMINATION_RESEND/1", 'GEMINATION_REPLY/1 {"text":"replacement reply"}'],
+  });
+});
+
+test.each([false, true])("reads a legacy reply only from its assigned chat ID (changed %p)", async changed => {
+  const fixture = resendPage({ answers: ["original reply"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  const href = "https://gemini.google.com/u/1/app/original";
+  fixture.moveFirst(href, changed ? "https://gemini.google.com/u/1/app/other" : href + "#section");
+
+  if (changed) await expect(page.finish(true)).rejects.toThrow("conversation_mismatch");
+  else await page.finish(true);
+  expect(fixture.presses).toEqual(["tab-1"]);
+  expect(fixture.frames).toEqual(changed ? [] : ['GEMINATION_REPLY/1 {"text":"original reply"}']);
 });
 
 test("rejects a same-address account switch during the final first-chat progress check", async () => {
@@ -674,10 +795,10 @@ test("waits for a longer minimum send interval before pressing Enter on the rese
 });
 
 test.each([
-  { scenario: "the second tab opens too late", resendOpenAt: 85_000, pressDelay: 0 },
-  { scenario: "the keypress would consume the reply margin", resendOpenAt: 79_000, pressDelay: 2_000 },
-])("reports browser_timeout without a second send when $scenario", async ({ resendOpenAt, pressDelay }) => {
-  const page = resendPage({ resendOpenAt, pressDelay });
+  { scenario: "the second tab opens too late", resendOpenAt: 85_000, readyDelay: 0 },
+  { scenario: "the composer wait consumes the reply margin", resendOpenAt: 79_000, readyDelay: 2_000 },
+])("reports browser_timeout without a second send when $scenario", async ({ resendOpenAt, readyDelay }) => {
+  const page = resendPage({ resendOpenAt, readyDelay });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
@@ -686,8 +807,8 @@ test.each([
     .toEqual({ frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1"] });
 });
 
-test("can send again when the keypress leaves exactly 30 seconds for the reply", async () => {
-  const page = resendPage({ resendOpenAt: 79_000, pressDelay: 1_000, answers: [undefined, "answer from tab-2"] });
+test("can send again when composer readiness leaves exactly 30 seconds for the reply", async () => {
+  const page = resendPage({ resendOpenAt: 79_000, readyDelay: 1_000, answers: [undefined, "answer from tab-2"] });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
@@ -735,7 +856,7 @@ function pickerPage({
   replacementFails, closeFails = false, onFill, pickerChange, accountChangesBeforeChoice = false,
   onPickerOpen, onPickerEscape, onCheckedModeRead, visiblePage,
   onModeRead,
-  onLevelRead,
+  onLevelRead, onLevelChecked, onComposerReady,
   allowResend = true, elapsedBeforePage = 0,
   replacementHrefOnFill, replacementAccountOnFill, slowPreparation,
 }: {
@@ -753,6 +874,8 @@ function pickerPage({
   visiblePage?: (tab: string) => { href: string; email: string };
   onModeRead?: () => void;
   onLevelRead?: () => void;
+  onLevelChecked?: (label: string) => void;
+  onComposerReady?: (tab: string) => void;
   pickerChange?: PickerChange;
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
@@ -807,6 +930,7 @@ function pickerPage({
   const closeMenu = () => { open = false; submenuOpen = false; };
   const browser = {
     URL,
+    setTimeout, clearTimeout,
     Date: { now: () => now },
     request: { email, prompt: "fixture", allowResend, webModel, listModels, driverDeadline: 115_000 },
     console: { log: (line: string) => { if (line.startsWith("GEMINATION_")) trace.frames.push(line); } },
@@ -833,7 +957,47 @@ function pickerPage({
       };
       const accountLabel = () => "Google Account: Example (" +
         (visiblePage?.(id).email ?? visibleAccount ?? (sent && otherAccountAfterSend ? "other@example.org" : email)) + ")";
+      const responseCount = () => {
+        if (id === "tab-1" && trace.frames.includes("GEMINATION_RESEND/1") &&
+            (replacementFails === "first progress check" || (replacementFails === "second progress check" && trace.opened.length === 2))) {
+          throw new Error("stalled progress is unavailable");
+        }
+        return Number(sent && answer() !== undefined);
+      };
+      const send = () => {
+        sent = true;
+        trace.sends.push(checked);
+        thinking.sent.push(thinking.selected[checked] ?? "");
+        if (userChoice) checked = userChoice;
+        if (userLevel) thinking.selected[checked] = userLevel;
+      };
+      const modeClick = (mode: string) => {
+        if (!open || !pickerModes.some(item => item.id === mode)) timedOut("click");
+        trace.choices.push(mode);
+        if (!sticky) checked = mode;
+        closeMenu();
+      };
+      const levelClick = (label: string) => {
+        thinking.choices.push(label);
+        if (!stickyLevel) thinking.selected[checked] = label;
+        if (levelClickCloses) closeMenu();
+        if (sent && label === level) {
+          if (afterLevelRestore?.mode) checked = afterLevelRestore.mode;
+          if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
+        }
+      };
+      const geometry = { isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }] };
+      const modeNode = (mode: { id: string; label: string }): object => ({ ...item(mode), ...geometry, ownerDocument: pickerDocument, click: () => modeClick(mode.id) });
+      const levelNode = (label: string) => {
+        const option = levelItem(label);
+        return {
+          ...option, ...geometry, ownerDocument: pickerDocument,
+          getAttribute: (name: string) => name === "role" ? "menuitem" : option.getAttribute(name),
+          click: () => levelClick(label),
+        };
+      };
       const pickerDocument = {
+        get defaultView(): { document: object } { return { document: pickerDocument }; },
         location: { get href() { return visiblePage?.(id).href ?? visibleHref; } },
         querySelector(selector: string) {
           if (selector.startsWith("a.mavatar-footer-left")) return { getAttribute: accountLabel };
@@ -842,15 +1006,20 @@ function pickerPage({
           }
           return null;
         },
-        querySelectorAll(selector: string) {
+        querySelectorAll(selector: string): object[] {
+          if (selector === "model-response") return Array.from({ length: responseCount() }, () => ({}));
+          if (selector.includes("send-button-container")) {
+            onComposerReady?.(id);
+            return [{ ...geometry, ownerDocument: pickerDocument, click: send }];
+          }
           const selected = pickerModes.find(mode => mode.id === checked);
-          return selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]' && open && selected ? [item(selected)] : [];
+          return selector === '[role="menuitemradio"][data-mode-id][aria-checked="true"]' && open && selected ? [modeNode(selected)] : [];
         },
         getElementById(id: string) {
           if (id !== menuId || !submenuOpen) return null;
           return {
             contains: (node: { getAttribute(name: string): string | null }) => node.getAttribute("role") === "menuitem",
-            querySelectorAll: () => (levels[checked] ?? []).map(levelItem),
+            querySelectorAll: (): object[] => (levels[checked] ?? []).map(levelNode),
           };
         },
       };
@@ -933,15 +1102,14 @@ function pickerPage({
             nth: (i: number) => ({
               isVisible: () => shown()[i] !== undefined,
               waitFor: ({ state: wanted }: { state: string }) => { if ((shown()[i] !== undefined) !== (wanted === "visible")) timedOut("waitFor"); },
-              evaluate: <T>(read: (node: unknown, argument?: string) => T, argument?: string) => {
+              evaluate: <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
                 const label = shown()[i];
                 if (label === undefined) return timedOut("evaluate");
-                const option = levelItem(label);
-                const result = read({
-                  ...option, ownerDocument: pickerDocument,
-                  getAttribute: (name: string) => name === "role" ? "menuitem" : option.getAttribute(name),
-                }, argument);
-                if (!levelListRead) {
+                const option = levelNode(label);
+                let observedOption = false;
+                const result = read({ ...option, get ownerDocument() { observedOption = true; return pickerDocument; } }, argument);
+                if (observedOption && typeof argument !== "string") onLevelChecked?.(label);
+                if (typeof argument === "string" && !levelListRead) {
                   levelListRead = true;
                   if (restoreOpens === 2) changePicker("reopened level read");
                   onLevelRead?.();
@@ -950,14 +1118,8 @@ function pickerPage({
               },
               click: () => {
                 const label = shown()[i];
-                if (label === undefined) timedOut("click");
-                thinking.choices.push(label!);
-                if (!stickyLevel) thinking.selected[checked] = label!;
-                if (levelClickCloses) closeMenu();
-                if (sent && label === level) {
-                  if (afterLevelRestore?.mode) checked = afterLevelRestore.mode;
-                  if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
-                }
+                if (label === undefined) return timedOut("click");
+                levelClick(label);
               },
             }),
           };
@@ -965,17 +1127,12 @@ function pickerPage({
         const option = selector.match(/^\[role="menuitemradio"\]\[data-mode-id="(\w+)"\]$/)?.[1];
         if (option) {
           return {
-            evaluate: <T>(read: (node: unknown) => T) => {
+            evaluate: <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
               const mode = pickerModes.find(mode => mode.id === option);
               if (!open || !mode) return timedOut("evaluate");
-              return read({ ...item(mode), ownerDocument: pickerDocument });
+              return read(modeNode(mode), argument);
             },
-            click: () => {
-              if (!open || !pickerModes.some(mode => mode.id === option)) timedOut("click");
-              trace.choices.push(option);
-              if (!sticky) checked = option;
-              closeMenu();
-            },
+            click: () => modeClick(option),
             waitFor: ({ state: wanted }: { state: string }) => { if (wanted !== "hidden" || open) timedOut("waitFor"); },
           };
         }
@@ -989,14 +1146,8 @@ function pickerPage({
               timedOut("waitFor");
             }
           },
-          count: () => {
-            if (id === "tab-1" && selector === "model-response" && trace.frames.includes("GEMINATION_RESEND/1") &&
-                (replacementFails === "first progress check" || (replacementFails === "second progress check" && trace.opened.length === 2))) {
-              throw new Error("stalled progress is unavailable");
-            }
-            return Number(sent && answer() !== undefined && (selector === "model-response" || selector.endsWith(".markdown")));
-          },
-          nth: () => ({ evaluate: () => ({ href: url, label: "Google Account: Example (" + email + ")", text: answer() }) }),
+          count: () => selector === "model-response" || selector.endsWith(".markdown") ? responseCount() : 0,
+          nth: () => ({ evaluate: () => ({ href: pickerDocument.location.href, label: accountLabel(), text: answer() }) }),
           getAttribute: (_name: string, options?: { timeout: number }) => {
             if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
               delayPreparation("account label", options?.timeout);
@@ -1006,8 +1157,10 @@ function pickerPage({
         };
       };
       return {
-        id, url: () => visibleHref, locator,
-        evaluate: <T>(read: () => T) => evaluateInPage(read, visiblePage?.(id).href ?? visibleHref, accountLabel()),
+        id, url: () => visibleHref, locator, pickerDocument, send,
+        evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, pickerDocument.location.href, {
+          input, document: pickerDocument, now: () => now,
+        }),
         getByRole: () => ({
           waitFor: () => {},
           fill: (_value: string, options?: { timeout: number }) => {
@@ -1020,13 +1173,6 @@ function pickerPage({
               visibleAccount = replacementAccountOnFill ?? visibleAccount;
             }
             onFill?.(id);
-          },
-          press: () => {
-            sent = true;
-            trace.sends.push(checked);
-            thinking.sent.push(thinking.selected[checked] ?? "");
-            if (userChoice) checked = userChoice;
-            if (userLevel) thinking.selected[checked] = userLevel;
           },
         }),
       };
@@ -1123,23 +1269,29 @@ function historyPage(options: HistoryFixture = {}) {
     if (!options.fresh) page.changeSelection({ mode: (options.savedMode ?? quick).id, thinking: options.savedLevel });
     const role = tab.getByRole();
     const send = () => {
-      role.press();
+      tab.send();
       if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
       if (view.answered) transcript.push(element("div", "new answer"));
     };
     const makeDocument = () => ({
       get defaultView(): { document: object } { return { document: doc }; },
       readyState: "complete",
-      querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector),
+      querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector) ?? tab.pickerDocument.querySelector(selector),
       querySelectorAll(selector: string): object[] {
         if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
           return [{ closest: () => null, getClientRects: () => [{ width: 12, height: 12 }] }];
         }
         if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block], querySelector: () => ({}) }));
-        if (selector.includes("send-button-container") && (view.sendEnabled || !selector.includes(":enabled"))) return [{
-          ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send,
-        }];
-        return [];
+        if (selector.includes("send-button-container")) {
+          if (!view.sendEnabled && selector.includes(":enabled")) return [];
+          return [{ ownerDocument: doc, isConnected: true, closest: () => null,
+            getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send }];
+        }
+        return tab.pickerDocument.querySelectorAll(selector).map(node => ({ ...node, ownerDocument: doc }));
+      },
+      getElementById(id: string) {
+        const menu = tab.pickerDocument.getElementById(id);
+        return menu ? { querySelectorAll: () => menu.querySelectorAll().map(node => ({ ...node, ownerDocument: doc })) } : null;
       },
     });
     let doc = makeDocument();
@@ -1152,8 +1304,8 @@ function historyPage(options: HistoryFixture = {}) {
     });
     return { ...tab,
       url: () => options.reportedHref ?? view.href,
-      evaluate<T>(read: () => T) {
-        const snapshot = tab.evaluate(read);
+      evaluate<T>(read: (input: never) => T, input?: object) {
+        const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc });
         if (nextDocumentAccount) {
           view.email = nextDocumentAccount;
           nextDocumentAccount = undefined;
@@ -1189,7 +1341,6 @@ function historyPage(options: HistoryFixture = {}) {
       },
       getByRole: () => ({ ...role, evaluate,
         fill(value: string) { view.prompt = value; role.fill(value); },
-        press() { if (!options.fresh) throw new Error("unbound keypress"); send(); },
       }),
     };
   };
@@ -1276,11 +1427,6 @@ test.each(["mode", "thinking level", "unchanged", "cooldown"] as const)("recheck
   if (scenario === "mode") page.changeSelection({ mode: carbon.id });
   if (scenario === "thinking level") page.changeSelection({ thinking: "Low" });
   page.view.sendEnabled = true;
-  if (scenario === "mode" || scenario === "thinking level") {
-    await expect(api.submit(false)).rejects.toThrow("web_model_mismatch");
-    expect(page.trace.sends).toEqual([]);
-    return;
-  }
   expect(await api.submit(false)).toBe(false);
   expect(page.trace.frames).toEqual(["GEMINATION_WAIT_FOR_SEND/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
   expect(page.trace.sends).toEqual([]);
@@ -1290,8 +1436,59 @@ test.each(["mode", "thinking level", "unchanged", "cooldown"] as const)("recheck
   } else {
     expect(await api.submit(false)).toBe(true);
     expect(page.trace.sends).toEqual([quick.id]);
+    expect(page.thinking.sent).toEqual(["High"]);
     await api.finish();
   }
+});
+
+test.each(["one send", "fourth change before sending", "fourth change before replacing"] as const)("bounds picker reselection across the request: %s", async scenario => {
+  const page = historyPage({ fresh: true, initialMode: quick, webModel: { ...quick, thinking: "High" },
+    answers: scenario === "fourth change before replacing" ? [undefined] : undefined });
+  page.view.answered = scenario !== "fourth change before replacing";
+  page.changeSelection({ thinking: "High" });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+
+  for (const change of [{ mode: carbon.id }, { thinking: "Medium" }, { mode: primary.id }]) {
+    page.changeSelection(change);
+    await expect(api.submit(false)).resolves.toBe(false);
+    expect(page.trace.sends).toEqual([]);
+  }
+
+  if (scenario === "fourth change before sending") {
+    page.changeSelection({ thinking: "Low" });
+    await expect(api.submit(false)).rejects.toThrow("web_model_mismatch");
+    expect(page.trace.sends).toEqual([]);
+    expect(page.thinking.choices).toEqual(["High"]);
+  } else {
+    await expect(api.submit(false)).resolves.toBe(true);
+    await api.finish();
+    if (scenario === "fourth change before replacing") {
+      expect(page.trace.frames.at(-1)).toBe("GEMINATION_RESEND/1");
+      page.changeSelection({ mode: carbon.id });
+      await expect(api.prepare()).rejects.toThrow("web_model_mismatch");
+      expect(page.trace.choices).toEqual([quick.id, quick.id]);
+    } else expect(page.thinking.choices).toEqual(["High", "Medium"]);
+    expect(page.trace.sends).toEqual([quick.id]);
+    expect(page.thinking.sent).toEqual(["High"]);
+  }
+  if (scenario !== "fourth change before replacing") expect(page.trace.choices).toEqual([quick.id, quick.id, primary.id]);
+  expect(page.trace.fills).toEqual([quick.id]);
+});
+
+test("refuses a renamed mode at dispatch after the host rechecks the cooldown", async () => {
+  const page = historyPage({ fresh: true, initialMode: quick, webModel: quick });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  expect(await api.submit(false)).toBe(false);
+  expect(page.trace.frames).toEqual(["GEMINATION_RECHECK_COOLDOWN/1"]);
+
+  page.changeSelection({ label: "Quick Pro" });
+  await expect(api.submit(false)).rejects.toThrow("web_model_mismatch");
+  expect(page.trace.sends).toEqual([]);
+  expect(page.trace.choices).toEqual([]);
 });
 
 test.each([false, true])("checks both tabs before recovering a first reply during delayed picker failure (account changed %p)", async changedAccount => {
@@ -1362,7 +1559,7 @@ test.each(["ready control", "picker read"] as const)("reports timeout if the del
   expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
 });
 
-test.each([false, true])("verifies the user's already open picker without toggling it closed (level menu open %p)", async levelOpen => {
+test.each([false, true])("reuses the user's already open picker for verification before reopening it for dispatch (level menu open %p)", async levelOpen => {
   const page = historyPage({ fresh: true, webModel: { ...quick, thinking: "High" } });
   await pageScript.runInNewContext(page.state);
   const api = page.state.gemination!;
@@ -1375,8 +1572,8 @@ test.each([false, true])("verifies the user's already open picker without toggli
   const clicks = page.trace.menuClicks;
   const levelOpens = page.thinking.opens;
   expect(await api.submit(false)).toBe(false);
-  expect(page.trace.menuClicks).toBe(clicks);
-  expect(page.thinking.opens).toBe(levelOpens + Number(!levelOpen));
+  expect(page.trace.menuClicks).toBe(clicks + 1);
+  expect(page.thinking.opens).toBe(levelOpens + Number(!levelOpen) + 1);
   expect(await api.submit(false)).toBe(true);
   await api.finish();
   expect(page.trace.sends).toEqual([quick.id]);
@@ -1457,7 +1654,7 @@ test.each([
     expect(page.trace.sends).toEqual([]);
   } else {
     expect(await api.submit(false)).toBe(false);
-    expect(page.trace.menuClicks - clicks).toBe(2);
+    expect(page.trace.menuClicks - clicks).toBe(3);
     expect(await api.submit(false)).toBe(true);
     await api.finish();
     expect(page.trace.sends).toEqual([quick.id]);
@@ -2012,6 +2209,45 @@ test.each([
     .toEqual({ sends: [], closed: ["tab-1 " + final], changes: [], selected: { [quick.id]: "Low", [carbon.id]: "Low" } });
 });
 
+test.each(["choosing", "restoring"] as const)("clicks the validated thinking level if the submenu reorders while %s", async action => {
+  const available = [...quickLevels];
+  const fixture = pickerPage({
+    webModel: { ...quick, thinking: "High" }, checkedMode: quick, levels: { [quick.id]: available },
+    onLevelChecked(label) { if (label === (action === "choosing" ? "High" : "Low")) available.reverse(); },
+  });
+
+  await runPage(fixture.state);
+  expect({ sends: fixture.thinking.sent, clicks: fixture.thinking.choices, final: fixture.thinking.selected[quick.id] }).toEqual({
+    sends: ["High"], clicks: ["High", "Low"], final: "Low",
+  });
+});
+
+test.each([carbon.id, quick.id])("restores the mode actually displaced by the forward click (%s)", async original => {
+  let openings = 0;
+  const page = pickerPage({
+    webModel: quick,
+    onPickerOpen() { if (++openings === 2) page.changeSelection({ mode: original }); },
+  });
+
+  await runPage(page.state);
+  expect({ sends: page.trace.sends, choices: page.trace.choices, closed: page.trace.closed }).toEqual({
+    sends: [quick.id], choices: original === quick.id ? [] : [quick.id, original], closed: ["tab-1 " + original],
+  });
+});
+
+test.each(["Medium", "High"])("restores the thinking level actually displaced by the forward click (%s)", async original => {
+  let openings = 0;
+  const page = pickerPage({
+    webModel: { ...quick, thinking: "High" }, checkedMode: quick,
+    onPickerOpen() { if (++openings === 2) page.changeSelection({ thinking: original }); },
+  });
+
+  await runPage(page.state);
+  expect({ sends: page.thinking.sent, choices: page.thinking.choices, final: page.thinking.selected[quick.id] }).toEqual({
+    sends: ["High"], choices: original === "High" ? [] : ["High", original], final: original,
+  });
+});
+
 test.each([
   { scenario: "not asked to list models", options: {}, menuClicks: 0, frame: 'GEMINATION_REPLY/1 {"text":"answer"}' },
   { scenario: "asked to list models", options: { listModels: true }, menuClicks: 1, frame: listedReply("answer", primary, []) },
@@ -2118,16 +2354,18 @@ test.each([
     .toEqual({ opened: ["tab-1"], closed: ["tab-1 " + primary.id], sends: [], choices: [...choices], menuClicks, levels: [...levels], final: "Low" });
 });
 
-test("keeps the requested thinking level through a resend and puts the account's level back once", async () => {
+test.each([false, true])("restores the requested mode and level after a resend (user changed modes %p)", async changed => {
   const page = pickerPage({ webModel: { ...quick, thinking: "High" }, answers: [undefined, "second chat"] });
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
   await page.state.gemination!.finish();
+  if (changed) page.changeSelection({ mode: carbon.id });
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[quick.id] }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + primary.id], frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels)],
-    choices: [quick.id, primary.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
+    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + (changed ? carbon.id : primary.id)],
+    frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels)],
+    choices: changed ? [quick.id, quick.id, carbon.id] : [quick.id, primary.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
   });
 });
 
@@ -2338,7 +2576,10 @@ test.each([
   { scenario: "filling the replacement chat as the first reply starts", target: "tab-2", navigations: 2, lateReply: true },
   { scenario: "verifying the first chat's picker after fill", target: "tab-1", navigations: 1, lateReply: false, duringPicker: true },
   { scenario: "verifying the replacement chat's picker after fill", target: "tab-2", navigations: 2, lateReply: false, duringPicker: true },
-])("checks machine cooldown before Enter when it starts while $scenario", async ({ target, navigations, lateReply, duringPicker }) => {
+  { scenario: "checking the first legacy composer", target: "tab-1", navigations: 1, lateReply: false, duringReady: true },
+  { scenario: "checking the replacement legacy composer", target: "tab-2", navigations: 2, lateReply: false, duringReady: true },
+  { scenario: "checking the replacement legacy composer as the first reply starts", target: "tab-2", navigations: 2, lateReply: true, duringReady: true },
+])("checks machine cooldown before dispatch when it starts while $scenario", async ({ target, navigations, lateReply, duringPicker, duringReady }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   const cooldownPath = join(dir, "network");
   const tracePath = join(dir, "page-trace.json");
@@ -2354,19 +2595,24 @@ test.each([
       const evaluateInPage = ${evaluateInPage.toString()};
       const pickerPage = ${pickerPage.toString()};
       let cooldownOnModeRead = false;
+      let cooldownStarted = false;
       const startCooldown = () => {
+        cooldownStarted = true;
         cooldownOnModeRead = false;
         writeFileSync(${JSON.stringify(cooldownPath)}, '{"until":"2099-12-31T23:59:59Z","code":"google_sorry"}');
         if (${lateReply}) page.startFirst("first chat");
       };
       const page = pickerPage({
-        webModel: { ...quick, thinking: "High" }, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},
+        webModel: ${duringReady ? "undefined" : '{ ...quick, thinking: "High" }'}, answers: ${target === "tab-1" ? '["first chat"]' : '[undefined, "second chat"]'},
         onFill(tab) {
-          if (tab !== ${JSON.stringify(target)}) return;
+          if (${Boolean(duringReady)} || tab !== ${JSON.stringify(target)}) return;
           if (${Boolean(duringPicker)}) cooldownOnModeRead = true;
           else startCooldown();
         },
         onModeRead() { if (cooldownOnModeRead) startCooldown(); },
+        onComposerReady(tab) {
+          if (${Boolean(duringReady)} && !cooldownStarted && tab === ${JSON.stringify(target)}) startCooldown();
+        },
       });
       const context = createContext(page.state);
       return async code => {
@@ -2383,18 +2629,20 @@ test.each([
         }
       };
     })()`);
-    const result = await runDriver(aside, "fixture", true, { cooldownPath, webModel: { ...quick, thinking: "High" } });
+    const result = await runDriver(aside, "fixture", true, { cooldownPath, webModel: duringReady ? undefined : { ...quick, thinking: "High" } });
+    const model = duringReady ? primary.id : quick.id;
     if (lateReply) {
       expect({ ...result, raw: JSON.parse(result.raw) }).toEqual({
-        raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number), models: [primary, { ...quick, thinking: quickLevels }, carbon] },
+        raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number),
+          ...(duringReady ? {} : { models: [primary, { ...quick, thinking: quickLevels }, carbon] }) },
         error: "navigations=2", code: 0,
       });
     } else {
       expect(result).toEqual({ raw: "", error: `navigations=${navigations}\ngoogle_sorry_cooldown`, code: 76 });
     }
     expect(JSON.parse(readFileSync(tracePath, "utf8"))).toEqual({
-      fills: navigations === 1 ? [quick.id] : [quick.id, quick.id], sends: navigations === 1 ? [] : [quick.id], level: "Low",
-      closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply ? quick.id : primary.id), "tab-1 " + primary.id],
+      fills: navigations === 1 ? [model] : [model, model], sends: navigations === 1 ? [] : [model], level: "Low",
+      closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply ? model : primary.id), "tab-1 " + primary.id],
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -2479,6 +2727,8 @@ test.each([
   { scenario: "a late first reply appears despite a shared cooldown", record: '{"until":"2099-12-31T23:59:59Z"}', blocked: true, lateReply: true },
   { scenario: "the shared record is unreadable", record: "{", blocked: true },
   { scenario: "the cooldown timestamp omits seconds", record: '{"until":"2001-01-01T00:00Z","code":"google_sorry"}', blocked: true },
+  { scenario: "the expired record contains a non-string code", record: '{"until":"2001-01-01T00:00:00Z","code":123}', blocked: true },
+  { scenario: "the expired record contains a null code", record: '{"until":"2001-01-01T00:00:00Z","code":null}', blocked: false },
   { scenario: "the shared cooldown expires", record: '{"until":"2001-01-01T00:00:00Z","code":"google_sorry"}', blocked: false },
   { scenario: "the nanosecond cooldown expires", record: '{"until":"2001-01-01T00:00:00.123456789Z","code":"google_sorry"}', blocked: false },
 ])("checks whether a resend is allowed when $scenario as the first chat stalls", async ({ record, blocked, lateReply }) => {
