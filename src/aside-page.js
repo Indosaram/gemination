@@ -1114,7 +1114,7 @@ async function openSavedChat() {
   await closeOwned(tab);
   active();
   savedHref = root.origin + root.pathname + "/" + continuation.id;
-  tab = await openTab(savedHref);
+  tab = await openOwnedTab(savedHref);
   navigations++;
   // A tab that opens after cancellation started waits for nothing: cancel
   // reads it for Google's refusal as soon as this operation stops.
@@ -1127,6 +1127,34 @@ async function openSavedChat() {
 // The request's still-open tabs.
 function ownedTabs() {
   return [...new Set([tab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+}
+
+// Tab openings still in flight. Cancellation waits for them within its
+// window, so a tab whose handle arrives after the client disconnected is still
+// read for Google's refusal.
+const openings = new Set();
+
+async function openOwnedTab(url) {
+  const opening = openTab(url);
+  openings.add(opening);
+  try {
+    return await opening;
+  } finally {
+    openings.delete(opening);
+  }
+}
+
+// The tabs whose pending openings settle before until.
+async function settledOpenings(until) {
+  if (!openings.size) return [];
+  const arrived = [];
+  let timer;
+  const settled = Promise.allSettled([...openings]).then(results => {
+    for (const result of results) if (result.status === "fulfilled" && result.value) arrived.push(result.value);
+  });
+  await Promise.race([settled, new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, until - Date.now())); })]);
+  clearTimeout(timer);
+  return [...arrived];
 }
 
 async function cancelAndClose() {
@@ -1144,14 +1172,21 @@ async function cancelAndClose() {
   };
   const checked = ownedTabs();
   await refusalChecks(checked);
+  // A tab still opening is waited for while a read of it still fits in the
+  // window, and read once its handle arrives, whether or not its opener has
+  // assigned it yet. One that arrives later is left to its opener, which stops
+  // at active() and checks and closes it in failSubmit, and to Aside, which
+  // closes the session's tabs when the driver disconnects.
+  const arrived = (await settledOpenings(actionDeadline - finalReadBudget)).filter(chat => !checked.includes(chat));
+  if (!googleSorry) await refusalChecks(arrived.filter(chat => !closedTabs.has(chat)));
   try {
     await changingPreference;
   } catch {
     // A failed picker change can still require restoration.
   }
   // A tab the pending operation opened meanwhile gets the same check.
-  const chats = ownedTabs();
-  if (!googleSorry) await refusalChecks(chats.filter(chat => !checked.includes(chat)));
+  const chats = [...new Set([...ownedTabs(), ...arrived])].filter(chat => !closedTabs.has(chat));
+  if (!googleSorry) await refusalChecks(chats.filter(chat => !checked.includes(chat) && !arrived.includes(chat)));
   tab = stalled?.tab ?? tab;
   await putBack();
   await Promise.allSettled(chats.map(closeOwned));
@@ -1343,7 +1378,7 @@ globalThis.gemination = {
       active();
       if (continuation && navigations) throw new Error("conversation_mismatch");
       if (await resumeFirstChat()) return false;
-      const candidate = await openTab(chatRoot);
+      const candidate = await openOwnedTab(chatRoot);
       navigations++;
       if (tab) stalled = { tab, models, canResume };
       canResume = request.includeConversation === true;

@@ -4290,6 +4290,37 @@ test("reports Google's refusal when the saved chat opens with a challenge after 
   expect({ prepared: await prepared, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ prepared: "google_sorry", fills: [], sends: [] });
 }, 12_000);
 
+// A tab whose handle is still on its way when the client disconnects is
+// waited for, read and closed by cancel itself before it returns, so a
+// challenge it opened on reaches the host's cooldown report although nothing
+// owned the tab when cancel began. Here the abandoned prepare can also latch
+// the refusal in the same run of microtasks; the tab closed by the time
+// cancel returns is what shows cancel handled it.
+test("reports Google's refusal when the first tab opens with a challenge after the client disconnected", async () => {
+  const page = historyPage({ fresh: true });
+  const opening = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  let opens = 0;
+  page.state.openTab = async (url: string) => {
+    if (opens++) return openTab(url);
+    opening.resolve();
+    await opened.promise;
+    return openTab(url);
+  };
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  const prepared = api.prepare().catch((error: Error) => error.message);
+  // No tab is owned yet: the first one is still opening when the client disconnects.
+  await opening.promise;
+  const cancelled = api.cancel();
+  page.view.challenge = true;
+  opened.resolve();
+  await cancelled;
+  expect({ googleSorry: api.googleSorry, closed: page.trace.closed }).toEqual({ googleSorry: true, closed: ["tab-1 " + primary.id] });
+  expect({ prepared: await prepared, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ prepared: "google_sorry", fills: [], sends: [] });
+}, 12_000);
+
 test.each([
   { scenario: "filling the first chat", target: "tab-1", navigations: 1, lateReply: false },
   { scenario: "filling the replacement chat", target: "tab-2", navigations: 2, lateReply: false },
