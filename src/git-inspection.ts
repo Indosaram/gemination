@@ -191,9 +191,11 @@ export async function openApprovedGitRepository(
       ...overrides.flatMap(([key, value], position) => [[`GIT_CONFIG_KEY_${position}`, key], [`GIT_CONFIG_VALUE_${position}`, value]] as const),
     ]);
   };
-  // A split index reads entries from a shared index file. A case-folding volume resolves
-  // the name Git opens to entries spelled differently, so ask Git for that exact file and
-  // require a regular file directly in a verified Git directory.
+  // A split index reads entries from a shared index file, which Git opens by its canonical
+  // name `sharedindex.<hex>` in the repository's own Git directory. A case-folding volume
+  // resolves that name to entries spelled differently, so ask Git for the name and look it up
+  // the same way: the canonical name in the verified Git directory must be a regular file.
+  // Only the name is taken from Git's output; the directory it prints is not interpreted.
   const verifySharedIndex = async (): Promise<void> => {
     const shared = await run([...repoGit, "rev-parse", "--shared-index-path"], cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
     if (shared.timedOut || shared.stdoutTruncated || shared.exitCode !== 0 || shared.stderr) {
@@ -201,9 +203,8 @@ export async function openApprovedGitRepository(
     }
     const path = shared.stdout.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
     if (path === "") return;
-    if (!/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(basename(path)) ||
-        !new Set([gitDir, commonDir]).has(canonicalGitDirectory(cwd, dirname(path))) ||
-        !lstatSync(resolve(cwd, path), { throwIfNoEntry: false })?.isFile()) {
+    const name = path.match(/(?:^|[\\/])(sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64}))$/)?.[1];
+    if (!name || !lstatSync(join(gitDir, name), { throwIfNoEntry: false })?.isFile()) {
       throw new SecurityError("Git index cannot be verified");
     }
   };

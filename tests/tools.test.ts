@@ -1077,6 +1077,29 @@ console.log("written");`;
     }
   });
 
+  // A linked worktree keeps its split index's shared file in its own Git directory.
+  test("git_inspect reads a split index in a linked worktree", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "main checkout");
+    const linked = join(base, "linked checkout");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "worktree fixture");
+    runFixtureGit(repo, "worktree", "add", "-q", "-b", "linked", linked);
+    runFixtureGit(linked, "update-index", "--split-index");
+    writeFileSync(join(linked, "sample.txt"), "linked change\n");
+
+    const { client, close } = await connectTestClient({ roots: [base], allowShell: false });
+    try {
+      expect(parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "status", path: linked } })))
+        .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("sample.txt") });
+    } finally {
+      await close();
+    }
+  });
+
   test.skipIf(process.platform === "win32")("git_inspect declines ambiguous newline-delimited repository paths", async () => {
     // Discovery reports paths relative to the folder, so the newline must be in a reported path.
     const repo = join(realpathSync(workspaceDir), "newline metadata checkout");
