@@ -74,3 +74,26 @@ export function makeMockCli(dir: string, baseName: string, jsBody: string): stri
   chmodSync(shPath, 0o755);
   return shPath;
 }
+
+const WINDOWS_REMOVAL_LOCKS: Record<string, true> = { EBUSY: true, EPERM: true, ENOTEMPTY: true };
+
+/**
+ * Remove a directory that held mock CLIs. Windows can keep a mock executable or its module
+ * locked for a moment after the process exits, and nothing reports the release, so a locked
+ * removal is retried with a short linear backoff, like Node's `rmSync` `maxRetries` (which Bun
+ * accepts but does not apply). A lock that outlasts the retries is still thrown.
+ */
+export async function removeMockCliDir(dir: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (process.platform !== "win32" || attempt === 8 || typeof code !== "string" || !Object.hasOwn(WINDOWS_REMOVAL_LOCKS, code)) {
+        throw error;
+      }
+      await Bun.sleep(50 * attempt);
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -20,7 +20,7 @@ import {
   normalizeCustomPublicUrl,
   promptTunnelSelection,
 } from "../src/tunnel-selector.ts";
-import { makeMockCli } from "./helpers/mock-cli.ts";
+import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
 const tempDirs: string[] = [];
 
@@ -30,14 +30,9 @@ function makeTempScript(filename: string, jsBody: string): string {
   return makeMockCli(dir, filename, jsBody);
 }
 
-afterEach(() => {
+afterEach(async () => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Ignore transient Windows binary lock immediately after process kill.
-    }
+    await removeMockCliDir(tempDirs.pop()!);
   }
 });
 

@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { killProcessGracefully } from "../src/platform.ts";
-import { makeMockCli } from "./helpers/mock-cli.ts";
+import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
 const tempDirs: string[] = [];
 
@@ -114,9 +114,9 @@ async function runChooseCli(options: {
   return { stdout, stderr, exitCode };
 }
 
-afterEach(() => {
+afterEach(async () => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    await removeMockCliDir(tempDirs.pop()!);
   }
 });
 

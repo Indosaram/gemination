@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Script } from "node:vm";
-import { makeMockCli } from "./helpers/mock-cli.ts";
+import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
 const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");
@@ -2512,7 +2512,7 @@ test("rereads shared cooldown after delayed picker verification and before dispa
       raw: "", error: "navigations=1\ngoogle_sorry_cooldown", code: 76,
     });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2568,7 +2568,7 @@ test.each([
     }
   } finally {
     signal.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 }, 12_000);
 
@@ -2647,7 +2647,7 @@ test.each([
       closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply ? model : primary.id), "tab-1 " + primary.id],
     });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2678,7 +2678,7 @@ test.each([true, false])("writes only the verified return frame and sends quoted
     expect(JSON.parse(result.raw)).toEqual({ text: email + "\n" + prompt + "\n" + allowResend, sends: 1, lastSendAgeMs: expect.any(Number) });
     expect(result.error).toBe("navigations=1");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2701,7 +2701,7 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2, lastSendAgeMs: expect.any(Number) });
     expect(result.error).toBe("navigations=2");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2720,7 +2720,7 @@ test.each([1, 2])("reports one send and %i navigations when the first reply star
       raw: { text: "first chat", sends: 1, lastSendAgeMs: expect.any(Number) }, error: `navigations=${expectedNavigations}`, code: 0,
     });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2763,7 +2763,7 @@ test.each([
       });
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2781,7 +2781,7 @@ test("asks the page for one resend at most", async () => {
     }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=2\nmissing_verified_browser_reply", code: 1 });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2794,7 +2794,7 @@ test("exits 124 when the browser reply times out", async () => {
       : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\nbrowser_timeout", code: 124 });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2829,7 +2829,7 @@ test.each([
     }`);
     expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: `navigations=${navigations}\n${error}`, code });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2855,7 +2855,7 @@ test("passes the requested web model to the page and reports the modes its picke
       error: "navigations=1", code: 0,
     });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2865,7 +2865,7 @@ test("exits 65 when the page cannot check the requested web model", async () => 
     const aside = await makeMockAside(dir, `() => ({ content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1 web_model_mismatch" }] })`);
     expect(await runDriver(aside, "fixture", true, { webModel: quick })).toEqual({ raw: "", error: "navigations=1\nweb_model_mismatch", code: 65 });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2882,7 +2882,7 @@ test.each([
     const aside = await makeMockAside(dir, `() => { process.exit(13); }`);
     expect(await runDriver(aside, "fixture", true, options)).toEqual({ raw: "", error: "browser_driver_failed", code: 1 });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });
 
@@ -2898,6 +2898,6 @@ test.each([
     const aside = await makeMockAside(dir, `(code, profile, call) => ({ content: [{ type: "text", text: call === 2 ? ${JSON.stringify(frame)} : "GEMINATION_SUBMIT/1 1" }] })`);
     expect(await runDriver(aside, "fixture", true, { listModels: true })).toEqual({ raw: "", error: "navigations=1\nbrowser_driver_failed", code: 1 });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await removeMockCliDir(dir);
   }
 });

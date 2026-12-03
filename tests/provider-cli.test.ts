@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { GATEWAY_VERSION } from "../src/provider-release.ts";
-import { makeMockCli } from "./helpers/mock-cli.ts";
+import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
 const repo = join(import.meta.dir, "..");
 const systemPath = [dirname(process.execPath), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter);
@@ -16,7 +16,7 @@ const providerKey = "local-test-key";
 
 let root: string;
 beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), "gemination-provider-cli-"))); });
-afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+afterEach(() => removeMockCliDir(root));
 
 function run(args: readonly string[], key = "", env: Readonly<Record<string, string>> = {}) {
   return Bun.spawnSync([process.execPath, "--no-env-file", "run", "provider", ...args, "--config-dir", root], {
