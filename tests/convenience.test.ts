@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig, resolveConfigDir } from "../src/config.ts";
@@ -263,6 +263,75 @@ describe("Profile config resolution, lockfile, and LaunchAgent helpers", () => {
 });
 
 describe("Local-only management dashboard & control endpoints", () => {
+  test("Studio omits Git context until the repository discovered above the folder is approved", async () => {
+    const repo = realpathSync(makeTempDir("gemination-studio-repo-"));
+    const folder = join(repo, "approved folder");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "note.txt"), "folder fixture\n");
+    const sibling = join(repo, "sibling.txt");
+    writeFileSync(sibling, "original fixture text\n");
+    const runGit = (...args: string[]) => {
+      const env = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (key.toUpperCase().startsWith("GIT_")) delete env[key];
+      }
+      env.GIT_CONFIG_NOSYSTEM = "1";
+      env.GIT_CONFIG_GLOBAL = join(repo, "unused-config");
+      env.GIT_TEMPLATE_DIR = "";
+      const result = Bun.spawnSync([
+        "git", "-c", "user.name=Git Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgSign=false", ...args,
+      ], { cwd: repo, env, stdout: "pipe", stderr: "pipe" });
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    };
+    runGit("init", "-q", "-b", "main");
+    runGit("add", "sibling.txt");
+    runGit("commit", "-qm", "initial fixture");
+    writeFileSync(sibling, "edited sibling fixture\n");
+
+    const configDir = makeTempDir("gemination-studio-repo-cfg-");
+    const config = { ...defaultConfig(), port: 0, roots: [folder], allowShell: false };
+    const server = startGeminationHttpServer({
+      config, configDir, oauth: new OAuthServer(configDir, config),
+      audit: new AuditLogger(configDir), processManager: new ProcessManager(),
+    });
+    try {
+      const base = server.studioBaseUrl;
+      const html = await (await fetch(base)).text();
+      const csrf = html.match(/<meta name="gemination-csrf" content="([a-f0-9]+)">/)?.[1] ?? "";
+      const post = (route: string, body: Record<string, unknown>) => fetch(`${base}${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemination-Local-Token": csrf },
+        body: JSON.stringify(body),
+      });
+      const pack = async () => {
+        const response = await post("/_local/context-pack", { root: folder, prompt: "Summarize the workspace." });
+        expect(response.status).toBe(200);
+        const { composedPrompt }: { composedPrompt: string } = await response.json();
+        return composedPrompt;
+      };
+      const preview = () => fetch(`${base}/_local/git?root=${encodeURIComponent(folder)}`);
+      const limited = await pack();
+      expect(limited).toContain("note.txt");
+      expect(limited).toContain("Summarize the workspace.");
+      expect(limited).not.toContain("sibling.txt");
+      expect(limited).not.toContain("edited sibling fixture");
+      expect((await preview()).status).toBe(403);
+
+      expect((await post("/_local/roots", { action: "add", path: repo })).status).toBe(200);
+      expect(await pack()).toContain("+edited sibling fixture");
+      const approved = await preview();
+      expect(approved.status).toBe(200);
+      expect(await approved.json()).toMatchObject({
+        isGitRepo: true,
+        status: expect.stringContaining("sibling.txt"),
+        diff: expect.stringContaining("+edited sibling fixture"),
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("dashboard blocks proxied/external requests, gates POSTs with CSRF, and mutates settings/roots/PIN/tokens", async () => {
     const ws1 = realpathSync(makeTempDir("gemination-dash-ws1-"));
     const ws2 = realpathSync(makeTempDir("gemination-dash-ws2-"));

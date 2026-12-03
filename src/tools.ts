@@ -19,8 +19,8 @@ import {
   sha256,
   withFileReceiptWriter,
 } from "./file-receipts.ts";
+import { openApprovedGitRepository } from "./git-inspection.ts";
 import {
-  getGitNullHooksPath,
   killProcessGracefully,
   resolveShellCommand,
 } from "./platform.ts";
@@ -43,16 +43,6 @@ import {
 import type { ToolContext } from "./types.ts";
 
 export const MAX_EDITABLE_FILE_BYTES = 10 * 1024 * 1024;
-export const SAFE_GIT_ARGS = [
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  `core.hooksPath=${getGitNullHooksPath()}`,
-  "-c",
-  "diff.external=",
-  "-c",
-  "core.pager=cat",
-] as const;
 
 const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
 
@@ -286,6 +276,14 @@ async function runBoundedSubprocess(
     if (killTimer) clearTimeout(killTimer);
     if (drainTimer) clearTimeout(drainTimer);
   }
+}
+
+export function openWorkspaceGit(
+  cwd: string,
+  { config, configDir }: Pick<ToolContext, "config" | "configDir">,
+  timeoutMs: number,
+) {
+  return openApprovedGitRepository(cwd, { config, configDir, timeoutMs }, runBoundedSubprocess);
 }
 
 async function runSimpleShell(
@@ -961,29 +959,13 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         const repoDir = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           configDir: ctx.configDir,
         });
-        const gitBin = Bun.which("git") ?? "git";
-        let argv: string[];
-        switch (action) {
-          case "status":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "status", "--short", "--branch"];
-            break;
-          case "diff":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "diff", "--no-ext-diff", "--no-textconv", ...(staged ? ["--cached"] : [])];
-            break;
-          case "log":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "log", "-n", String(limit), "--oneline", "--decorate"];
-            break;
-          case "branch":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "branch", "-vv"];
-            break;
-        }
-        const res = await runArgv(argv, repoDir, 15_000, ctx.config.maxOutputBytes);
+        const git = await openWorkspaceGit(repoDir, ctx, 15_000);
+        if (!git) return errorResult("No Git working tree is available in the requested folder");
+        const result = await git.read({ action, limit, staged });
         return jsonResult({
           cwd: repoDir,
           action,
-          exitCode: res.exitCode,
-          stdout: res.stdout,
-          stderr: res.stderr,
+          ...result,
         });
       }),
   );

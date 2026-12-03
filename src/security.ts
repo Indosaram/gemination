@@ -9,7 +9,7 @@ import {
   type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { getAccountsBaseDir } from "./accounts.ts";
 import { ensureDirSecure, expandTilde } from "./config.ts";
 import { maskSecrets } from "./secrets-shield.ts";
@@ -52,11 +52,10 @@ export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
 }
 
 function canonicalizeIfPossible(target: string): string {
-  const resolved = resolve(target);
   try {
-    return realpathSync(resolved);
+    return realpathSync(target);
   } catch {
-    return resolved;
+    return target;
   }
 }
 
@@ -138,7 +137,8 @@ export function getSensitiveDeniedPaths(
     );
   }
 
-  return [...new Set(candidates.map(canonicalizeIfPossible))];
+  const absolutePaths = candidates.map((candidate) => resolve(candidate));
+  return [...new Set([...absolutePaths, ...absolutePaths.map(canonicalizeIfPossible)])];
 }
 
 export interface ResolveSafePathOptions {
@@ -202,9 +202,41 @@ function resolveTargetPath(
   }
 }
 
+export function assertApprovedPath(
+  canonicalTarget: string,
+  policy: { readonly roots: readonly string[]; readonly deniedPaths: readonly string[] },
+  inputPath = canonicalTarget,
+): void {
+  const { roots, deniedPaths } = policy;
+  if (roots.length === 0) {
+    throw new SecurityError("No allowed workspace roots configured");
+  }
+  const insideRoot = roots.some((root) => {
+    if (!isAbsolute(root) || !isPathInside(canonicalTarget, root)) return false;
+    try {
+      return realpathSync(root) === root && lstatSync(root).isDirectory();
+    } catch (err) {
+      if (err instanceof Error && "code" in err) return false;
+      throw err;
+    }
+  });
+  if (!insideRoot) {
+    throw new SecurityError(
+      `Access denied: "${inputPath}" resolves outside allowed workspace roots (${roots.join(", ")})`,
+    );
+  }
+
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  for (const denied of deniedPaths) {
+    if (isPathInside(canonicalTarget, denied, process.platform, caseInsensitive)) {
+      throw new SecurityError(`Access denied: "${inputPath}" points to a protected path (${denied})`);
+    }
+  }
+}
+
 export function resolveSafePath(
   inputPath: string,
-  roots: string[],
+  roots: readonly string[],
   defaultCwd: string,
   options: ResolveSafePathOptions = {},
 ): string {
@@ -218,10 +250,8 @@ export function resolveSafePath(
     throw new SecurityError("No allowed workspace roots configured");
   }
 
-  const expanded = expandTilde(inputPath.trim());
-  const absoluteTarget = expanded.startsWith("/") || /^[A-Za-z]:[\\/]/.test(expanded)
-    ? resolve(expanded)
-    : resolve(defaultCwd, expanded);
+  const expanded = isAbsolute(inputPath) ? inputPath : expandTilde(inputPath.trim());
+  const absoluteTarget = resolve(defaultCwd, expanded);
 
   const canonicalTarget = resolveTargetPath(
     absoluteTarget,
@@ -229,22 +259,8 @@ export function resolveSafePath(
     Boolean(options.allowMissingLeaf),
   );
 
-  const canonicalRoots = roots.map(canonicalizeIfPossible);
-  const insideRoot = canonicalRoots.some((root) => isPathInside(canonicalTarget, root));
-  if (!insideRoot) {
-    throw new SecurityError(
-      `Access denied: "${inputPath}" resolves outside allowed workspace roots (${canonicalRoots.join(", ")})`,
-    );
-  }
-
   const configDir = options.configDir ?? join(homedir(), ".config", "gemination");
-  const deniedPaths = getSensitiveDeniedPaths(configDir);
-  const caseInsensitiveDenied = process.platform === "win32" || process.platform === "darwin";
-  for (const denied of deniedPaths) {
-    if (isPathInside(canonicalTarget, denied, process.platform, caseInsensitiveDenied)) {
-      throw new SecurityError(`Access denied: "${inputPath}" points to a protected path (${denied})`);
-    }
-  }
+  assertApprovedPath(canonicalTarget, { roots, deniedPaths: getSensitiveDeniedPaths(configDir) }, inputPath);
 
   return canonicalTarget;
 }

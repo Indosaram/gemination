@@ -7,8 +7,10 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -64,6 +66,21 @@ function receiptOperationId(result: Record<string, unknown>): unknown {
   return receipt && typeof receipt === "object" && "operationId" in receipt
     ? receipt.operationId
     : undefined;
+}
+
+function runFixtureGit(cwd: string, ...args: string[]): void {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith("GIT_")) delete env[key];
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = join(workspaceDir, "unused-config");
+  env.GIT_TEMPLATE_DIR = "";
+  const result = Bun.spawnSync([
+    "git", "-c", "user.name=Git Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgSign=false", ...args,
+  ], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 }
 
 beforeEach(() => {
@@ -839,6 +856,148 @@ console.log("written");`;
         await client.callTool({ name: "git_inspect", arguments: { action: "log", limit: 5 } }),
       );
       expect(String(gitLog.stdout)).toContain("init");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a running MCP client keeps folder approvals pinned after a directory is replaced", async () => {
+    const base = realpathSync(workspaceDir);
+    const pinned = join(base, "approved");
+    const unchanged = join(base, "other approved");
+    const replacement = join(base, "replacement");
+    for (const directory of [pinned, unchanged, replacement]) {
+      mkdirSync(directory);
+      writeFileSync(join(directory, "sample.txt"), directory === unchanged ? "unchanged folder\n" : "fixture text\n");
+    }
+    const { client, close } = await connectTestClient({ roots: [pinned, unchanged] });
+    try {
+      const read = (path: string) => client.callTool({ name: "read_file", arguments: { path } });
+      expect((await read("sample.txt")).isError).not.toBe(true);
+
+      renameSync(pinned, join(base, "original"));
+      symlinkSync(replacement, pinned, process.platform === "win32" ? "junction" : "dir");
+      expect((await read("sample.txt")).isError).toBe(true);
+      const write = await client.callTool({
+        name: "write_file",
+        arguments: { path: "new.txt", content: "temporary test fixture\n" },
+      });
+      expect(write.isError).toBe(true);
+      expect(existsSync(join(replacement, "new.txt"))).toBe(false);
+      expect(parseToolJson(await read(join(unchanged, "sample.txt"))).content).toContain("unchanged folder");
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect declines an enclosing repository outside the approved folder", async () => {
+    const repo = realpathSync(workspaceDir);
+    const approved = join(repo, "approved folder");
+    mkdirSync(approved);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sibling.txt"), "original sibling fixture\n");
+    runFixtureGit(repo, "add", "sibling.txt");
+    runFixtureGit(repo, "commit", "-qm", "fixture commit");
+    writeFileSync(join(repo, "sibling.txt"), "updated sibling fixture\n");
+
+    const { client, close } = await connectTestClient({ roots: [approved], allowShell: false, allowWrite: false });
+    try {
+      for (const action of ["status", "diff", "log", "branch"]) {
+        const inspected = await client.callTool({ name: "git_inspect", arguments: { action } });
+        expect(inspected.isError).toBe(true);
+        expect(JSON.stringify(inspected.content)).not.toContain("sibling fixture");
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect requires separately located Git metadata to be approved", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "worktree");
+    const metadata = join(base, "git metadata");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main", `--separate-git-dir=${metadata}`);
+    writeFileSync(join(repo, "sample.txt"), "initial fixture\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "separate metadata fixture");
+
+    const limited = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await limited.client.callTool({ name: "git_inspect", arguments: { action: "log" } })).isError).toBe(true);
+    } finally {
+      await limited.close();
+    }
+
+    const approved = await connectTestClient({ roots: [repo, metadata], allowShell: false });
+    try {
+      const result = await approved.client.callTool({ name: "git_inspect", arguments: { action: "log" } });
+      expect(parseToolJson(result)).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("separate metadata fixture") });
+    } finally {
+      await approved.close();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("git_inspect declines ambiguous newline-delimited repository paths", async () => {
+    const repo = join(realpathSync(workspaceDir), "a\nfolder");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect reports approved status, staged and unstaged diffs, history and branches", async () => {
+    const approvedParent = join(realpathSync(workspaceDir), "approved parent");
+    const repo = join(approvedParent, "repo with spaces");
+    const nested = join(repo, "nested");
+    const protectedDir = join(repo, "private state");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(protectedDir);
+    const tracked = join(nested, "sample.txt");
+    const protectedFile = join(protectedDir, "snapshot.txt");
+    const linked = join(realpathSync(workspaceDir), "separate checkout");
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(tracked, "public before\n");
+    writeFileSync(protectedFile, "private before\n");
+    runFixtureGit(repo, "add", "--", "nested/sample.txt", "private state/snapshot.txt");
+    runFixtureGit(repo, "commit", "-qm", "initial fixture content");
+    runFixtureGit(repo, "worktree", "add", "-qb", "topic", linked);
+    writeFileSync(tracked, "public staged\n");
+    writeFileSync(protectedFile, "private staged\n");
+    runFixtureGit(repo, "add", "--", "nested/sample.txt", "private state/snapshot.txt");
+    writeFileSync(tracked, "public unstaged\n");
+    writeFileSync(protectedFile, "private unstaged\n");
+
+    const { client, close } = await connectTestClient({ roots: [approvedParent], allowShell: false, allowWrite: false }, protectedDir);
+    try {
+      const inspect = async (action: string, staged = false) => parseToolJson(await client.callTool({
+        name: "git_inspect", arguments: { action, staged, path: nested },
+      }));
+      const status = await inspect("status");
+      expect(status.exitCode).toBe(0);
+      expect(status.stdout).toContain("sample.txt");
+      expect(status.stdout).not.toContain("private state");
+
+      for (const [staged, expected] of [[false, "public unstaged"], [true, "public staged"]] as const) {
+        const diff = await inspect("diff", staged);
+        expect(diff.exitCode).toBe(0);
+        expect(diff.stdout).toContain(`+${expected}`);
+        expect(diff.stdout).not.toContain("private state");
+        expect(diff.stdout).not.toContain("private staged");
+        expect(diff.stdout).not.toContain("private unstaged");
+      }
+
+      expect((await inspect("log")).stdout).toContain("initial fixture content");
+      const branches = await inspect("branch");
+      expect(branches.exitCode).toBe(0);
+      expect(branches.stdout).toContain("main");
+      expect(branches.stdout).toContain("topic");
+      expect(branches.stdout).not.toContain("separate checkout");
     } finally {
       await close();
     }

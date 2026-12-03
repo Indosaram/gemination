@@ -1,0 +1,161 @@
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, parse, sep } from "node:path";
+import { getGitNullHooksPath } from "./platform.ts";
+import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
+import type { GeminationConfig } from "./types.ts";
+
+const SAFE_GIT_ARGS = [
+  "-c", "core.fsmonitor=false",
+  "-c", `core.hooksPath=${getGitNullHooksPath()}`,
+  "-c", "diff.external=",
+  "-c", "core.pager=cat",
+] as const;
+
+const DISCOVERY_LIMIT_BYTES = 512 * 1024;
+const CASE_INSENSITIVE_PATHS = process.platform === "win32" || process.platform === "darwin";
+// Keep the current ref, upstream, and subject while omitting other worktrees' paths.
+const BRANCH_FORMAT = "%(HEAD) %(refname:short) %(objectname:short) "
+  + "%(if)%(upstream)%(then)[%(upstream:short)%(if)%(upstream:track)%(then): %(upstream:track,nobracket)%(end)] %(end)"
+  + "%(subject)";
+
+type GitCommandResult = {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+type RunSubprocess = (
+  argv: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  maxOutputBytes: number,
+) => Promise<GitCommandResult & { readonly stdoutTruncated: boolean; readonly timedOut: boolean }>;
+
+type GitInspectionOptions = {
+  readonly config: Pick<GeminationConfig, "roots" | "maxOutputBytes">;
+  readonly configDir: string;
+  readonly timeoutMs: number;
+};
+
+type GitInspectionRequest = {
+  readonly action: "status" | "diff" | "log" | "branch";
+  readonly staged?: boolean;
+  readonly limit?: number;
+};
+
+type GitInspection = {
+  readonly read: (request: GitInspectionRequest) => Promise<GitCommandResult>;
+};
+
+function gitArgs(request: GitInspectionRequest, exclusions: readonly string[]): string[] {
+  const paths = exclusions.length > 0 ? ["--no-renames", "--", ":/", ...exclusions] : [];
+  switch (request.action) {
+    case "status":
+      return ["status", "--short", "--branch", "--ignore-submodules=all", ...paths];
+    case "diff":
+      return ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", ...(request.staged ? ["--cached"] : []), ...paths];
+    case "log":
+      return ["log", "-n", String(request.limit ?? 20), "--oneline", "--decorate", "--no-notes", "--no-show-signature", "--no-patch"];
+    case "branch":
+      return ["branch", `--format=${BRANCH_FORMAT}`];
+  }
+}
+
+function canonicalGitDirectory(path: string): string {
+  if (!isAbsolute(path) || (process.platform === "win32" && parse(path).root.length <= 1) || /[\r\n\0\uFFFD]/u.test(path)) {
+    throw new SecurityError("Git returned an ambiguous repository path");
+  }
+  try {
+    return realpathSync(path);
+  } catch (err) {
+    if (err instanceof Error) throw new SecurityError("A discovered Git repository path is unavailable");
+    throw err;
+  }
+}
+
+export async function openApprovedGitRepository(
+  cwd: string,
+  options: GitInspectionOptions,
+  run: RunSubprocess,
+): Promise<GitInspection | null> {
+  const gitBin = Bun.which("git");
+  if (!gitBin) return null;
+
+  const env = buildSanitizedChildEnv();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith("GIT_")) delete env[key];
+  }
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.GIT_NO_LAZY_FETCH = "1";
+  env.GIT_ALLOW_PROTOCOL = "";
+
+  // Discovery emits newline-delimited paths. Keep the paths verbatim and reject an ambiguous frame.
+  const discovery = await run([
+    gitBin, ...SAFE_GIT_ARGS, "rev-parse", "--path-format=absolute",
+    "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--git-path", "objects",
+  ], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+  if (discovery.timedOut || discovery.stdoutTruncated) {
+    throw new SecurityError("Git repository discovery did not complete");
+  }
+  if (discovery.exitCode !== 0) return null;
+
+  const lines = discovery.stdout.split(process.platform === "win32" ? /\r?\n/ : "\n");
+  const [worktreePath, gitPath, commonPath, objectsPath, terminator] = lines;
+  if (lines.length !== 5 || terminator !== "" || discovery.stderr) {
+    throw new SecurityError("Git returned ambiguous repository discovery output");
+  }
+  const worktree = canonicalGitDirectory(worktreePath);
+  const gitDir = canonicalGitDirectory(gitPath);
+  const commonDir = canonicalGitDirectory(commonPath);
+  const objects = canonicalGitDirectory(objectsPath);
+  if (!isPathInside(cwd, worktree)) {
+    throw new SecurityError("Git discovered a worktree that does not contain the requested directory");
+  }
+
+  const directories = new Set([cwd, worktree, gitDir, commonDir, objects]);
+  const verifyDirectories = (): string[] => {
+    const deniedPaths = getSensitiveDeniedPaths(options.configDir);
+    const policy = { roots: options.config.roots, deniedPaths };
+    try {
+      for (const directory of directories) {
+        if (realpathSync(directory) !== directory || !statSync(directory).isDirectory()) {
+          throw new SecurityError("Git repository location changed during inspection");
+        }
+        assertApprovedPath(directory, policy);
+      }
+      const alternates = lstatSync(join(objects, "info", "alternates"), { throwIfNoEntry: false });
+      if (alternates && (!alternates.isFile() || alternates.size > 0)) {
+        throw new SecurityError("Git alternate object storage cannot be verified");
+      }
+    } catch (err) {
+      if (err instanceof Error) throw new SecurityError("Git repository paths must be available and within approved, unprotected workspace folders");
+      throw err;
+    }
+    return deniedPaths;
+  };
+
+  verifyDirectories();
+  const worktreeDepth = worktree.split(sep).filter(Boolean).length;
+  const exclude = CASE_INSENSITIVE_PATHS ? ":(top,exclude,literal,icase)" : ":(top,exclude,literal)";
+  // Pin subsequent commands to the approved paths returned by discovery.
+  const repoEnv = { ...env, GIT_COMMON_DIR: commonDir, GIT_OBJECT_DIRECTORY: objects };
+  return {
+    async read(request) {
+      const exclusions = verifyDirectories()
+        .filter((path) => isPathInside(path, worktree, process.platform, CASE_INSENSITIVE_PATHS))
+        .map((path) => `${exclude}${path.split(sep).filter(Boolean).slice(worktreeDepth).join("/")}`);
+      const result = await run([
+        gitBin, ...SAFE_GIT_ARGS, `--git-dir=${gitDir}`, `--work-tree=${worktree}`, ...gitArgs(request, exclusions),
+      ], cwd, repoEnv, options.timeoutMs, options.config.maxOutputBytes);
+      verifyDirectories();
+      const succeeded = result.exitCode === 0 && !result.timedOut;
+      return {
+        exitCode: result.timedOut ? 1 : result.exitCode,
+        stdout: succeeded ? result.stdout : "",
+        stderr: result.timedOut ? "Git inspection timed out" : succeeded ? "" : "Git inspection failed",
+      };
+    },
+  };
+}

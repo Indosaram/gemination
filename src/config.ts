@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { GeminationConfig, TailscaleFunnelPort, TunnelMode } from "./types.ts";
 
 export const DEFAULT_PORT = 3847;
@@ -72,24 +72,44 @@ export function atomicWriteFile(filePath: string, content: string | Uint8Array, 
   renameSync(tmpPath, filePath);
 }
 
-export function normalizeRoots(roots: string[]): string[] {
-  const seen = new Set<string>();
-  const resolved: string[] = [];
+export function normalizeRoots(roots: readonly string[]): string[] {
+  const rootsByPath = new Set<string>();
   for (const raw of roots) {
-    const expanded = resolve(expandTilde(raw.trim()));
-    if (!expanded) continue;
+    const input = isAbsolute(raw) ? raw : raw.trim();
+    if (!input || input.includes("\0")) continue;
+    const expanded = resolve(expandTilde(input));
     let canonical = expanded;
     try {
       canonical = realpathSync(expanded);
     } catch {
       // Keep resolved path if directory doesn't exist yet; doctor/tools validate existence.
     }
-    if (!seen.has(canonical)) {
-      seen.add(canonical);
-      resolved.push(canonical);
+    rootsByPath.add(canonical);
+  }
+  return [...rootsByPath];
+}
+
+export function addApprovedRoot(roots: readonly string[], input: string): string[] {
+  return [...new Set([...roots, ...normalizeRoots([input])])];
+}
+
+export function removeApprovedRoot(roots: readonly string[], input: string): string[] {
+  const requested = resolve(expandTilde(isAbsolute(input) ? input : input.trim()));
+  // A stored approval can be removed by its pinned path even if it now points elsewhere.
+  const pinned = roots.find((root) => relative(root, requested) === "");
+  const target = pinned ?? normalizeRoots([input])[0];
+  return roots.filter((root) => root !== target);
+}
+
+function pinnedRoots(values: readonly unknown[]): string[] {
+  // Keep the canonical paths recorded at approval time across settings writes and reloads.
+  const paths = new Set<string>();
+  for (const path of values) {
+    if (typeof path === "string" && isAbsolute(path) && !path.includes("\0")) {
+      paths.add(resolve(path));
     }
   }
-  return resolved;
+  return [...paths];
 }
 
 export function defaultConfig(): GeminationConfig {
@@ -135,9 +155,7 @@ export function loadConfig(configDir?: string): GeminationConfig {
   const port = typeof raw.port === "number" && Number.isInteger(raw.port) && raw.port >= 0 && raw.port <= 65535
     ? raw.port
     : base.port;
-  const roots = Array.isArray(raw.roots) && raw.roots.length > 0
-    ? normalizeRoots(raw.roots.filter((item): item is string => typeof item === "string"))
-    : base.roots;
+  const roots = Array.isArray(raw.roots) ? pinnedRoots(raw.roots) : raw.roots === undefined ? base.roots : [];
   const commandTimeoutMs = typeof raw.commandTimeoutMs === "number" && raw.commandTimeoutMs > 0
     ? Math.min(raw.commandTimeoutMs, MAX_COMMAND_TIMEOUT_MS)
     : base.commandTimeoutMs;
@@ -150,7 +168,7 @@ export function loadConfig(configDir?: string): GeminationConfig {
   return {
     port,
     host: "127.0.0.1",
-    roots: roots.length > 0 ? roots : base.roots,
+    roots,
     publicUrl: typeof raw.publicUrl === "string" && raw.publicUrl.trim() ? raw.publicUrl.trim().replace(/\/+$/, "") : undefined,
     tunnelMode,
     tailscaleFunnelPort,
@@ -171,7 +189,7 @@ export function saveConfig(config: GeminationConfig, configDir?: string): string
   const normalized: GeminationConfig = {
     ...config,
     host: "127.0.0.1",
-    roots: normalizeRoots(config.roots),
+    roots: pinnedRoots(config.roots),
     publicUrl: config.publicUrl ? config.publicUrl.trim().replace(/\/+$/, "") : undefined,
     tunnelMode: parseTunnelMode(config.tunnelMode),
     tailscaleFunnelPort: parseTailscaleFunnelPort(config.tailscaleFunnelPort),

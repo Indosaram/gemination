@@ -26,11 +26,13 @@ import { GEMINI_WEB_URL, openDesktopAppWindow } from "./browser-launcher.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
 import { closeRotationCore } from "./rotation-client.ts";
 import {
+  addApprovedRoot,
   DEFAULT_PORT,
   expandTilde,
   getConfigPath,
   loadConfig,
   normalizeRoots,
+  removeApprovedRoot,
   resolveConfigDir,
   saveConfig,
 } from "./config.ts";
@@ -538,7 +540,7 @@ function runConfigCommand(parsed: ParsedArgs): void {
       if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
         throw new Error(`Directory does not exist: ${resolved}`);
       }
-      config.roots = normalizeRoots([...config.roots, resolved]);
+      config.roots = addApprovedRoot(config.roots, resolved);
       saveConfig(config, configDir);
       console.log(`Allowed roots: ${config.roots.join(", ")}`);
       return;
@@ -546,8 +548,7 @@ function runConfigCommand(parsed: ParsedArgs): void {
     case "remove-root": {
       const target = rest[0];
       if (!target) throw new Error("config remove-root requires a directory path");
-      const [normalizedTarget] = normalizeRoots([target]);
-      const next = config.roots.filter((r) => r !== normalizedTarget && r !== target);
+      const next = removeApprovedRoot(config.roots, target);
       if (next.length === 0) {
         throw new Error("Cannot remove the last remaining workspace root.");
       }

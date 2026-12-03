@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { expandTilde, normalizeRoots } from "./config.ts";
+import { addApprovedRoot, expandTilde, normalizeRoots } from "./config.ts";
 import { killProcessGracefully } from "./platform.ts";
 import type { GeminationConfig } from "./types.ts";
 
@@ -361,10 +361,9 @@ export async function promptWorkspaceAndPermissions(
       }
       const modeAns = await prompter.ask("기존 목록에 [a] 추가할까요, 이 폴더로 [r] 교체할까요? (Enter = r): ");
       if (modeAns === null) return { cancelled: true, config };
-      const normalized = normalizeRoots(
-        modeAns.trim().toLowerCase() === "a" ? [...updated.roots, picked] : [picked],
-      );
-      updated.roots = normalized;
+      updated.roots = modeAns.trim().toLowerCase() === "a"
+        ? addApprovedRoot(updated.roots, picked)
+        : normalizeRoots([picked]);
       output.write(`[완료] 허용 폴더: ${updated.roots.join(", ")}\n`);
       break;
     }

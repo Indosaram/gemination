@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { isJSONRPCRequest, isJSONRPCResultResponse, type RequestId } from "@modelcontextprotocol/sdk/types.js";
@@ -22,7 +22,7 @@ import {
   type AccountsSnapshot,
 } from "./accounts.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
-import { expandTilde, normalizeRoots, saveConfig } from "./config.ts";
+import { addApprovedRoot, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
 import {
   getDashboardCss,
   getDashboardJs,
@@ -40,13 +40,12 @@ import {
 } from "./mcp-clients.ts";
 import { installOmpIntegration, uninstallOmpIntegration } from "./omp-integration.ts";
 import type { OAuthServer } from "./oauth.ts";
-import { getPlatformUiMeta, killProcessGracefully } from "./platform.ts";
+import { getPlatformUiMeta } from "./platform.ts";
 import type { KeepAwakeController } from "./power.ts";
 import type { ProcessManager } from "./process-manager.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import {
   AuditLogger,
-  buildSanitizedChildEnv,
   getSensitiveDeniedPaths,
   isPathInside,
   resolveSafePath,
@@ -62,7 +61,7 @@ import {
   studioRootSchema,
   updateStudioState,
 } from "./studio-state.ts";
-import { createGeminationMcpServer, SAFE_GIT_ARGS } from "./tools.ts";
+import { createGeminationMcpServer, openWorkspaceGit } from "./tools.ts";
 import type { TunnelController } from "./tunnel-controller.ts";
 import {
   findCloudflaredBinary,
@@ -150,37 +149,6 @@ function localJson(body: unknown, status = 200): Response {
       "X-Content-Type-Options": "nosniff",
     },
   });
-}
-
-async function runGitCommandAsync(
-  gitBin: string,
-  args: string[],
-  cwd: string,
-  timeoutMs = 4_000,
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn([gitBin, ...SAFE_GIT_ARGS, ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...buildSanitizedChildEnv(), GIT_TERMINAL_PROMPT: "0" },
-  });
-  const timer = setTimeout(() => {
-    killProcessGracefully(proc, true);
-  }, timeoutMs);
-  try {
-    const [stdoutBuf, stderrBuf, exitCode] = await Promise.all([
-      new Response(proc.stdout).arrayBuffer(),
-      new Response(proc.stderr).arrayBuffer(),
-      proc.exited,
-    ]);
-    return {
-      exitCode,
-      stdout: Buffer.from(stdoutBuf).toString("utf8"),
-      stderr: Buffer.from(stderrBuf).toString("utf8"),
-    };
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 export interface ServerRuntimeMeta {
@@ -714,14 +682,15 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
 
       if (req.method === "GET" && pathname === "/_local/git") {
         const defaultRoot = options.config.roots[0] ?? process.cwd();
-        const reqRoot = url.searchParams.get("root")?.trim() || defaultRoot;
+        const requestedRoot = url.searchParams.get("root");
+        const reqRoot = requestedRoot?.trim() ? requestedRoot : defaultRoot;
         try {
           const repoDir = resolveSafePath(reqRoot, options.config.roots, defaultRoot, {
             configDir: options.configDir,
           });
-          const gitBin = Bun.which("git") ?? "git";
-          const statusProc = await runGitCommandAsync(gitBin, ["status", "--short", "--branch"], repoDir);
-          if (statusProc.exitCode !== 0) {
+          const git = await openWorkspaceGit(repoDir, options, 4_000);
+          const status = await git?.read({ action: "status" });
+          if (!git || status?.exitCode !== 0) {
             return localJson({
               ok: true,
               isGitRepo: false,
@@ -729,19 +698,15 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
               diff: "",
             });
           }
-          const diffProc = await runGitCommandAsync(
-            gitBin,
-            ["diff", "--no-ext-diff", "--no-textconv"],
-            repoDir,
-          );
-          let diff = diffProc.stdout.slice(0, 20_000);
+          const diffResult = await git.read({ action: "diff" });
+          let diff = diffResult.stdout.slice(0, 20_000);
           if (options.config.shieldSecrets) {
             diff = maskSecrets(diff).text;
           }
           return localJson({
             ok: true,
             isGitRepo: true,
-            status: statusProc.stdout.trim(),
+            status: status.stdout.trim(),
             diff: diff.trim(),
           });
         } catch (err) {
@@ -810,25 +775,24 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             return localJson({ error: "JSON 본문 형식이 올바르지 않습니다." }, 400);
           }
           const action = body.action;
-          const rawPath = typeof body.path === "string" ? body.path.trim() : "";
-          if (!rawPath) {
+          const rawPath = typeof body.path === "string" ? body.path : "";
+          if (!rawPath.trim()) {
             return localJson({ error: "경로를 입력하세요." }, 400);
           }
 
           if (action === "add") {
-            const resolved = resolve(expandTilde(rawPath));
+            const resolved = resolve(expandTilde(isAbsolute(rawPath) ? rawPath : rawPath.trim()));
             if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
               return localJson({ error: `존재하는 디렉터리가 아닙니다: ${resolved}` }, 400);
             }
-            options.config.roots = normalizeRoots([...options.config.roots, resolved]);
+            options.config.roots = addApprovedRoot(options.config.roots, resolved);
             options.oauth.updateConfig(options.config);
             persistConfig();
             return localJson({ ok: true, roots: options.config.roots });
           }
 
           if (action === "remove") {
-            const [target] = normalizeRoots([rawPath]);
-            const next = options.config.roots.filter((r) => r !== target && r !== rawPath);
+            const next = removeApprovedRoot(options.config.roots, rawPath);
             if (next.length === 0) {
               return localJson({ error: "최소 1개 이상의 작업 폴더가 필요합니다." }, 400);
             }
@@ -874,7 +838,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           if (!picked) {
             return localJson({ ok: true, cancelled: true, roots: options.config.roots });
           }
-          options.config.roots = normalizeRoots([...options.config.roots, picked]);
+          options.config.roots = addApprovedRoot(options.config.roots, picked);
           options.oauth.updateConfig(options.config);
           persistConfig();
           return localJson({ ok: true, cancelled: false, added: picked, roots: options.config.roots });
@@ -985,7 +949,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           }
           const requestedRoot =
             typeof body.root === "string" && body.root.trim()
-              ? body.root.trim()
+              ? body.root
               : (options.config.roots[0] ?? process.cwd());
           let safeRoot: string;
           try {
@@ -1011,21 +975,19 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
 
           let gitStatusText = "";
           let gitDiffText = "";
-          const gitBin = Bun.which("git");
-          if (gitBin) {
-            const stRes = await runGitCommandAsync(gitBin, ["status", "--short", "--branch"], safeRoot);
-            if (stRes.exitCode === 0) {
-              gitStatusText = stRes.stdout.trim();
-              const diffRes = await runGitCommandAsync(
-                gitBin,
-                ["diff", "--no-ext-diff", "--no-textconv"],
-                safeRoot,
-              );
-              if (diffRes.exitCode === 0) {
-                const rawDiff = diffRes.stdout.trim();
+          try {
+            const git = await openWorkspaceGit(safeRoot, options, 4_000);
+            const status = await git?.read({ action: "status" });
+            if (git && status?.exitCode === 0) {
+              const diff = await git.read({ action: "diff" });
+              gitStatusText = status.stdout.trim();
+              if (diff.exitCode === 0) {
+                const rawDiff = diff.stdout.trim();
                 gitDiffText = rawDiff.length > 12_288 ? `${rawDiff.slice(0, 12_288)}\n... (truncated)` : rawDiff;
               }
             }
+          } catch (err) {
+            if (!(err instanceof SecurityError)) throw err;
           }
 
           const sections: string[] = [

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { getConfigDir } from "../src/config.ts";
+import { addApprovedRoot, defaultConfig, getConfigDir, loadConfig, removeApprovedRoot, saveConfig } from "../src/config.ts";
 import { AuditLogger, buildSanitizedChildEnv, checkCommandSafety, isPathInside, resolveSafePath, SecurityError } from "../src/security.ts";
 
 let workspaceDir: string;
@@ -10,8 +10,8 @@ let outsideDir: string;
 let configDir: string;
 
 beforeEach(() => {
-  workspaceDir = mkdtempSync(join(tmpdir(), "gemination-sec-ws-"));
-  outsideDir = mkdtempSync(join(tmpdir(), "gemination-sec-out-"));
+  workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), "gemination-sec-ws-")));
+  outsideDir = realpathSync(mkdtempSync(join(tmpdir(), "gemination-sec-out-")));
   configDir = mkdtempSync(join(tmpdir(), "gemination-sec-cfg-"));
   mkdirSync(join(workspaceDir, "sub"), { recursive: true });
   writeFileSync(join(workspaceDir, "sub", "hello.txt"), "hello\n");
@@ -232,6 +232,37 @@ describe("configDir and audit masking", () => {
       if (prev === undefined) delete process.env.GEMINATION_CONFIG_DIR;
       else process.env.GEMINATION_CONFIG_DIR = prev;
     }
+  });
+
+  test("keeps persisted folder approvals pinned until the owner approves a new destination", () => {
+    const pinned = join(workspaceDir, "sub");
+    const unchanged = join(workspaceDir, "unchanged");
+    const selected = join(workspaceDir, "selected folder");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    mkdirSync(unchanged);
+    symlinkSync(pinned, selected, linkType);
+    const config = { ...defaultConfig(), roots: addApprovedRoot([unchanged], selected) };
+    saveConfig(config, configDir);
+    expect(loadConfig(configDir).roots).toEqual([unchanged, pinned]);
+
+    renameSync(pinned, join(workspaceDir, "previous folder"));
+    symlinkSync(outsideDir, pinned, linkType);
+    const reloaded = loadConfig(configDir);
+    saveConfig({ ...reloaded, allowWrite: false }, configDir);
+    expect(loadConfig(configDir).roots).toEqual([unchanged, pinned]);
+    expect(() => resolveSafePath(join(selected, "secret.txt"), reloaded.roots, unchanged, { configDir })).toThrow(SecurityError);
+    expect(resolveSafePath(unchanged, reloaded.roots, unchanged, { configDir })).toBe(unchanged);
+
+    const rootApprovals = addApprovedRoot(reloaded.roots, selected);
+    saveConfig({ ...reloaded, roots: removeApprovedRoot(rootApprovals, pinned) }, configDir);
+    const reapproved = loadConfig(configDir).roots;
+    expect(reapproved).toEqual([unchanged, outsideDir]);
+    expect(resolveSafePath(join(selected, "secret.txt"), reapproved, unchanged, { configDir })).toBe(join(outsideDir, "secret.txt"));
+  });
+
+  test("an explicitly empty persisted approval list grants no default workspace", () => {
+    saveConfig({ ...defaultConfig(), roots: [] }, configDir);
+    expect(loadConfig(configDir).roots).toEqual([]);
   });
 
   test("AuditLogger redacts API keys and Gemination tokens before writing", () => {
