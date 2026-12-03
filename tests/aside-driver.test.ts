@@ -38,21 +38,26 @@ type ChatTurns = {
   ask(prompt: string): void;
   answer(content: () => string | object): void;
   select(selector: string, ownerDocument: object): object[] | undefined;
-  Observer: new () => object;
+  Observer: new (callback: (records: { addedNodes: ChatTurn[] }[]) => void) => object;
 };
 
 // The turns a tab's document shows in document order: Gemini adds the user
-// turn it sends, then its response. Observers the page starts see each turn
-// added later. The page's binding and any displayed challenge stay with the tab.
+// turn it sends, then its response. Like a document's MutationObserver, an
+// observer the page starts receives each turn added later in a microtask after
+// the mutation. The page's binding and any displayed challenge stay with the tab.
 function chatTurns(): ChatTurns {
-  const observers = new Set<{ records: { addedNodes: ChatTurn[] }[] }>();
+  type Observer = { records: { addedNodes: ChatTurn[] }[]; deliver(): void };
+  const observers = new Set<Observer>();
   const chat: ChatTurns = {
     nodes: [],
     binding: undefined,
     challenge: false,
     add(turn) {
       chat.nodes.push(turn);
-      for (const observer of observers) observer.records.push({ addedNodes: [turn] });
+      for (const observer of observers) {
+        if (!observer.records.length) queueMicrotask(() => observer.deliver());
+        observer.records.push({ addedNodes: [turn] });
+      }
     },
     // Self-contained: driver-process tests serialize this fixture into the mock Aside.
     ask(prompt: string) {
@@ -76,6 +81,8 @@ function chatTurns(): ChatTurns {
     },
     Observer: class {
       records: { addedNodes: ChatTurn[] }[] = [];
+      constructor(readonly callback: (records: { addedNodes: ChatTurn[] }[]) => void) {}
+      deliver() { if (this.records.length) this.callback(this.records.splice(0)); }
       observe() { observers.add(this); }
       takeRecords() { return this.records.splice(0); }
       disconnect() { observers.delete(this); this.records = []; }
@@ -84,17 +91,18 @@ function chatTurns(): ChatTurns {
   return chat;
 }
 
+// address is the document's live location; a click mounts the submitted turn
+// unless send reports that the tab left this chat first.
 function evaluateInPage<T>(read: (input: never) => T, href: string, {
-  label = "Google Account: Example (" + email + ")", input, send, ready, now = Date.now, document, globals, chat = chatTurns(),
+  label = "Google Account: Example (" + email + ")", input, send, ready, now = Date.now, document, globals, chat = chatTurns(), address = () => href,
 }: {
-  label?: string | null; input?: unknown; send?: () => void; ready?: () => boolean;
-  now?: () => number; document?: object; globals?: object; chat?: ChatTurns;
+  label?: string | null; input?: unknown; send?: () => boolean | void; ready?: () => boolean;
+  now?: () => number; document?: object; globals?: object; chat?: ChatTurns; address?: () => string;
 } = {}): T {
   const selector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
   const account = label === null ? null : { getAttribute: (name: string) => name === "aria-label" ? label : null };
   const click = () => {
-    chat.ask((input as { prompt?: string } | undefined)?.prompt ?? "");
-    send?.();
+    if (send?.() !== false) chat.ask((input as { prompt?: string } | undefined)?.prompt ?? "");
   };
   const page = {
     get [Symbol.for("gemination.verifiedTurn")]() { return chat.binding; },
@@ -107,9 +115,11 @@ function evaluateInPage<T>(read: (input: never) => T, href: string, {
       return [{ ownerDocument: page, isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }], click }];
     },
   };
+  const location = { get href() { return address(); }, get pathname() { return new URL(address()).pathname; } };
   return new Script(`(${read.toString()})(input)`).runInNewContext({
     Node: { TEXT_NODE: 3 }, MutationObserver: chat.Observer, ...globals,
-    input, location: { href }, document: document ?? page, Date: { now }, getComputedStyle: () => ({ visibility: "visible" }),
+    input, location, document: document ?? page, Date: { now },
+    getComputedStyle: (node: { computedStyle?: () => object }) => node?.computedStyle?.() ?? { display: "block", visibility: "visible" },
   });
 }
 
@@ -414,7 +424,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
         url: () => url,
         evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, chat, send: () => {
           sent = true;
-          chat.answer(() => "answer");
+          queueMicrotask(() => chat.answer(() => "answer"));
         } }),
         goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
         locator: (selector: string) => ({
@@ -437,12 +447,20 @@ test("opens one chat tab at the account's chat root per request and moves no tab
 
 // A minimal element tree for the page's reply renderer, which runs in the tab.
 type FakeNode = FakeElement | { nodeType: 3; textContent: string };
+type FakeStyle = { readonly display?: string; readonly visibility?: string };
 
 class FakeElement {
   readonly nodeType = 1;
   readonly childNodes: FakeNode[];
-  constructor(readonly tag: string, readonly attributes: Record<string, string>, children: (FakeNode | string)[]) {
+  constructor(readonly tag: string, readonly attributes: Record<string, string>, children: (FakeNode | string)[], readonly style: FakeStyle = {}) {
     this.childNodes = children.map(child => typeof child === "string" ? { nodeType: 3, textContent: child } : child);
+  }
+  // A browser's computed style: phrasing elements are inline unless styled otherwise.
+  computedStyle(): Required<FakeStyle> {
+    return {
+      display: this.style.display ?? (["a", "b", "code", "em", "i", "mat-icon", "span", "strong"].includes(this.tag) ? "inline" : "block"),
+      visibility: this.style.visibility ?? "visible",
+    };
   }
   get classList(): string[] {
     return (this.attributes.class ?? "").split(" ").filter(Boolean);
@@ -453,12 +471,13 @@ class FakeElement {
   getAttribute(name: string): string | null {
     return this.attributes[name] ?? null;
   }
-  // Supports the selector lists the renderer uses: tag, [attr] and [attr="value"].
+  // Supports the selector lists the page uses: tag, .class, [attr], [attr="value"] and [attr*="value"].
   matches(selectors: string): boolean {
     return selectors.split(",").some(selector => {
-      const [, tag, attribute, value] = selector.match(/^([\w-]*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/)!;
-      return (!tag || tag === this.tag) &&
-        (!attribute || (value === undefined ? attribute in this.attributes : this.attributes[attribute] === value));
+      const [, tag, className, attribute, operator, value] = selector.trim().match(/^([\w-]*)(?:\.([\w-]+))?(?:\[([\w-]+)(?:(\*?)="([^"]*)")?\])?$/)!;
+      const actual = this.attributes[attribute];
+      return (!tag || tag === this.tag) && (!className || this.classList.includes(className)) &&
+        (!attribute || (value === undefined ? attribute in this.attributes : operator ? actual?.includes(value) === true : actual === value));
     });
   }
   querySelector(selector: string): FakeElement | null {
@@ -469,8 +488,10 @@ class FakeElement {
     }
     return null;
   }
-  // Angular CDK's visually hidden class clips an element to one pixel.
+  // Angular CDK's visually hidden class clips an element to one pixel, and an
+  // element without a box has no rectangles.
   getClientRects(): { width: number; height: number }[] {
+    if (this.computedStyle().display === "none") return [];
     return [this.classList.includes("cdk-visually-hidden") ? { width: 1, height: 1 } : { width: 120, height: 20 }];
   }
 }
@@ -478,12 +499,13 @@ class FakeElement {
 const element = (tag: string, ...children: (FakeNode | string)[]) => new FakeElement(tag, {}, children);
 const codeBlock = (text: string) => element("code-block", element("pre", element("code", text)));
 const userTurn = (prompt: string) => new FakeElement("user-query", {}, [prompt]);
-// Gemini's user turn as rendered: a screen-reader label clipped to one pixel,
-// an edit control whose icon is text, then the prompt.
+// Gemini's user turn as rendered: a localized screen-reader label clipped to
+// one pixel, an edit control whose icon is text, then one line element per
+// prompt line.
 const labelledTurn = (prompt: string) => new FakeElement("user-query", {}, [
-  new FakeElement("span", { class: "cdk-visually-hidden" }, ["You said "]),
+  new FakeElement("span", { class: "cdk-visually-hidden" }, ["Vous avez dit "]),
   element("button", element("mat-icon", "edit")),
-  new FakeElement("div", { class: "query-text" }, [element("p", prompt)]),
+  new FakeElement("div", { class: "query-text" }, prompt.split("\n").map(line => new FakeElement("span", { class: "query-text-line" }, [line]))),
 ]);
 // A document's account link.
 function fakeDocument(label: string) {
@@ -509,7 +531,7 @@ async function renderedReply(root: FakeElement): Promise<string> {
         evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, url, { input, chat, globals: { Element: FakeElement },
           send: () => {
             sent = true;
-            chat.answer(() => root);
+            queueMicrotask(() => chat.answer(() => root));
           } }),
         locator: (selector: string) => ({
           waitFor: () => {},
@@ -587,7 +609,7 @@ test.each([
           input, chat, globals: { Element: FakeElement }, label: "Google Account: Example (" + (sent ? label : email) + ")",
           send: () => {
             sent = true;
-            chat.answer(() => element("div", reply));
+            queueMicrotask(() => chat.answer(() => element("div", reply)));
           },
         }),
         locator: (selector: string) => ({
@@ -608,7 +630,8 @@ test.each([
 // A Gemini page for the resend decision. Each chat answers with its entry in
 // answers or never shows a reply. Its clock advances during composer and
 // reply waits and when resendOpenAt sets it as the second chat opens.
-type LateProgress = "chat ID" | "response element";
+// "chat ID only" is an original that shows its chat ID and never answers.
+type LateProgress = "chat ID" | "chat ID only" | "response element";
 
 function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, accountChangesDuringProgressCheck = false, firstFillAt = 0, readyDelay = 0, replacementOnOpen, progressWhilePreparingComposer }: {
   allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
@@ -627,6 +650,9 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   let firstReplyHref: string | undefined;
   let progressOnSend: LateProgress | undefined;
   let stalledRead: (() => void) | undefined;
+  let replacementSendDelay = 0;
+  // Chats whose response is still being written: their toolbar wait has not ended yet.
+  const writing = new Set<string>();
   const opened: string[] = [];
   const chats = new Map<string, ChatTurns>();
   const closed: string[] = [];
@@ -653,11 +679,14 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       const firstProgress = () => first ? lateProgress : undefined;
       const address = first ? url : replacementOnOpen?.href ?? url;
       let sent = false;
+      // Gemini puts a chat ID in the address after the turn it sent has mounted.
+      let assigned = false;
       let readyAt = 0;
       const href = () => {
         if (!sent) return address;
         if (first && firstHref) return firstHref;
-        return chatId || firstProgress() === "chat ID" ? address + "/c" + id : address;
+        const shown = chatId || firstProgress() === "chat ID" || firstProgress() === "chat ID only";
+        return shown && assigned ? address + "/c" + id : address;
       };
       const responseCount = () => Number(sent && (answer !== undefined || response || firstProgress() === "response element"));
       const chat = chatTurns();
@@ -670,12 +699,21 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       };
       return {
         id,
-        url: href,
+        url: () => {
+          assigned = sent;
+          return href();
+        },
         evaluate: <T>(read: (input: never) => T, input?: { action: string }) => {
+          assigned = sent;
           if (!first) {
             replacementInspected = true;
             if (progressOnDispatch) lateProgress = progressOnDispatch;
             if (input?.action === "send" && progressOnSend) lateProgress = progressOnSend;
+            if (input?.action === "send") {
+              // The replacement's document runs the queued send action late.
+              now += replacementSendDelay;
+              replacementSendDelay = 0;
+            }
           } else if (input?.action === "progress" && replacementInspected && accountChangesDuringProgressCheck) {
             replacementAccountChanged = true;
           }
@@ -688,8 +726,8 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
           // Gemini shows its response after the user turn it sent.
           if (responseCount() && !chat.select("model-response", chat)!.length) chat.answer(() => answer ?? "");
           const label = first ? undefined : replacementAccountChanged ? "Google Account (other@example.org)" : replacementOnOpen?.label;
-          const at = first && input?.action === "reply" ? firstReplyHref ?? href() : href();
-          return evaluateInPage(read, at, { input, label, now: () => now, send, chat, ready: () => {
+          const at = () => first && input?.action === "reply" ? firstReplyHref ?? href() : href();
+          return evaluateInPage(read, at(), { input, label, now: () => now, send, chat, address: at, ready: () => {
             if (!first && progressWhilePreparingComposer) lateProgress = progressWhilePreparingComposer;
             now = Math.max(now, readyAt);
             return true;
@@ -698,11 +736,20 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (!selector.includes("copy-button")) return;
-            if (firstProgress()) answer = "answer from tab-1";
+            if (writing.has(id)) return new Promise<never>(() => {});
+            if (firstProgress() && firstProgress() !== "chat ID only") answer = "answer from tab-1";
             if (answer !== undefined) return;
             timeouts.push(timeout);
-            now += timeout + overrun;
-            throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
+            // The wait ends when its timeout passes, after anything that completes
+            // sooner. A zero-delay task orders it after the page's pending work;
+            // the fake clock then moves to the wait's own expiry.
+            const ends = now + timeout + overrun;
+            const { promise, reject } = Promise.withResolvers<never>();
+            setTimeout(() => {
+              now = Math.max(now, ends);
+              reject(new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`));
+            });
+            return promise;
           },
           count: () => selector === "model-response" ? responseCount() : 0,
           getAttribute: () => "Google Account: Example (" + email + ")",
@@ -726,6 +773,8 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
     // The original starts answering after the page's last read of it, as the replacement clicks Send.
     startFirstOnSend: (progress: LateProgress) => { progressOnSend = progress; },
     stallNextFirstRead: (onRead: () => void) => { stalledRead = onRead; },
+    queueReplacementSend: (ms: number) => { replacementSendDelay = ms; },
+    keepWriting: (id: string) => { writing.add(id); },
   };
 }
 
@@ -753,7 +802,7 @@ test("resends once in a new chat when Gemini keeps no trace of the prompt 40 s a
   await page.state.gemination!.finish();
   expect(page.frames).toEqual(['GEMINATION_REPLY/1 {"text":"answer from tab-2"}']);
   expect({ opened: page.opened, closed: page.closed, presses: page.presses })
-    .toEqual({ opened: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"] });
+    .toEqual({ opened: ["tab-1", "tab-2"], closed: ["tab-2", "tab-1"], presses: ["tab-1", "tab-2"] });
 });
 
 test.each([
@@ -805,18 +854,71 @@ test.each(["chat ID", "response element"] as const)("reads a first reply with a 
   });
 });
 
-test.each(["chat ID", "response element"] as const)("recovers a first reply with a %s that starts after the page's last read of it as the replacement sends", async progress => {
-  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+// After the replacement sends, the first chat to complete its response is read
+// and the other stays open until that reply is verified.
+test.each([
+  { scenario: "the original shows a response that never completes", progress: "response element", writing: "tab-1", answers: [undefined, "answer from tab-2"], reply: "answer from tab-2" },
+  { scenario: "the original shows only a chat ID and never answers", progress: "chat ID only", writing: "tab-1", answers: [undefined, "answer from tab-2"], reply: "answer from tab-2" },
+  { scenario: "the original completes first", progress: "response element", writing: "tab-2", answers: [undefined, "answer from tab-2"], reply: "answer from tab-1" },
+] as const)("reads whichever chat completes first after the replacement sends when $scenario", async ({ progress, writing, answers, reply }) => {
+  const fixture = resendPage({ answers: [...answers] });
   await pageScript.runInNewContext(fixture.state);
   const page = fixture.state.gemination!;
   await submitPage(fixture.state);
   await page.finish();
   fixture.startFirstOnSend(progress);
+  fixture.keepWriting(writing);
   await submitPage(fixture.state);
   await page.finish();
-  expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
-    presses: ["tab-1", "tab-2"], closed: ["tab-2", "tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"' + reply + '"}',
   });
+});
+
+test("reports browser_timeout without another send when neither chat completes after the replacement sends", async () => {
+  const fixture = resendPage({ answers: [] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  fixture.startFirstOnSend("chat ID only");
+  await submitPage(fixture.state);
+  await expect(page.finish()).rejects.toThrow(/^browser_timeout$/);
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), frames: fixture.frames }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], frames: ["GEMINATION_RESEND/1"],
+  });
+});
+
+test("reads the replacement's reply when the original stops answering evaluations after the replacement sends", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  await submitPage(fixture.state);
+  fixture.stallNextFirstRead(() => {});
+  await page.finish();
+  expect({ presses: fixture.presses, reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  });
+});
+
+test("returns the send to the host when the replacement's queued send action runs after the cooldown read went stale", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+  expect(await page.submit(false)).toBe(false);
+  // The replacement's document runs the send action ten seconds after the host's cooldown read.
+  fixture.queueReplacementSend(10_000);
+  expect(await page.submit(false)).toBe(false);
+  expect({ frames: fixture.frames, presses: fixture.presses }).toEqual({
+    frames: ["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"], presses: ["tab-1"],
+  });
+  await expect(page.submit(true)).rejects.toThrow("google_sorry_cooldown");
+  expect(fixture.presses).toEqual(["tab-1"]);
 });
 
 test("returns the send to the host when the final read of the original chat does not arrive", async () => {
@@ -979,7 +1081,7 @@ test("sends the prompt at most twice and reports browser_timeout when the second
   await submitPage(page.state);
   await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
   expect({ frames: page.frames, closed: page.closed, presses: page.presses, timeouts: page.timeouts }).toEqual({
-    frames: ["GEMINATION_RESEND/1"], closed: ["tab-1", "tab-2"], presses: ["tab-1", "tab-2"], timeouts: [40_000, 70_000],
+    frames: ["GEMINATION_RESEND/1"], closed: ["tab-2", "tab-1"], presses: ["tab-1", "tab-2"], timeouts: [40_000, 70_000, 70_000],
   });
 });
 
@@ -1351,8 +1453,16 @@ function pickerPage({
               delayPreparation("account visibility", timeout);
             }
             if (sent && answer() === undefined && selector.includes("copy-button")) {
-              now += timeout;
-              timedOut("waitFor");
+              // The wait ends when its timeout passes, after anything that completes
+              // sooner. A zero-delay task orders it after the page's pending work;
+              // the fake clock then moves to the wait's own expiry.
+              const ends = now + timeout;
+              const { promise, reject } = Promise.withResolvers<never>();
+              setTimeout(() => {
+                now = Math.max(now, ends);
+                reject(new Error(`locator.waitFor: Timeout ${timeout}ms exceeded.`));
+              });
+              return promise;
             }
           },
           count: () => selector === "model-response" ? responseCount() : 0,
@@ -1367,7 +1477,7 @@ function pickerPage({
       return {
         id, url: () => visibleHref, locator, pickerDocument, send, chat,
         evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, pickerDocument.location.href, {
-          input, document: pickerDocument, now: () => now, chat,
+          input, document: pickerDocument, now: () => now, chat, address: () => pickerDocument.location.href,
         }),
         getByRole: () => ({
           waitFor: () => {},
@@ -1431,6 +1541,7 @@ type HistoryFixture = {
   readonly answers?: readonly (string | undefined)[];
   readonly afterFill?: PickerSelectionChange;
   readonly userTurn?: (prompt: string) => FakeElement;
+  readonly prompt?: string;
 };
 
 type HistoryState = {
@@ -1455,7 +1566,7 @@ function historyPage(options: HistoryFixture = {}) {
     if (view.href !== savedRoot && afterSavedLevel) { afterSavedLevel(view); afterSavedLevel = undefined; }
   } });
   const state: PageState = { ...page.state, setTimeout, clearTimeout, request: {
-    email, prompt: "fixture", allowResend: true, includeConversation: options.includeConversation ?? true,
+    email, prompt: options.prompt ?? "fixture", allowResend: true, includeConversation: options.includeConversation ?? true,
     webModel: options.webModel, defaultModeId: options.defaultModeId, listModels: options.listModels,
     continuation: options.fresh ? undefined : { id: savedId, turns: options.expectedTurns ?? 1, replyHash: options.hash ?? replyHash(quotedReply) },
   } };
@@ -1495,6 +1606,7 @@ function historyPage(options: HistoryFixture = {}) {
   let onProgress: (() => void) | undefined;
   let onReply: (() => void) | undefined;
   let afterProgress: (() => void) | undefined;
+  let leaveOnSend: (() => void) | undefined;
   state.openTab = (url: string) => {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
@@ -1508,18 +1620,34 @@ function historyPage(options: HistoryFixture = {}) {
     const role = tab.getByRole();
     const send = () => {
       tab.send();
+      if (leaveOnSend) {
+        // The tab opens another chat before Gemini mounts the submitted turn here.
+        leaveOnSend();
+        leaveOnSend = undefined;
+        return;
+      }
       transcript.push((options.userTurn ?? userTurn)(view.prompt));
-      if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
-      if (view.answered) transcript.push(element("div", "new answer"));
+      // Gemini assigns a fresh chat's ID after the turn it sent has mounted.
+      queueMicrotask(() => {
+        if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
+        if (view.answered) transcript.push(element("div", "new answer"));
+      });
     };
     const listeners = additions.get(transcript)!;
+    // A document's MutationObserver: records reach the callback in a microtask after the mutation.
     class TurnObserver {
       records: { addedNodes: object[] }[] = [];
-      listener = (node: object) => { this.records.push({ addedNodes: [node] }); };
+      constructor(readonly callback: (records: { addedNodes: object[] }[]) => void) {}
+      listener = (node: object) => {
+        if (!this.records.length) queueMicrotask(() => { if (this.records.length) this.callback(this.records.splice(0)); });
+        this.records.push({ addedNodes: [node] });
+      };
       observe() { listeners.add(this.listener); }
       takeRecords() { return this.records.splice(0); }
       disconnect() { listeners.delete(this.listener); this.records = []; }
     }
+    const location = { get href() { return view.href; }, get pathname() { return new URL(view.href).pathname; } };
+    const getComputedStyle = (node: { computedStyle?: () => object }) => node?.computedStyle?.() ?? { display: "block", visibility: "visible" };
     const makeDocument = () => ({
       get defaultView(): { document: object } { return { document: doc }; },
       readyState: "complete",
@@ -1551,15 +1679,15 @@ function historyPage(options: HistoryFixture = {}) {
     reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); });
     const evaluate = (read: (node: object, spec: object) => unknown, spec: object) => new Script(`(${read.toString()})(root, spec)`).runInNewContext({
       root: view.replaced ? { ...editor } : editor, spec, Date: { now: page.elapsed },
-      document: doc, location: { href: view.href }, Node: { TEXT_NODE: 3 }, Element: FakeElement,
-      crypto, TextEncoder, getComputedStyle: () => ({ visibility: "visible" }), MutationObserver: TurnObserver,
+      document: doc, location, Node: { TEXT_NODE: 3 }, Element: FakeElement,
+      crypto, TextEncoder, getComputedStyle, MutationObserver: TurnObserver,
     });
     return { ...tab,
       url: () => options.reportedHref ?? view.href,
       evaluate<T>(read: (input: never) => T, input?: { action?: string }) {
         if (input?.action === "progress") { onProgress?.(); onProgress = undefined; }
         if (input?.action === "reply") { onReply?.(); onReply = undefined; }
-        const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc,
+        const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc, address: () => view.href,
           globals: { Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver } });
         if (input?.action === "progress") { afterProgress?.(); afterProgress = undefined; }
         if (nextDocumentAccount) {
@@ -1600,6 +1728,7 @@ function historyPage(options: HistoryFixture = {}) {
     navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; },
     // The tab loads another document, which carries none of the page's bindings.
     reloadDocument(id = "tab-1") { reloads.get(id)!(); },
+    leaveOnSend(action: () => void) { leaveOnSend = action; },
   };
 }
 
@@ -2269,7 +2398,7 @@ test("fails closed when the submitted user turn is mounted again, as a re-render
   expect(page.trace.frames).toEqual([]);
 });
 
-test.each(["another prompt", "fixture report"])("reads a plain request's reply only after its own user turn when a chat for %p opens first", async prompt => {
+test.each(["another prompt", "fixture report", "fixture"])("reads a plain request's reply only after its own user turn when a chat for %p opens first", async prompt => {
   const output: string[] = [];
   const chat = chatTurns();
   const root = "https://gemini.google.com/u/1/app";
@@ -2284,13 +2413,16 @@ test.each(["another prompt", "fixture report"])("reads a plain request's reply o
     snapshot: () => ({ tree: "", diff: "" }),
     openTab: () => ({
       url: () => href,
-      evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, href, { input, chat, send: () => {
+      evaluate: <T>(read: (input: never) => T, input?: unknown) => evaluateInPage(read, href, { input, chat, address: () => href, send: () => {
         sent = true;
-        // Before Gemini shows the submitted turn, the tab opens another chat on this account.
+        // Before Gemini mounts the submitted turn, the tab opens another chat
+        // on this account, whose turns mount first; the submitted turn never
+        // mounts in this document.
         href = root + "/another-chat";
         chat.nodes.splice(0);
         chat.ask(prompt);
         chat.answer(() => "another chat response");
+        return false;
       } }),
       locator: (selector: string) => ({
         waitFor: () => {},
@@ -2317,6 +2449,55 @@ test.each<{ shown: string; observed: string | string[] }>([
   await submitPage(page.state);
   page.view.href = savedRoot + "/" + savedId;
   page.transcript.push(element("div", "labelled answer"));
+  expect(await page.state.gemination!.finish().then(
+    () => page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text),
+    (error: Error) => error.message,
+  )).toEqual(observed);
+});
+
+test("refuses a reply after the identical prompt of another chat that mounts before the submitted turn", async () => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  page.leaveOnSend(() => {
+    page.view.href = savedRoot + "/another-chat";
+    page.transcript.push(userTurn("fixture"), element("div", "another chat response"));
+  });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.sends).toHaveLength(1);
+  expect(page.trace.frames).toEqual([]);
+});
+
+// The displayed prompt is laid out as a browser shows it: block-level elements,
+// line breaks and Gemini's per-line elements separate words; hidden text and
+// screen-reader labels do not count.
+test.each<{ scenario: string; prompt: string; turn: FakeElement; observed: string | string[] }>([
+  { scenario: "a prompt whose words run together on screen", prompt: "now here", turn: userTurn("nowhere"), observed: "conversation_mismatch" },
+  { scenario: "one line element per prompt line", prompt: "line1\nline2", turn: labelledTurn("line1\nline2"), observed: ["shown answer"] },
+  {
+    scenario: "inline elements inside one word", prompt: "nowhere", observed: ["shown answer"],
+    turn: new FakeElement("user-query", {}, [element("p", element("span", "now"), element("span", "here"))]),
+  },
+  {
+    scenario: "a label hidden with display none", prompt: "fixture", observed: ["shown answer"],
+    turn: new FakeElement("user-query", {}, [new FakeElement("span", {}, ["You said "], { display: "none" }), element("p", "fixture")]),
+  },
+  {
+    scenario: "a label hidden with visibility", prompt: "fixture", observed: ["shown answer"],
+    turn: new FakeElement("user-query", {}, [new FakeElement("span", {}, ["You said "], { visibility: "hidden" }), element("p", "fixture")]),
+  },
+  {
+    scenario: "a localized screen-reader label with a full box", prompt: "fixture", observed: ["shown answer"],
+    turn: new FakeElement("user-query", {}, [new FakeElement("span", { class: "gds-screen-reader-only" }, ["Vous avez dit "]), element("p", "fixture")]),
+  },
+])("compares the prompt with the text the user turn displays for $scenario", async ({ prompt, turn, observed }) => {
+  const page = historyPage({ fresh: true, prompt, userTurn: () => turn });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.view.href = savedRoot + "/" + savedId;
+  page.transcript.push(element("div", "shown answer"));
   expect(await page.state.gemination!.finish().then(
     () => page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text),
     (error: Error) => error.message,
@@ -2744,7 +2925,7 @@ test("keeps the requested model through a resend and puts the account's choice b
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ ...page.trace, menuClicks: undefined }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + primary.id],
+    opened: ["tab-1", "tab-2"], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id],
     frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels)], fills: [quick.id, quick.id], sends: [quick.id, quick.id],
     choices: [quick.id, primary.id], menuClicks: undefined,
   });
@@ -2838,7 +3019,7 @@ test.each([false, true])("restores the requested mode and level after a resend (
   await submitPage(page.state);
   await page.state.gemination!.finish();
   expect({ opened: page.trace.opened, closed: page.trace.closed, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices, sent: page.thinking.sent, final: page.thinking.selected[quick.id] }).toEqual({
-    opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + (changed ? carbon.id : primary.id)],
+    opened: ["tab-1", "tab-2"], closed: ["tab-2 " + (changed ? carbon.id : primary.id), "tab-1 " + (changed ? carbon.id : primary.id)],
     frames: ["GEMINATION_RESEND/1", listedReply("second chat", quick, quickLevels)],
     choices: changed ? [quick.id, quick.id, carbon.id] : [quick.id, primary.id], levels: ["High", "Low"], sent: ["High", "High"], final: "Low",
   });
