@@ -140,9 +140,10 @@ export async function openApprovedGitRepository(
       if (alternates && (!alternates.isFile() || alternates.size > 0)) {
         throw new SecurityError("Git alternate object storage cannot be verified");
       }
-      // A split index also reads entries from a shared index file in the Git directory.
-      const indexFiles = [index, ...[...new Set([gitDir, commonDir])]
-        .flatMap((directory) => readdirSync(directory).filter((name) => name.startsWith("sharedindex.")).map((name) => join(directory, name)))];
+      // A split index also reads entries from a shared index file in the Git directory. Match
+      // the name without case, as a case-insensitive volume opens it under any spelling.
+      const indexFiles = [index, ...[...new Set([gitDir, commonDir])].flatMap((directory) => readdirSync(directory)
+        .filter((name) => name.toLowerCase().startsWith("sharedindex.")).map((name) => join(directory, name)))];
       for (const file of indexFiles) {
         const stat = lstatSync(file, { throwIfNoEntry: false });
         if (stat && !stat.isFile()) {
@@ -166,21 +167,24 @@ export async function openApprovedGitRepository(
   // every driver that repository-scoped config (local, worktree and the files they include)
   // defines; the owner's global and system drivers, such as Git LFS, stay in effect.
   const neutralizeRepositoryFilters = async (): Promise<Record<string, string>> => {
-    // List every entry and select drivers here: Git's own key regex skips names with
-    // bytes that are not valid in the locale, which would leave such a driver active.
-    const listed = await run([...repoGit, "config", "-z", "--show-scope", "--list"],
+    // List every key and select drivers here: Git's own key regex skips names with bytes
+    // that are not valid in the locale, which would leave such a driver active. Keys only,
+    // so large unrelated values cannot exhaust the listing limit.
+    const listed = await run([...repoGit, "config", "-z", "--show-scope", "--name-only", "--list"],
       cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
     if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
       throw new SecurityError("Git filter configuration could not be read");
     }
-    // Each entry is `scope NUL key LF value NUL`; a key holds no line feed.
+    // Each entry is `scope NUL key NUL`. Git lowercases the section and variable names; the
+    // driver name between them may hold any character, line separators included.
     const fields = listed.stdout.split("\0");
     const drivers = new Set<string>();
     for (let i = 0; i + 1 < fields.length; i += 2) {
-      const [scope, entry = ""] = [fields[i], fields[i + 1]];
+      const [scope, key = ""] = [fields[i], fields[i + 1]];
       if (scope !== "local" && scope !== "worktree") continue;
-      const driver = /^filter\.(.+)\.(?:clean|smudge|process)$/.exec(entry.split("\n", 1)[0] ?? "")?.[1];
-      if (driver === undefined) continue;
+      const variable = ["clean", "smudge", "process"].find((name) => key.endsWith(`.${name}`));
+      if (!key.startsWith("filter.") || variable === undefined || key.length < "filter.".length + variable.length + 1) continue;
+      const driver = key.slice("filter.".length, key.length - variable.length - 1);
       // Undecodable bytes become U+FFFD, and an override for that text would miss the real driver.
       if (driver.includes("\uFFFD")) throw new SecurityError("Git filter configuration could not be read");
       drivers.add(driver);

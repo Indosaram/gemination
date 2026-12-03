@@ -1,6 +1,7 @@
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -8,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { arch, hostname, platform, release } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
@@ -55,23 +56,19 @@ function normalizeGitSegment(seg: string): string {
   return seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase();
 }
 
-// Git accepts a directory as a repository when it holds a HEAD file with objects and refs
-// directories, or a commondir file instead of the last two, and then reads that directory's
-// config and hooks (setup.c is_git_directory). Every ancestor counts, up to and including the
-// drive or filesystem root, as does the entry this write would create. The created entry is
-// compared after the same normalization as `.git` (streams, trailing dots and spaces) and
-// without case, so `HEAD::$DATA` or `head` on a case-insensitive volume still counts.
+// Git accepts a directory as a repository when it holds HEAD with objects and refs, or HEAD
+// with commondir, and then reads that directory's config and hooks (setup.c
+// is_git_directory). Git only checks that these entries are accessible, and Git for Windows
+// accepts plain files for objects and refs, so an entry of any type counts, including a
+// dangling link. Every ancestor counts, up to and including the drive or filesystem root, as
+// does the entry this write creates under it: the platform's own basename at each step,
+// normalized like `.git` (streams, trailing dots and spaces) and compared without case.
 function landsInGitDirectory(target: string): boolean {
-  const segments = target.split(/[/\\]+/).filter(Boolean).map(normalizeGitSegment);
-  for (let dir = dirname(target), child = segments.length - 1; ; dir = dirname(dir), child -= 1) {
-    const created = segments[child];
-    const createsFile = child === segments.length - 1;
-    const has = (entry: string, directory: boolean) => {
-      if (created === entry.toLowerCase() && createsFile !== directory) return true;
-      const stat = statSync(join(dir, entry), { throwIfNoEntry: false });
-      return stat !== undefined && (directory ? stat.isDirectory() : stat.isFile());
-    };
-    if (has("HEAD", false) && ((has("objects", true) && has("refs", true)) || has("commondir", false))) return true;
+  for (let child = target, dir = dirname(target); ; child = dir, dir = dirname(dir)) {
+    const created = normalizeGitSegment(basename(child));
+    const has = (entry: string) =>
+      created === entry.toLowerCase() || lstatSync(join(dir, entry), { throwIfNoEntry: false }) !== undefined;
+    if (has("HEAD") && ((has("objects") && has("refs")) || has("commondir"))) return true;
     if (dir === dirname(dir)) return false;
   }
 }

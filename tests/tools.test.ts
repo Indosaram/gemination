@@ -972,13 +972,17 @@ console.log("written");`;
     const marker = join(markers, "ran").replaceAll("\\", "/");
     try {
       runFixtureGit(repo, "init", "-q", "-b", "main");
-      writeFileSync(join(repo, ".gitattributes"), "* filter=fixture\n");
+      // The second driver's name holds a Unicode line separator, which a `.` pattern skips.
+      writeFileSync(join(repo, ".gitattributes"), "sample.txt filter=fixture\nother.txt filter=line\u2028separated\n");
       writeFileSync(join(repo, "sample.txt"), "before\n");
-      runFixtureGit(repo, "add", ".gitattributes", "sample.txt");
+      writeFileSync(join(repo, "other.txt"), "other before\n");
+      runFixtureGit(repo, "add", ".gitattributes", "sample.txt", "other.txt");
       runFixtureGit(repo, "commit", "-qm", "filter fixture");
       runFixtureGit(repo, "config", "filter.fixture.clean", `sh -c 'echo clean >> "${marker}"; cat'`);
       runFixtureGit(repo, "config", "filter.fixture.process", `sh -c 'echo process >> "${marker}"; exit 1'`);
+      runFixtureGit(repo, "config", "filter.line\u2028separated.clean", `sh -c 'echo separated >> "${marker}"; cat'`);
       writeFileSync(join(repo, "sample.txt"), "after change\n");
+      writeFileSync(join(repo, "other.txt"), "other after change\n");
 
       const { client, close } = await connectTestClient({ roots: [repo], allowShell: false, allowWrite: false });
       try {
@@ -1026,7 +1030,7 @@ console.log("written");`;
     }
   });
 
-  test.skipIf(process.platform === "win32")("git_inspect declines a shared index linked outside the repository", async () => {
+  test.skipIf(process.platform === "win32").each(["sharedindex.", "SharedIndex."])("git_inspect declines a shared index linked outside the repository (%s)", async (prefix) => {
     const base = realpathSync(workspaceDir);
     const repo = join(base, "split index checkout");
     const outside = join(base, "unapproved shared index");
@@ -1037,7 +1041,8 @@ console.log("written");`;
     runFixtureGit(repo, "add", "sample.txt");
     runFixtureGit(repo, "commit", "-qm", "split index fixture");
     writeFileSync(join(outside, "shared"), "outside\n");
-    symlinkSync(join(outside, "shared"), join(repo, ".git", `sharedindex.${"0".repeat(40)}`), "file");
+    // A case-insensitive volume opens a differently cased name as the shared index.
+    symlinkSync(join(outside, "shared"), join(repo, ".git", `${prefix}${"0".repeat(40)}`), "file");
 
     const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
     try {
@@ -1212,11 +1217,17 @@ console.log("written");`;
         objectsFile: await refused("plain/objects"),
         refsFile: await refused("plain/refs"),
         headBesideFiles: await refused("plain/HEAD"),
+        // A backslash is a name character on POSIX and a separator on Windows; either way the
+        // write creates `objects` in a folder that already holds HEAD and refs.
+        backslashRefs: await refused("backslashed/refs/heads/main"),
+        backslashHead: await refused("backslashed/HEAD"),
+        backslashObjects: await refused("backslashed/objects/a\\b"),
       }).toEqual({
         commondir: true, infoAttributes: true, gitfile: true, bareObjects: false, bareRefs: false, bareHead: true,
         bareConfigWithoutHead: false, redirectFirst: false, redirectHead: true, ordinaryConfig: false,
         streamObjects: false, streamRefs: false, streamHead: true, caseObjects: false, caseRefs: false, caseHead: true,
-        objectsFile: false, refsFile: false, headBesideFiles: false,
+        objectsFile: false, refsFile: false, headBesideFiles: true,
+        backslashRefs: false, backslashHead: false, backslashObjects: true,
       });
     } finally {
       await close();
