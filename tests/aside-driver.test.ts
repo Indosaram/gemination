@@ -26,10 +26,10 @@ type PageState = Record<string, unknown> & {
 };
 
 function evaluateInPage<T>(read: (input: never) => T, href: string, {
-  label = "Google Account: Example (" + email + ")", input, send, ready, responses, now = Date.now, document,
+  label = "Google Account: Example (" + email + ")", input, send, ready, responses, now = Date.now, document, globals,
 }: {
   label?: string | null; input?: unknown; send?: () => void; ready?: () => boolean; responses?: () => number;
-  now?: () => number; document?: object;
+  now?: () => number; document?: object; globals?: object;
 } = {}): T {
   const selector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
   const account = label === null ? null : { getAttribute: (name: string) => name === "aria-label" ? label : null };
@@ -42,7 +42,7 @@ function evaluateInPage<T>(read: (input: never) => T, href: string, {
     },
   };
   return new Script(`(${read.toString()})(input)`).runInNewContext({
-    input, location: { href }, document: document ?? page, Date: { now }, getComputedStyle: () => ({ visibility: "visible" }),
+    ...globals, input, location: { href }, document: document ?? page, Date: { now }, getComputedStyle: () => ({ visibility: "visible" }),
   });
 }
 
@@ -1224,12 +1224,12 @@ type HistoryFixture = {
 };
 
 type HistoryState = {
-  readonly view: { href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean; sendVisible: boolean };
+  readonly view: { href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean; sendVisible: boolean; challenge: boolean };
   readonly transcript: FakeElement[];
 };
 
 function historyPage(options: HistoryFixture = {}) {
-  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true };
+  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true, challenge: false };
   let nextDocumentAccount: string | undefined;
   let failOpenedRead = options.failOpenedModeRead;
   let afterSavedMode = options.onSavedModeRead;
@@ -1250,7 +1250,28 @@ function historyPage(options: HistoryFixture = {}) {
     continuation: options.fresh ? undefined : { id: savedId, turns: options.expectedTurns ?? 1, replyHash: options.hash ?? replyHash(quotedReply) },
   } };
   const oldResponse = () => element("div", element("blockquote", codeBlock(oldCall)));
-  const transcript = Array.from({ length: options.initialTurns ?? (options.fresh ? 0 : 1) }, oldResponse);
+  // Each block keeps one response element. Its tab's observers see every block
+  // a transcript gains, as a document records added nodes.
+  const responseNodes = new WeakMap<FakeElement, object>();
+  const responseNode = (block: FakeElement) => {
+    let node = responseNodes.get(block);
+    if (!node) responseNodes.set(block, node = { matches: (selector: string) => selector === "model-response", querySelectorAll: () => [block], querySelector: () => ({}) });
+    return node;
+  };
+  const additions = new WeakMap<FakeElement[], Set<(node: object) => void>>();
+  const observed = (blocks: FakeElement[]) => {
+    const listeners = new Set<(node: object) => void>();
+    const blocksWithObservers = new Proxy(blocks, { set(target, key, value) {
+      const added = typeof key === "string" && /^\d+$/.test(key) && !target.includes(value);
+      Reflect.set(target, key, value);
+      if (added) for (const listener of listeners) listener(responseNode(value));
+      return true;
+    } });
+    additions.set(blocksWithObservers, listeners);
+    return blocksWithObservers;
+  };
+  const transcript = observed(Array.from({ length: options.initialTurns ?? (options.fresh ? 0 : 1) }, oldResponse));
+  const reloads = new Map<string, () => void>();
   const first = { view, transcript };
   let mountAt = options.loadAfterMs;
   const historyWaits: number[] = [];
@@ -1261,7 +1282,7 @@ function historyPage(options: HistoryFixture = {}) {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
     const current: HistoryState = options.fresh && tabs.size > 0
-      ? { view: { ...first.view, prompt: "" }, transcript: [] }
+      ? { view: { ...first.view, prompt: "" }, transcript: observed([]) }
       : first;
     const { view, transcript } = current;
     tabs.set(tab.id, current);
@@ -1273,6 +1294,14 @@ function historyPage(options: HistoryFixture = {}) {
       if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
       if (view.answered) transcript.push(element("div", "new answer"));
     };
+    const listeners = additions.get(transcript)!;
+    class TurnObserver {
+      records: { addedNodes: object[] }[] = [];
+      listener = (node: object) => { this.records.push({ addedNodes: [node] }); };
+      observe() { listeners.add(this.listener); }
+      takeRecords() { return this.records.splice(0); }
+      disconnect() { listeners.delete(this.listener); this.records = []; }
+    }
     const makeDocument = () => ({
       get defaultView(): { document: object } { return { document: doc }; },
       readyState: "complete",
@@ -1281,7 +1310,10 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
           return [{ closest: () => null, getClientRects: () => [{ width: 12, height: 12 }] }];
         }
-        if (selector === "model-response") return transcript.map(block => ({ querySelectorAll: () => [block], querySelector: () => ({}) }));
+        if (selector.includes("recaptcha")) {
+          return view.challenge ? [{ ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
+        }
+        if (selector === "model-response") return transcript.map(responseNode);
         if (selector.includes("send-button-container")) {
           if (!view.sendEnabled && selector.includes(":enabled")) return [];
           return [{ ownerDocument: doc, isConnected: true, closest: () => null,
@@ -1297,15 +1329,17 @@ function historyPage(options: HistoryFixture = {}) {
     let doc = makeDocument();
     const makeEditor = () => ({ ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } });
     let editor = makeEditor();
+    reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); });
     const evaluate = (read: (node: object, spec: object) => unknown, spec: object) => new Script(`(${read.toString()})(root, spec)`).runInNewContext({
       root: view.replaced ? { ...editor } : editor, spec, Date: { now: page.elapsed },
       document: doc, location: { href: view.href }, Node: { TEXT_NODE: 3 }, Element: FakeElement,
-      crypto, TextEncoder, getComputedStyle: () => ({ visibility: "visible" }),
+      crypto, TextEncoder, getComputedStyle: () => ({ visibility: "visible" }), MutationObserver: TurnObserver,
     });
     return { ...tab,
       url: () => options.reportedHref ?? view.href,
       evaluate<T>(read: (input: never) => T, input?: object) {
-        const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc });
+        const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc,
+          globals: { Node: { TEXT_NODE: 3 }, Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver } });
         if (nextDocumentAccount) {
           view.email = nextDocumentAccount;
           nextDocumentAccount = undefined;
@@ -1349,6 +1383,8 @@ function historyPage(options: HistoryFixture = {}) {
     afterProgress(action: () => void) { afterProgress = action; },
     duringReply(action: () => void) { onReply = action; },
     navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; },
+    // The tab loads another document, which carries none of the page's bindings.
+    reloadDocument(id = "tab-1") { reloads.get(id)!(); },
   };
 }
 
@@ -1411,7 +1447,12 @@ test.each([
   if (draft) page.view.prompt = draft;
   if (account) page.view.email = account;
   if (error) await expect(api.submit(Boolean(cooldown))).rejects.toThrow(error);
-  else await expect(api.submit(false)).resolves.toBe(true);
+  else {
+    // The host rereads the cooldown after the last wait, then the page sends.
+    await expect(api.submit(false)).resolves.toBe(false);
+    expect(page.trace.frames).toEqual(["GEMINATION_WAIT_FOR_SEND/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
+    await expect(api.submit(false)).resolves.toBe(true);
+  }
   expect(page.trace.fills).toHaveLength(1);
   expect(page.trace.opened).toHaveLength(fresh ? 1 : 2);
   expect(page.trace.sends).toEqual(error ? [] : [fresh ? primary.id : quick.id]);
@@ -1489,6 +1530,87 @@ test("refuses a renamed mode at dispatch after the host rechecks the cooldown", 
   await expect(api.submit(false)).rejects.toThrow("web_model_mismatch");
   expect(page.trace.sends).toEqual([]);
   expect(page.trace.choices).toEqual([]);
+});
+
+type FixtureTab = {
+  evaluate(read: unknown, input?: unknown): unknown;
+  getByRole(...args: unknown[]): { evaluate(read: unknown, spec: unknown): unknown };
+};
+
+test("rereads the shared cooldown after the account read of a bound send", async () => {
+  const page = historyPage({ fresh: true });
+  let prepared = false;
+  let cooldown = false;
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = (url: string) => {
+    const tab = openTab(url);
+    return { ...tab, evaluate(read: unknown, input?: unknown) {
+      // Another gateway records a cooldown while the page reads the account.
+      if (prepared && input === undefined) cooldown = true;
+      return tab.evaluate(read, input);
+    } };
+  };
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  expect(await api.prepare()).toBe(true);
+  prepared = true;
+  // The host reads the shared cooldown before each call, as the driver does.
+  const dispatch = async () => {
+    for (let call = 0; call < 4; call++) if (await api.submit(cooldown)) return "sent";
+    return "deferred";
+  };
+  await expect(dispatch()).rejects.toThrow("google_sorry_cooldown");
+  expect(page.trace.sends).toEqual([]);
+});
+
+test("returns an authorized send to the host when the bound editor is unavailable", async () => {
+  const page = historyPage({ fresh: true, initialMode: quick, webModel: quick });
+  const editorWait = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<never>();
+  release.promise.catch(() => {});
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = (url: string) => {
+    const tab = openTab(url);
+    return { ...tab, getByRole(...args: unknown[]) {
+      const role = tab.getByRole(...args);
+      // A locator waits until the textbox resolves again.
+      return { ...role, evaluate(read: unknown, spec: unknown) {
+        if (page.view.attached) return role.evaluate(read, spec);
+        editorWait.resolve();
+        return release.promise;
+      } };
+    } };
+  };
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  expect(await api.prepare()).toBe(true);
+  expect(await api.submit(false)).toBe(false);
+  expect(page.trace.frames).toEqual(["GEMINATION_RECHECK_COOLDOWN/1"]);
+
+  page.view.attached = false;
+  const authorized = api.submit(false);
+  const outcome = await Promise.race([authorized, editorWait.promise.then(() => "waited for the editor")]);
+  release.reject(new Error("locator.evaluate: Target closed"));
+  await Promise.allSettled([authorized]);
+  expect(outcome).toBe(false);
+  expect(page.trace.frames).toEqual(["GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_WAIT_FOR_SEND/1"]);
+  expect(page.trace.sends).toEqual([]);
+
+  page.view.attached = true;
+  expect(await dispatchPrepared(page.state)).toBe(true);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test.each([true, false])("stops every send when the Gemini document shows a challenge before dispatch (bound editor %p)", async includeConversation => {
+  const page = historyPage({ fresh: true, includeConversation });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  expect(await api.prepare()).toBe(true);
+  page.view.challenge = true;
+  await expect(dispatchPrepared(page.state)).rejects.toThrow(/^google_sorry$/);
+  expect(api.googleSorry).toBe(true);
+  expect(page.trace.sends).toEqual([]);
+  expect(page.trace.closed).toEqual(["tab-1 " + primary.id]);
 });
 
 test.each([false, true])("checks both tabs before recovering a first reply during delayed picker failure (account changed %p)", async changedAccount => {
@@ -1883,6 +2005,22 @@ test.each(["progress", "after progress", "final reply"] as const)("refuses anoth
   expect(page.trace.frames).toEqual([]);
 });
 
+test.each(["same document", "new document"] as const)("refuses another chat's first ID and reply when the fresh tab leaves the root before Gemini assigns one (%s)", async move => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  expect(page.view.href).toBe(savedRoot);
+  // Gemini starts the submitted turn while the tab still reports the root.
+  page.transcript.push(element("div", "submitted answer"));
+  if (move === "new document") page.reloadDocument();
+  page.view.href = savedRoot + "/another-chat";
+  page.transcript.splice(0, page.transcript.length, element("div", "another chat response"));
+  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.sends).toHaveLength(1);
+  expect(page.trace.frames).toEqual([]);
+});
+
 test("continues reading the same chat across query and fragment changes", async () => {
   const page = historyPage({ fresh: true });
   page.view.answered = false;
@@ -1924,11 +2062,11 @@ test("restores the observed saved-chat mode if enumerating its picker fails", as
 });
 
 test.each([
-  { scenario: "the tab opens another chat on this account", expected: "Low", error: "conversation_mismatch" },
+  { scenario: "the tab opens another chat on this account", expected: "Medium", error: "conversation_mismatch" },
   { scenario: "the user selects High in the other chat", userLevel: "High", expected: "High", error: "conversation_mismatch" },
   { scenario: "the tab switches accounts after the read", newAccount: true, expected: "Medium", error: "account_mismatch" },
   { scenario: "another account supplied the observed level", otherAtRead: true, expected: "Medium", error: "account_mismatch" },
-])("restores only the owned level recorded at the saved-chat read when $scenario", async ({ userLevel, newAccount, otherAtRead, expected, error }) => {
+])("restores the owned level recorded at the saved-chat read only in that chat when $scenario", async ({ userLevel, newAccount, otherAtRead, expected, error }) => {
   const page = historyPage({
     initialMode: quick, savedMode: quick, savedLevel: "Medium",
     onSavedModeRead(view) { if (otherAtRead) view.email = "second@example.org"; },
@@ -1940,7 +2078,7 @@ test.each([
   });
   await expect(runPage(page.state)).rejects.toThrow(error);
   expect(page.thinking.selected[quick.id]).toBe(expected);
-  expect(page.thinking.choices).toEqual(expected === "Low" ? ["Low"] : []);
+  expect(page.thinking.choices).toEqual([]);
   expect(page.trace.sends).toEqual([]);
 });
 
@@ -2007,7 +2145,8 @@ test.each([
   await expect(page.state.gemination!.finish()).rejects.toThrow(error);
   expect(page.trace.frames).toEqual([]);
   expect(page.trace.sends).toEqual([quick.id]);
-  expect(page.trace.choices).toEqual(error === "account_mismatch" || userMode ? [] : [primary.id]);
+  // Restoration changes only the saved chat's picker.
+  expect(page.trace.choices).toEqual(regenerate ? [primary.id] : []);
 });
 
 test("a stale history digest restores the fresh picker without filling the follow-up", async () => {
@@ -2126,22 +2265,28 @@ test("puts the account's choice back when filling the prompt fails after the req
     .toEqual({ closed: ["tab-1 " + primary.id], sends: [], choices: [quick.id, primary.id] });
 });
 
+// A readable change uses the request's bounded reselection; a label that no
+// longer matches cannot be verified.
 test.each([
-  { scenario: "the checked model changes", afterFill: { mode: carbon.id }, final: carbon.id },
-  { scenario: "the checked model gets a new label", thinking: "High", afterFill: { label: "Quick Pro" }, final: quick.id },
-  { scenario: "the checked thinking level changes", thinking: "High", afterFill: { thinking: "Medium" }, final: quick.id },
-])("refuses to send when $scenario during prompt fill", async ({ afterFill, final, thinking }) => {
+  { scenario: "the checked model changes", afterFill: { mode: carbon.id }, reselected: true, final: carbon.id, choices: [quick.id, carbon.id], levels: [] },
+  { scenario: "the checked model gets a new label", thinking: "High", afterFill: { label: "Quick Pro" }, reselected: false, final: quick.id, choices: [], levels: [] },
+  { scenario: "the checked thinking level changes", thinking: "High", afterFill: { thinking: "Medium" }, reselected: true, final: quick.id, choices: [], levels: ["High", "Medium"] },
+])("reselects the requested picker only if it stays verifiable when $scenario during prompt fill", async ({ afterFill, thinking, reselected, final, choices, levels }) => {
   const page = pickerPage({ webModel: { ...quick, thinking }, checkedMode: quick, level: "High", afterFill });
-  await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
-  expect({ closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, frames: page.trace.frames })
-    .toEqual({ closed: ["tab-1 " + final], fills: [quick.id], sends: [], frames: [] });
+  if (reselected) await runPage(page.state);
+  else await expect(runPage(page.state)).rejects.toThrow("web_model_mismatch");
+  expect({ closed: page.trace.closed, fills: page.trace.fills, sends: page.trace.sends, frames: page.trace.frames, choices: page.trace.choices, levels: page.thinking.choices }).toEqual({
+    closed: ["tab-1 " + final], fills: [quick.id], sends: reselected ? [quick.id] : [],
+    frames: reselected ? [listedReply("answer", quick, quickLevels)] : [], choices: [...choices], levels: [...levels],
+  });
+  if (reselected) expect(page.thinking.sent).toEqual(["High"]);
 });
 
 test.each([
-  { scenario: "another mode is checked", change: { mode: carbon.id }, final: carbon.id },
-  { scenario: "the checked mode is renamed", change: { label: "Quick Pro" }, final: quick.id },
-  { scenario: "another thinking level is checked", change: { thinking: "Medium" }, final: quick.id },
-])("rejects a stale picker after prompt preparation when $scenario", async ({ change, final }) => {
+  { scenario: "another mode is checked", change: { mode: carbon.id }, reselected: true, final: carbon.id },
+  { scenario: "the checked mode is renamed", change: { label: "Quick Pro" }, reselected: false, final: quick.id },
+  { scenario: "another thinking level is checked", change: { thinking: "Medium" }, reselected: true, final: quick.id },
+])("reselects a stale picker after prompt preparation only if it stays verifiable when $scenario", async ({ change, reselected, final }) => {
   let filled = false;
   const fixture = pickerPage({
     webModel: { ...quick, thinking: "High" }, checkedMode: quick, level: "High",
@@ -2153,8 +2298,11 @@ test.each([
     },
   });
 
-  await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
-  expect({ sends: fixture.trace.sends, closed: fixture.trace.closed }).toEqual({ sends: [], closed: ["tab-1 " + final] });
+  if (reselected) await runPage(fixture.state);
+  else await expect(runPage(fixture.state)).rejects.toThrow("web_model_mismatch");
+  expect({ sends: fixture.trace.sends, sent: fixture.thinking.sent, closed: fixture.trace.closed }).toEqual({
+    sends: reselected ? [quick.id] : [], sent: reselected ? ["High"] : [], closed: ["tab-1 " + final],
+  });
 });
 
 test.each([
@@ -2646,6 +2794,45 @@ test.each([
       fills: navigations === 1 ? [model] : [model, model], sends: navigations === 1 ? [] : [model], level: "Low",
       closed: navigations === 1 ? ["tab-1 " + primary.id] : ["tab-2 " + (lateReply ? model : primary.id), "tab-1 " + primary.id],
     });
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
+test("exits with Google's refusal observed while restoring the picker after a reply", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    // Execute the driver's real REPL calls against a persistent mock page.
+    const aside = await makeMockAside(dir, `(() => {
+      const { createContext, Script } = require("node:vm");
+      const email = ${JSON.stringify(email)};
+      const pickerModes = ${JSON.stringify(pickerModes)};
+      const [primary, quick] = pickerModes;
+      const quickLevels = ${JSON.stringify(quickLevels)};
+      const evaluateInPage = ${evaluateInPage.toString()};
+      const pickerPage = ${pickerPage.toString()};
+      // Google answers the restoration read with its unusual-traffic page.
+      const page = pickerPage({
+        webModel: { ...quick, thinking: "High" },
+        visiblePage: () => ({
+          href: page.trace.frames.some(frame => frame.startsWith("GEMINATION_REPLY/1 ")) ? ${JSON.stringify(sorryPage)} : "https://gemini.google.com/u/1/app",
+          email,
+        }),
+      });
+      const context = createContext(page.state);
+      return async code => {
+        const start = page.trace.frames.length;
+        const text = value => [{ type: "text", text: value }];
+        try {
+          await new Script("(async () => {\\n" + code + "\\n})()").runInContext(context);
+          return { content: text(page.trace.frames.slice(start).join("\\n")) };
+        } catch (error) {
+          return { content: text("Error: " + error), isError: true };
+        }
+      };
+    })()`);
+    expect(await runDriver(aside, "fixture", true, { webModel: { ...quick, thinking: "High" } }))
+      .toEqual({ raw: "", error: "navigations=1\ngoogle_sorry", code: 75 });
   } finally {
     await removeMockCliDir(dir);
   }

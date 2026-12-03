@@ -637,12 +637,13 @@ function putBack() {
 async function restorePreferences() {
   if (!cancelled) actionDeadline = Math.min(Date.now() + restorationBudget, restorationDeadline);
   const restoreTab = !continuation && sentAt !== undefined ? tab : undefined;
-  // Preferences belong to the account. Each action binds to the observed chat.
-  const options = { restoreTab };
+  // Preferences belong to the account. Each action binds to the observed fresh
+  // chat, or to the saved chat's exact address for a continuation.
+  const options = { restoreTab, expectedLocation: savedHref };
   try {
     for (const pending of [restore, savedPreference]) {
       if (!pending?.mode && !pending?.level) continue;
-      await verifyAccount(false, null);
+      await verifyAccount(false);
       let picker = await readPicker(id => pending.level?.mode === id, options);
       if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
         await chooseLevel(pending.level.original, { location: picker.location, restoring: { mode: picker.id, level: pending.level } });
@@ -664,8 +665,13 @@ async function restorePreferences() {
 // Runs inside the tab. Legacy single blocks, history checks, and appended replies
 // all use precisely the same Markdown renderer.
 function inspectTurn(root, spec) {
-  // A legacy request observes and dispatches through the document directly.
-  if (root?.legacy) spec = root;
+  // A document-level call passes only its spec. A legacy request observes and
+  // dispatches through the document directly. A bound send uses the editor its
+  // history check stored, so it never waits for a locator to resolve.
+  if (typeof root?.email === "string") {
+    spec = root;
+    root = spec.legacy ? undefined : document[Symbol.for("gemination.verifiedTurn")]?.editor;
+  }
   // Recover fenced code as well as prose. Gemini renders fences as HTML and
   // drops their labels. The gateway runs only a column-0 fence carrying the
   // request nonce, so quoted and listed content keeps its markdown prefix.
@@ -713,14 +719,31 @@ function inspectTurn(root, spec) {
   const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   const identity = { href: location.href, label: account?.getAttribute("aria-label") };
   if (!spec) return { ...identity, text: renderBlock(root) };
+  const visible = node => node.isConnected && node.ownerDocument === document &&
+    !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+    Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+  // Google can show its challenge inside the Gemini document as well as on its
+  // /sorry/ page. Nothing is sent from a document that displays one.
+  if ((spec.action === "send" || spec.action === "ready") &&
+      Array.from(document.querySelectorAll('iframe[src*="recaptcha"], #captcha-form, form[action*="sorry"]')).some(visible)) {
+    return { ...identity, challenge: true };
+  }
   const email = identity.label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
   if (email?.toLowerCase() !== spec.email) return { ...identity, error: "account_mismatch" };
-  if ((!spec.legacy && (root.ownerDocument !== document || !root.isConnected || document.defaultView?.document !== document)) ||
+  const binding = Symbol.for("gemination.verifiedTurn");
+  const bound = document[binding];
+  // An unmounted bound editor returns the send to the host, which rechecks the
+  // composer and the shared cooldown before another send.
+  if (spec.action === "send" && !spec.legacy && root?.isConnected === false) return { ...identity, waitingForSend: true };
+  if ((!spec.legacy && (root?.ownerDocument !== document || !root.isConnected || document.defaultView?.document !== document)) ||
       (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
-  const binding = Symbol.for("gemination.verifiedTurn");
-  if (spec.action === "progress") return { ...identity, turns, sent: document[binding]?.sent === true };
+  // The first response added after Send belongs to the submitted turn. A route
+  // change to another chat in the same document replaces it.
+  if (bound?.observer) bound.capture(bound.observer.takeRecords());
+  if (bound?.sent && responses[spec.turns] && responses[spec.turns] !== bound.reply) return { ...identity, error: "conversation_mismatch" };
+  if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
   if (spec.action === "historyState") {
     const loading = document.readyState !== "complete" ||
       Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>
@@ -747,8 +770,8 @@ function inspectTurn(root, spec) {
       return identity;
     });
   }
-  const bound = document[binding];
-  if (spec.turns && (!bound || previous !== bound.previous || bound.sent !== (spec.action === "reply"))) {
+  // A reply, including a fresh chat's first one, needs the document that sent it.
+  if ((spec.turns || spec.action === "reply") && (!bound || previous !== bound.previous || bound.sent !== (spec.action === "reply"))) {
     return { ...identity, error: "conversation_mismatch" };
   }
   if (spec.action === "send" || spec.action === "ready") {
@@ -756,9 +779,6 @@ function inspectTurn(root, spec) {
         (root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
       return { ...identity, error: "conversation_mismatch" };
     }
-    const visible = node => node.isConnected && node.ownerDocument === document &&
-      !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
-      Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     const model = spec.model;
@@ -788,7 +808,22 @@ function inspectTurn(root, spec) {
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     if (buttons.length !== 1) return { ...identity, waitingForSend: true };
     if (spec.action === "ready") return identity;
-    if (bound) bound.sent = true;
+    if (bound) {
+      bound.sent = true;
+      // Observe before clicking so the submitted turn's response is the first one added.
+      bound.capture = records => {
+        for (const { addedNodes } of records) {
+          for (const node of addedNodes) {
+            const response = node.matches?.("model-response") ? node : node.querySelector?.("model-response");
+            if (!response || bound.reply) continue;
+            bound.reply = response;
+            bound.observer.disconnect();
+          }
+        }
+      };
+      bound.observer = new MutationObserver(bound.capture);
+      bound.observer.observe(document, { childList: true, subtree: true });
+    }
     buttons[0].click();
     return identity;
   }
@@ -810,10 +845,15 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab) {
   };
   if (legacy && dispatch) spec.sendButton += ', button.send-button:enabled:not([aria-disabled="true"])';
   const result = await beforeDeadline(() => evaluateBeforeDeadline(() => {
-    if (legacy) return chat.evaluate(inspectTurn, spec);
+    // A send acts on its document at once; only earlier checks wait for the editor.
+    if (legacy || action === "send") return chat.evaluate(inspectTurn, spec);
     const root = action === "reply" || action === "progress" ? chat.locator("body") : chat.getByRole("textbox", { name: /Gemini/i });
     return root.evaluate(inspectTurn, spec);
   }, deadline), deadline, chat);
+  if (result.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
   checkAddress(result.href, action === "history" || dispatch);
   checkLabel(result.label);
   if (result.error && action !== "send") throw new Error(result.error);
@@ -995,7 +1035,17 @@ globalThis.gemination = {
       await verifyAccount(true);
       if (wanted) {
         await verifyDispatchAccount();
-        if (!isWantedModel(await readWebModel())) throw new Error("web_model_mismatch");
+        const picker = await readWebModel();
+        // A readable change during the fill uses the request's bounded
+        // reselection, unless the first chat has started meanwhile.
+        if (!isWantedModel(picker)) {
+          if (stalled && await resumeFirstChat()) return false;
+          try {
+            await (changingPreference = applyWebModel(picker, actionDeadline));
+          } catch (error) {
+            pickerFailure(error);
+          }
+        }
       }
       prepared = true;
       return true;
@@ -1012,11 +1062,17 @@ globalThis.gemination = {
       active();
       if (!prepared) throw new Error("conversation_mismatch");
       prepared = false;
-      if (!cooldown) await verifyDispatchAccount(true, savedHref, deadline);
-      if (stalled && await resumeFirstChat(cooldown ? replyDeadline : deadline)) return false;
-      if (cooldown) throw new Error("google_sorry_cooldown");
-      if (stalled && Date.now() < sentAt + resendDecisionDelay) throw new Error("browser_timeout");
-      if ((wanted || !bindEditor) && readyTab !== tab) {
+      if (cooldown) {
+        // A started first reply is still read. Nothing else is sent.
+        if (stalled && await resumeFirstChat(replyDeadline)) return false;
+        throw new Error("google_sorry_cooldown");
+      }
+      // Every wait happens before the host's last cooldown read. The call after
+      // that read performs only the document action that sends.
+      if (readyTab !== tab) {
+        await verifyDispatchAccount(true, savedHref, deadline);
+        if (stalled && await resumeFirstChat(deadline)) return false;
+        if (stalled && Date.now() < sentAt + resendDecisionDelay) throw new Error("browser_timeout");
         if ((await inspectChat("ready", deadline)).waitingForSend) return deferSubmit("GEMINATION_WAIT_FOR_SEND/1");
         if (wanted) {
           if (!(await (changingPreference = armDispatchPicker(deadline)))) return false;
@@ -1148,6 +1204,9 @@ globalThis.gemination = {
         } catch (error) {
           if (!failed) throw error;
         }
+        // A refusal seen while restoring the picker still starts the network
+        // cooldown, after a reply too.
+        if (googleSorry) throw new Error("google_sorry");
       }
     }
   },
