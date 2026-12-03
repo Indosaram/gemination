@@ -22,7 +22,7 @@ const pageScript = {
 
 type PageState = Record<string, unknown> & {
   console?: { log(line: string): void };
-  gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
+  gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean, freshUntil?: number): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
 type ChatTurn = {
@@ -39,15 +39,20 @@ type ChatTurns = {
   answer(content: () => string | object): void;
   select(selector: string, ownerDocument: object): object[] | undefined;
   Observer: new (callback: (records: { addedNodes: ChatTurn[] }[]) => void) => object;
+  navigation: { addEventListener(type: string, listener: () => void): void; removeEventListener(type: string, listener: () => void): void };
+  navigate(): void;
 };
 
 // The turns a tab's document shows in document order: Gemini adds the user
 // turn it sends, then its response. Like a document's MutationObserver, an
 // observer the page starts receives each turn added later in a microtask after
-// the mutation. The page's binding and any displayed challenge stay with the tab.
+// the mutation. Like the Navigation API, navigate reports a same-document
+// address change to currententrychange listeners synchronously, as pushState
+// does. The page's binding and any displayed challenge stay with the tab.
 function chatTurns(): ChatTurns {
   type Observer = { records: { addedNodes: ChatTurn[] }[]; deliver(): void };
   const observers = new Set<Observer>();
+  const entryListeners = new Set<() => void>();
   const chat: ChatTurns = {
     nodes: [],
     binding: undefined,
@@ -74,7 +79,7 @@ function chatTurns(): ChatTurns {
         querySelectorAll: selector => selector === "message-content .markdown" ? [block()] : [] });
     },
     select(selector: string, ownerDocument: object): object[] | undefined {
-      if (selector === "model-response") return chat.nodes.filter(turn => turn.matches(selector));
+      if (selector === "model-response" || selector === "user-query") return chat.nodes.filter(turn => turn.matches(selector));
       if (selector === "user-query, model-response") return chat.nodes;
       if (!selector.includes("recaptcha")) return undefined;
       return chat.challenge ? [{ ownerDocument, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
@@ -87,6 +92,11 @@ function chatTurns(): ChatTurns {
       takeRecords() { return this.records.splice(0); }
       disconnect() { observers.delete(this); this.records = []; }
     },
+    navigation: {
+      addEventListener: (type, listener) => { if (type === "currententrychange") entryListeners.add(listener); },
+      removeEventListener: (type, listener) => { if (type === "currententrychange") entryListeners.delete(listener); },
+    },
+    navigate() { for (const listener of [...entryListeners]) listener(); },
   };
   return chat;
 }
@@ -117,10 +127,16 @@ function evaluateInPage<T>(read: (input: never) => T, href: string, {
   };
   const location = { get href() { return address(); }, get pathname() { return new URL(address()).pathname; } };
   return new Script(`(${read.toString()})(input)`).runInNewContext({
-    Node: { TEXT_NODE: 3 }, MutationObserver: chat.Observer, ...globals,
+    Node: { TEXT_NODE: 3 }, MutationObserver: chat.Observer, navigation: chat.navigation, ...globals,
     input, location, document: document ?? page, Date: { now },
     getComputedStyle: (node: { computedStyle?: () => object }) => node?.computedStyle?.() ?? { display: "block", visibility: "visible" },
   });
+}
+
+// The host passes the moment its cooldown read goes stale, on the clock it
+// shares with the page.
+function freshUntil(state: PageState): number {
+  return ((state.Date as { now(): number } | undefined) ?? Date).now() + 1_000;
 }
 
 async function submitPage(state: PageState): Promise<void> {
@@ -141,7 +157,7 @@ async function dispatchPrepared(state: PageState): Promise<boolean> {
   try {
     for (let attempt = 0; attempt < 12; attempt++) {
       deferred = false;
-      const sent = await page.submit(false);
+      const sent = await page.submit(false, freshUntil(state));
       if (sent || !deferred) return sent;
     }
     throw new Error("fixture never reached dispatch");
@@ -651,8 +667,13 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
   let progressOnSend: LateProgress | undefined;
   let stalledRead: (() => void) | undefined;
   let replacementSendDelay = 0;
+  let firstText = "answer from tab-1";
+  let redirectFirstDuringRace = false;
+  let slowFirstToolbar = false;
   // Chats whose response is still being written: their toolbar wait has not ended yet.
   const writing = new Set<string>();
+  // Tabs that are no longer available when the page closes them.
+  const failingCloses = new Set<string>();
   const opened: string[] = [];
   const chats = new Map<string, ChatTurns>();
   const closed: string[] = [];
@@ -691,6 +712,16 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       const responseCount = () => Number(sent && (answer !== undefined || response || firstProgress() === "response element"));
       const chat = chatTurns();
       chats.set(id, chat);
+      // A changed address is a same-document navigation the tab's Navigation API reports.
+      let shownHref = address;
+      const showAddress = () => {
+        assigned = sent;
+        if (href() === shownHref) return;
+        shownHref = href();
+        chat.navigate();
+      };
+      const toolbarShown = () => !writing.has(id) &&
+        (answer !== undefined || (firstProgress() !== undefined && firstProgress() !== "chat ID only"));
       const send = () => {
         sent = true;
         presses.push(id);
@@ -700,11 +731,11 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       return {
         id,
         url: () => {
-          assigned = sent;
+          showAddress();
           return href();
         },
         evaluate: <T>(read: (input: never) => T, input?: { action: string }) => {
-          assigned = sent;
+          showAddress();
           if (!first) {
             replacementInspected = true;
             if (progressOnDispatch) lateProgress = progressOnDispatch;
@@ -736,9 +767,17 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (!selector.includes("copy-button")) return;
+            // Google's refusal replaces the original while the chats race.
+            if (!first && redirectFirstDuringRace) firstHref = sorryPage;
             if (writing.has(id)) return new Promise<never>(() => {});
-            if (firstProgress() && firstProgress() !== "chat ID only") answer = "answer from tab-1";
-            if (answer !== undefined) return;
+            if (firstProgress() && firstProgress() !== "chat ID only") answer = firstText;
+            if (answer !== undefined) {
+              if (!first || !slowFirstToolbar) return;
+              // The original's toolbar is visible, but its wait reports after the replacement's.
+              const { promise, resolve } = Promise.withResolvers<void>();
+              setTimeout(resolve);
+              return promise;
+            }
             timeouts.push(timeout);
             // The wait ends when its timeout passes, after anything that completes
             // sooner. A zero-delay task orders it after the page's pending work;
@@ -752,6 +791,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             return promise;
           },
           count: () => selector === "model-response" ? responseCount() : 0,
+          isVisible: () => selector.includes("copy-button") && toolbarShown(),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({
@@ -763,9 +803,14 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         }),
       };
     },
-    closeTab: (tab: { id: string }) => { closed.push(tab.id); },
+    closeTab: (tab: { id: string }) => {
+      closed.push(tab.id);
+      if (failingCloses.has(tab.id)) throw new Error("tab " + tab.id + " is no longer available");
+    },
   };
   return { state, opened, closed, frames, presses, pressTimes, timeouts,
+    elapsed: () => now,
+    advance: (ms: number) => { now += ms; },
     startFirst: (progress: LateProgress) => { lateProgress = progress; },
     moveFirst: (href: string, replyHref?: string) => { firstHref = href; firstReplyHref = replyHref; },
     challengeFirst: () => { chats.get("tab-1")!.challenge = true; },
@@ -775,6 +820,12 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
     stallNextFirstRead: (onRead: () => void) => { stalledRead = onRead; },
     queueReplacementSend: (ms: number) => { replacementSendDelay = ms; },
     keepWriting: (id: string) => { writing.add(id); },
+    answerFirstWith: (text: string) => { firstText = text; },
+    // The original tab loads its chat again: the new document holds no binding.
+    reloadFirst: () => { chats.get("tab-1")!.binding = undefined; },
+    redirectFirstDuringRace: () => { redirectFirstDuringRace = true; },
+    slowFirstToolbar: () => { slowFirstToolbar = true; },
+    failClose: (id: string) => { failingCloses.add(id); },
   };
 }
 
@@ -842,12 +893,12 @@ test.each(["chat ID", "response element"] as const)("reads a first reply with a 
   await submitPage(fixture.state);
   await page.finish();
   expect(await page.prepare()).toBe(true);
-  expect(await page.submit(false)).toBe(false);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   expect(fixture.frames).toEqual(["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
 
   // The original starts answering after the page hands the send to the host.
   fixture.startFirst(progress);
-  expect(await page.submit(false)).toBe(false);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   await page.finish();
   expect({ presses: fixture.presses, closed: fixture.closed, reply: fixture.frames.at(-1) }).toEqual({
     presses: ["tab-1"], closed: ["tab-2", "tab-1"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-1"}',
@@ -875,6 +926,75 @@ test.each([
   });
 });
 
+// A chat is selected only once its reply verifies; the other one stays a candidate.
+test.each([
+  { scenario: "the original reloads its chat and completes first", change: (fixture: ReturnType<typeof resendPage>) => fixture.reloadFirst() },
+  { scenario: "the original completes first with an empty reply", change: (fixture: ReturnType<typeof resendPage>) => fixture.answerFirstWith("") },
+])("reads the replacement's reply when $scenario", async ({ change }) => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  fixture.startFirstOnSend("response element");
+  await submitPage(fixture.state);
+  change(fixture);
+  await page.finish();
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  });
+});
+
+test("reads the original's reply when its toolbar is visible as the replacement's wait reports first", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  fixture.startFirstOnSend("response element");
+  fixture.slowFirstToolbar();
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(fixture.frames.at(-1)).toBe('GEMINATION_REPLY/1 {"text":"answer from tab-1"}');
+});
+
+// Google's refusal in either chat reaches the gateway at every end of the race.
+test.each([
+  {
+    scenario: "the chat that is not read moves to the unusual-traffic page before its challenge mounts",
+    answers: [undefined, "answer from tab-2"], progress: "response element",
+    change: (fixture: ReturnType<typeof resendPage>) => { fixture.keepWriting("tab-1"); fixture.redirectFirstDuringRace(); },
+  },
+  {
+    scenario: "neither chat completes and the replacement shows a challenge",
+    answers: [], progress: "chat ID only",
+    change: (fixture: ReturnType<typeof resendPage>) => fixture.challengeReplacement(),
+  },
+  {
+    scenario: "the chat whose reply completes shows a challenge as it is read",
+    answers: [undefined, "answer from tab-2"], progress: "response element",
+    change: (fixture: ReturnType<typeof resendPage>) => { fixture.keepWriting("tab-1"); fixture.challengeReplacement(); },
+  },
+  {
+    scenario: "the original shows a challenge at its read after the replacement sends",
+    answers: [undefined, "answer from tab-2"], progress: undefined,
+    change: (fixture: ReturnType<typeof resendPage>) => fixture.challengeFirst(),
+  },
+] as const)("stops with Google's refusal and closes both chats when $scenario", async ({ answers, progress, change }) => {
+  const fixture = resendPage({ answers: [...answers] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  if (progress) fixture.startFirstOnSend(progress);
+  await submitPage(fixture.state);
+  change(fixture);
+  await expect(page.finish()).rejects.toThrow(/^google_sorry$/);
+  expect({ googleSorry: page.googleSorry, presses: fixture.presses, closed: [...fixture.closed].sort(), frames: fixture.frames }).toEqual({
+    googleSorry: true, presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], frames: ["GEMINATION_RESEND/1"],
+  });
+});
+
 test("reports browser_timeout without another send when neither chat completes after the replacement sends", async () => {
   const fixture = resendPage({ answers: [] });
   await pageScript.runInNewContext(fixture.state);
@@ -889,7 +1009,7 @@ test("reports browser_timeout without another send when neither chat completes a
   });
 });
 
-test("reads the replacement's reply when the original stops answering evaluations after the replacement sends", async () => {
+test.each([false, true])("reads the replacement's reply when the original stops answering evaluations after the replacement sends (its tab fails to close %p)", async failingClose => {
   const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
   await pageScript.runInNewContext(fixture.state);
   const page = fixture.state.gemination!;
@@ -897,9 +1017,10 @@ test("reads the replacement's reply when the original stops answering evaluation
   await page.finish();
   await submitPage(fixture.state);
   fixture.stallNextFirstRead(() => {});
+  if (failingClose) fixture.failClose("tab-1");
   await page.finish();
-  expect({ presses: fixture.presses, reply: fixture.frames.at(-1) }).toEqual({
-    presses: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
+  expect({ presses: fixture.presses, closed: [...fixture.closed].sort(), reply: fixture.frames.at(-1) }).toEqual({
+    presses: ["tab-1", "tab-2"], closed: ["tab-1", "tab-2"], reply: 'GEMINATION_REPLY/1 {"text":"answer from tab-2"}',
   });
 });
 
@@ -910,15 +1031,32 @@ test("returns the send to the host when the replacement's queued send action run
   await submitPage(fixture.state);
   await page.finish();
   expect(await page.prepare()).toBe(true);
-  expect(await page.submit(false)).toBe(false);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   // The replacement's document runs the send action ten seconds after the host's cooldown read.
   fixture.queueReplacementSend(10_000);
-  expect(await page.submit(false)).toBe(false);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   expect({ frames: fixture.frames, presses: fixture.presses }).toEqual({
     frames: ["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"], presses: ["tab-1"],
   });
   await expect(page.submit(true)).rejects.toThrow("google_sorry_cooldown");
   expect(fixture.presses).toEqual(["tab-1"]);
+});
+
+test("returns the send to the host when the call that may send reaches the page after the host's cooldown read went stale", async () => {
+  const fixture = resendPage({ answers: [undefined, "answer from tab-2"] });
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  expect(await page.prepare()).toBe(true);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
+  // The host reads the cooldown; its call enters the page five seconds later.
+  const expiry = freshUntil(fixture.state);
+  fixture.advance(5_000);
+  expect(await page.submit(false, expiry)).toBe(false);
+  expect({ frames: fixture.frames, presses: fixture.presses }).toEqual({
+    frames: ["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"], presses: ["tab-1"],
+  });
 });
 
 test("returns the send to the host when the final read of the original chat does not arrive", async () => {
@@ -928,11 +1066,11 @@ test("returns the send to the host when the final read of the original chat does
   await submitPage(fixture.state);
   await page.finish();
   expect(await page.prepare()).toBe(true);
-  expect(await page.submit(false)).toBe(false);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   // Another gateway records a cooldown while the original's snapshot is outstanding.
   let cooldown = false;
   fixture.stallNextFirstRead(() => { cooldown = true; });
-  expect(await page.submit(false)).toBe(false);
+  expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
   expect(fixture.frames).toEqual(["GEMINATION_RESEND/1", "GEMINATION_RECHECK_COOLDOWN/1", "GEMINATION_RECHECK_COOLDOWN/1"]);
   await expect(page.submit(cooldown)).rejects.toThrow("google_sorry_cooldown");
   expect(fixture.presses).toEqual(["tab-1"]);
@@ -951,10 +1089,10 @@ test.each(["while the host rechecks the replacement's cooldown", "after the repl
     await expect(page.finish()).rejects.toThrow(/^google_sorry$/);
   } else {
     expect(await page.prepare()).toBe(true);
-    expect(await page.submit(false)).toBe(false);
+    expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
     fixture.startFirst("response element");
     fixture.challengeReplacement();
-    await expect(page.submit(false)).rejects.toThrow(/^google_sorry$/);
+    await expect(page.submit(false, freshUntil(fixture.state))).rejects.toThrow(/^google_sorry$/);
   }
   expect(page.googleSorry).toBe(true);
   expect(fixture.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "))).toEqual([]);
@@ -976,9 +1114,9 @@ test.each(["at the resend decision", "while the replacement prepares", "while th
       await expect(page.prepare()).rejects.toThrow(/^google_sorry$/);
     } else {
       expect(await page.prepare()).toBe(true);
-      expect(await page.submit(false)).toBe(false);
+      expect(await page.submit(false, freshUntil(fixture.state))).toBe(false);
       fixture.challengeFirst();
-      await expect(page.submit(false)).rejects.toThrow(/^google_sorry$/);
+      await expect(page.submit(false, freshUntil(fixture.state))).rejects.toThrow(/^google_sorry$/);
     }
   }
   expect(page.googleSorry).toBe(true);
@@ -1053,7 +1191,7 @@ test("rejects a same-address account switch during the final first-chat progress
   await page.finish();
   expect(await page.prepare()).toBe(true);
 
-  await expect(page.submit(false)).rejects.toThrow("account_mismatch");
+  await expect(page.submit(false, freshUntil(fixture.state))).rejects.toThrow("account_mismatch");
   expect({ sends: fixture.presses, closed: [...fixture.closed].sort() })
     .toEqual({ sends: ["tab-1"], closed: ["tab-1", "tab-2"] });
 });
@@ -1542,15 +1680,37 @@ type HistoryFixture = {
   readonly afterFill?: PickerSelectionChange;
   readonly userTurn?: (prompt: string) => FakeElement;
   readonly prompt?: string;
+  // false: the document has no Navigation API.
+  readonly navigation?: false;
+};
+
+type HistoryView = {
+  href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean;
+  sendVisible: boolean; challenge: boolean; onNavigate?: () => void;
 };
 
 type HistoryState = {
-  readonly view: { href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean; sendVisible: boolean; challenge: boolean };
+  readonly view: HistoryView;
   readonly transcript: FakeElement[];
 };
 
+// A tab's visible state. Assigning href is a same-document navigation, which
+// the tab's Navigation API reports as it happens.
+function historyView(fields: HistoryView): HistoryView {
+  let address = fields.href;
+  return {
+    ...fields,
+    get href() { return address; },
+    set href(next: string) {
+      if (next === address) return;
+      address = next;
+      this.onNavigate?.();
+    },
+  };
+}
+
 function historyPage(options: HistoryFixture = {}) {
-  const view = { href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true, challenge: false };
+  const view = historyView({ href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true, challenge: false });
   let nextDocumentAccount: string | undefined;
   let failOpenedRead = options.failOpenedModeRead;
   let afterSavedMode = options.onSavedModeRead;
@@ -1607,14 +1767,22 @@ function historyPage(options: HistoryFixture = {}) {
   let onReply: (() => void) | undefined;
   let afterProgress: (() => void) | undefined;
   let leaveOnSend: (() => void) | undefined;
+  let beforeMount: (() => void) | undefined;
   state.openTab = (url: string) => {
     const tab = page.openTab(url);
     if (!options.fresh && url === savedRoot) return tab;
     const current: HistoryState = options.fresh && tabs.size > 0
-      ? { view: { ...first.view, prompt: "" }, transcript: observed([]) }
+      ? { view: historyView({ ...first.view, prompt: "" }), transcript: observed([]) }
       : first;
     const { view, transcript } = current;
     tabs.set(tab.id, current);
+    // Each document has its own Navigation API listeners.
+    let entryListeners = new Set<() => void>();
+    const navigation = options.navigation === false ? undefined : {
+      addEventListener: (type: string, listener: () => void) => { if (type === "currententrychange") entryListeners.add(listener); },
+      removeEventListener: (type: string, listener: () => void) => { if (type === "currententrychange") entryListeners.delete(listener); },
+    };
+    view.onNavigate = () => { for (const listener of [...entryListeners]) listener(); };
     view.href = url;
     if (!options.fresh) page.changeSelection({ mode: (options.savedMode ?? quick).id, thinking: options.savedLevel });
     const role = tab.getByRole();
@@ -1626,12 +1794,14 @@ function historyPage(options: HistoryFixture = {}) {
         leaveOnSend = undefined;
         return;
       }
+      // The address can change within this chat before the turn mounts.
+      beforeMount?.();
+      beforeMount = undefined;
       transcript.push((options.userTurn ?? userTurn)(view.prompt));
-      // Gemini assigns a fresh chat's ID after the turn it sent has mounted.
-      queueMicrotask(() => {
-        if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
-        if (view.answered) transcript.push(element("div", "new answer"));
-      });
+      // Gemini can assign a fresh chat's ID in the same task that mounts the
+      // turn it sent; the observer's callback runs after both.
+      if (options.fresh && view.answered) view.href = savedRoot + "/" + savedId;
+      if (view.answered) queueMicrotask(() => transcript.push(element("div", "new answer")));
     };
     const listeners = additions.get(transcript)!;
     // A document's MutationObserver: records reach the callback in a microtask after the mutation.
@@ -1660,6 +1830,7 @@ function historyPage(options: HistoryFixture = {}) {
           return view.challenge ? [{ ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
         }
         if (selector === "model-response") return responsesOf(transcript).map(turnNode);
+        if (selector === "user-query") return transcript.filter(block => block.tag === "user-query");
         if (selector === "user-query, model-response") return transcript.map(turnNode);
         if (selector.includes("send-button-container")) {
           if (!view.sendEnabled && selector.includes(":enabled")) return [];
@@ -1676,11 +1847,11 @@ function historyPage(options: HistoryFixture = {}) {
     let doc = makeDocument();
     const makeEditor = () => ({ ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } });
     let editor = makeEditor();
-    reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); });
+    reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); entryListeners = new Set(); });
     const evaluate = (read: (node: object, spec: object) => unknown, spec: object) => new Script(`(${read.toString()})(root, spec)`).runInNewContext({
       root: view.replaced ? { ...editor } : editor, spec, Date: { now: page.elapsed },
       document: doc, location, Node: { TEXT_NODE: 3 }, Element: FakeElement,
-      crypto, TextEncoder, getComputedStyle, MutationObserver: TurnObserver,
+      crypto, TextEncoder, getComputedStyle, MutationObserver: TurnObserver, navigation,
     });
     return { ...tab,
       url: () => options.reportedHref ?? view.href,
@@ -1688,7 +1859,7 @@ function historyPage(options: HistoryFixture = {}) {
         if (input?.action === "progress") { onProgress?.(); onProgress = undefined; }
         if (input?.action === "reply") { onReply?.(); onReply = undefined; }
         const snapshot = evaluateInPage(read, view.href, { input, now: page.elapsed, document: doc, address: () => view.href,
-          globals: { Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver } });
+          globals: { Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver, navigation } });
         if (input?.action === "progress") { afterProgress?.(); afterProgress = undefined; }
         if (nextDocumentAccount) {
           view.email = nextDocumentAccount;
@@ -1729,6 +1900,7 @@ function historyPage(options: HistoryFixture = {}) {
     // The tab loads another document, which carries none of the page's bindings.
     reloadDocument(id = "tab-1") { reloads.get(id)!(); },
     leaveOnSend(action: () => void) { leaveOnSend = action; },
+    beforeMount(action: () => void) { beforeMount = action; },
   };
 }
 
@@ -2419,6 +2591,7 @@ test.each(["another prompt", "fixture report", "fixture"])("reads a plain reques
         // on this account, whose turns mount first; the submitted turn never
         // mounts in this document.
         href = root + "/another-chat";
+        chat.navigate();
         chat.nodes.splice(0);
         chat.ask(prompt);
         chat.answer(() => "another chat response");
@@ -2453,6 +2626,26 @@ test.each<{ shown: string; observed: string | string[] }>([
     () => page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text),
     (error: Error) => error.message,
   )).toEqual(observed);
+});
+
+test("reads a fresh chat's reply when Gemini assigns its ID in the task that mounts the submitted turn", async () => {
+  const page = historyPage({ fresh: true });
+  await runPage(page.state);
+  expect({ href: page.view.href, sends: page.trace.sends.length, frames: page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text) })
+    .toEqual({ href: savedRoot + "/" + savedId, sends: 1, frames: ["new answer"] });
+});
+
+test.each(["?view=chat", "#section"])("reads a fresh chat's reply when the root gains %s before the submitted turn mounts", async suffix => {
+  const page = historyPage({ fresh: true });
+  page.beforeMount(() => { page.view.href = savedRoot + suffix; });
+  await runPage(page.state);
+  expect(page.trace.frames.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text)).toEqual(["new answer"]);
+});
+
+test("fails closed when the document has no Navigation API to bind the submitted turn", async () => {
+  const page = historyPage({ fresh: true, navigation: false });
+  await expect(runPage(page.state)).rejects.toThrow("conversation_mismatch");
+  expect({ sends: page.trace.sends.length, frames: page.trace.frames }).toEqual({ sends: 1, frames: [] });
 });
 
 test("refuses a reply after the identical prompt of another chat that mounts before the submitted turn", async () => {
@@ -3161,7 +3354,7 @@ test("rereads shared cooldown after delayed picker verification and before dispa
         await Bun.write(${JSON.stringify(cooldownPath)}, '{"until":"2099-12-31T23:59:59Z"}');
         return text("GEMINATION_RECHECK_COOLDOWN/1\\nGEMINATION_CONTINUE/1\\nGEMINATION_SUBMIT/1 1");
       }
-      if (call === 3 && code.includes("gemination.submit(true)")) return text("GEMINATION_SUBMIT/1 1 google_sorry_cooldown");
+      if (call === 3 && /gemination\\.submit\\(true, \\d+\\)/.test(code)) return text("GEMINATION_SUBMIT/1 1 google_sorry_cooldown");
       return text("GEMINATION_SUBMIT/1 1 unexpected_call");
     }`);
     expect(await runDriver(aside, "fixture", true, { cooldownPath, webModel: quick })).toEqual({
@@ -3363,7 +3556,9 @@ test.each([true, false])("writes only the verified return frame and sends quoted
           data = JSON.parse(line.slice("const request = ".length, -1));
           return text("GEMINATION_SUBMIT/1 1");
         }
-        if (call === 1 && code.includes("if (!await gemination.submit(false))")) return text("GEMINATION_SUBMIT/1 1");
+        // The host passes the moment its cooldown read goes stale, on the shared clock.
+        const freshUntil = Number(code.match(/if \\(!await gemination\\.submit\\(false, (\\d+)\\)\\)/)?.[1]);
+        if (call === 1 && freshUntil <= Date.now() + 1_000 && freshUntil > Date.now() - 60_000) return text("GEMINATION_SUBMIT/1 1");
         if (call === 2 && code === "await gemination.finish();") {
           return text("driver-log\\nGEMINATION_REPLY/1 " + JSON.stringify({ text: data.email + "\\n" + data.prompt + "\\n" + data.allowResend }) + "\\ncleanup");
         }
@@ -3385,7 +3580,7 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
       const prepare = /if \\(!await gemination\\.prepare\\(\\)\\)/;
-      const submit = /if \\(!await gemination\\.submit\\(false\\)\\)/;
+      const submit = /if \\(!await gemination\\.submit\\(false, \\d+\\)\\)/;
       const finish = /^await gemination\\.finish\\(\\);$/;
       const expected = [prepare, submit, finish, prepare, submit, finish];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };
@@ -3470,7 +3665,7 @@ test("asks the page for one resend at most", async () => {
     const aside = await makeMockAside(dir, `(code, profile, call) => {
       const text = (value) => ({ content: [{ type: "text", text: value }] });
       const prepare = /if \\(!await gemination\\.prepare\\(\\)\\)/;
-      const submit = /if \\(!await gemination\\.submit\\(false\\)\\)/;
+      const submit = /if \\(!await gemination\\.submit\\(false, \\d+\\)\\)/;
       const finish = /^await gemination\\.finish\\(\\);$/;
       const expected = [prepare, submit, finish, prepare, submit, finish];
       if (!expected[call]?.test(code)) return { content: [{ type: "text", text: "Error: Error: unexpected_call" }], isError: true };

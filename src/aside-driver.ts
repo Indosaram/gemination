@@ -64,6 +64,9 @@ const submitCode = (step: string) => `{
 
 // The whole browser session must finish within this time. Aside stops each REPL call at 120 s.
 const driverTimeout = 115_000;
+// A replacement's Send must follow the host's cooldown read within this time.
+// Host and page share the machine clock.
+const cooldownFreshness = 1_000;
 // Exit status for a reply that did not finish in time; the gateway answers 504.
 const timeoutExit = 124;
 // Exit status when Google showed its unusual-traffic page; the gateway stops the account for a cooldown.
@@ -171,7 +174,9 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     for (;;) {
       stop.signal.throwIfAborted();
       const cooldown = await sharedCooldownActive(cooldownPath);
-      const result = await submitStep(`gemination.submit(${cooldown})`);
+      // The page may click a replacement's Send only until this read goes stale.
+      const freshUntil = Date.now() + cooldownFreshness;
+      const result = await submitStep(`gemination.submit(${cooldown}, ${freshUntil})`);
       if (result === "recheck") {
         if (cooldown) throw pageFailure("google_sorry_cooldown");
         continue;

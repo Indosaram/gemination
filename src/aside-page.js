@@ -2,8 +2,9 @@
 // request as JSON data with this program, which checks the account and defines
 // gemination.prepare, gemination.submit and gemination.finish. Submit checks
 // composer readiness and the requested picker before the driver rereads the
-// shared cooldown. Gemini starts answering after the call that sent the prompt
-// returns, so submit leaves the tabs open for finish.
+// shared cooldown; the driver passes the time that read goes stale, and a
+// replacement sends only before it. Gemini starts answering after the call
+// that sent the prompt returns, so submit leaves the tabs open for finish.
 //
 // The driver stops at 115 s and Aside stops each call at 120 s. The driver
 // gives the reply 110 s from its own start, with time left to restore the
@@ -15,7 +16,9 @@
 // at least 45 s remain, and request.allowResend is true. It keeps the
 // tab open. Prepare checks the first chat before and after opening a new tab.
 // Submit checks again before sending. If the first chat has started, finish
-// reads that reply. Otherwise the resend must leave 30 s to answer.
+// reads that reply. Otherwise the resend must leave 30 s to answer. Once the
+// replacement has sent, finish reads the first chat whose reply completes and
+// verifies; the original wins a tie.
 //
 // The model picker belongs to the account, so all its tabs show the same
 // checked mode. request.webModel names a listed mode by its data-mode-id and
@@ -46,9 +49,9 @@ let actionDeadline = replyDeadline;
 const resendDecisionDelay = Math.max(40_000, request.minSendIntervalMs ?? 0);
 const resendDecisionMargin = 45_000;
 const resendSendMargin = 30_000;
-// A replacement clicks Send within this time of the host's cooldown read. The
-// last read of the original and the replacement's send action share it; a
-// slower one returns to the host, which rereads the cooldown first.
+// One bounded read of a chat that is not being waited on, such as the
+// original's eligibility check or a check for Google's challenge, gets this
+// time. A replacement's Send uses the freshness limit the host passes instead.
 const finalReadBudget = 1_000;
 // A response shows its toolbar once Gemini has finished writing it.
 const replyToolbar = "message-actions copy-button button";
@@ -83,6 +86,9 @@ const closedTabs = new Set();
 const replyChatIds = new WeakMap();
 let tab;
 let stalled;
+// After a replacement has sent, both chats hold this prompt. Each chat in the
+// race stays open until a reply is verified or the request ends.
+let raced = [];
 let navigations = 0;
 let sentAt;
 let canResend = !continuation && request.allowResend === true;
@@ -761,9 +767,9 @@ function inspectTurn(root, spec) {
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
     Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
-  // A challenge in a document that sends, or in a chat that has not answered,
-  // stops every send, including a replacement.
-  if ((spec.action === "send" || spec.action === "ready" || spec.action === "progress") &&
+  // A challenge in a document that sends, in a chat that has not answered, or
+  // in the chat whose reply is read stops every send, including a replacement.
+  if ((spec.action === "send" || spec.action === "ready" || spec.action === "progress" || spec.action === "reply") &&
       Array.from(document.querySelectorAll(spec.challengeSelector)).some(visible)) {
     return { ...identity, challenge: true };
   }
@@ -780,21 +786,20 @@ function inspectTurn(root, spec) {
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
   // Gemini adds the user turn it sends, then its response. The first user turn
-  // this document mounts after Send is this request's turn only if it mounted
-  // while the document still showed the chat Send was clicked in. This relies on
-  // Gemini mounting a sent turn before it puts a fresh chat's ID in the address,
-  // as it can show a sent turn with neither ID nor response; a foreign chat
-  // opened in the tab changes the address before its turns mount. A response
-  // belongs to this request only if it directly follows that same element, the
-  // element displays exactly this prompt, and no later user turn exists.
-  // Without that evidence the reply is unproven.
+  // that was not in this document before Send is this request's turn only if
+  // it exists before the document first shows a different chat path. A fresh
+  // chat's ID may arrive in the same task as the turn, as long as the turn
+  // mounts first; a foreign chat opened in the tab changes the path before its
+  // turns mount. A response belongs to this request only if it directly
+  // follows that element, the element displays exactly this prompt, and no
+  // later user turn exists. Without that evidence the reply is unproven.
   if (bound?.sent) {
     const response = responses[spec.turns];
     if (response) {
       const order = Array.from(document.querySelectorAll("user-query, model-response"));
       const at = order.indexOf(response);
       const words = text => text.replace(/\s+/g, " ").trim();
-      if (!bound.query || bound.queryPath !== bound.path || order[at - 1] !== bound.query ||
+      if (!bound.query || bound.chatChanged || order[at - 1] !== bound.query ||
           words(shownText(bound.query)) !== words(spec.prompt) || order.slice(at + 1).some(node => node.matches("user-query"))) {
         return { ...identity, error: "conversation_mismatch" };
       }
@@ -866,27 +871,48 @@ function inspectTurn(root, spec) {
     if (buttons.length !== 1) return { ...identity, waitingForSend: true };
     if (spec.action === "ready") return identity;
     // A replacement sends only while the host's cooldown read is still fresh.
-    if (spec.freshUntil !== undefined && Date.now() >= spec.freshUntil) return { ...identity, stale: true };
-    // A legacy document is bound when it sends. Observe before clicking so the
-    // first user turn mounted afterwards is recorded with the address it
-    // mounted under; the observer runs right after the mutation.
+    if (spec.freshUntil !== undefined && !(Date.now() < spec.freshUntil)) return { ...identity, stale: true };
+    // A legacy document is bound when it sends. The Navigation API reports a
+    // same-document address change synchronously with pushState: the first
+    // change to another path decides whether this request's turn already
+    // exists. A same-path change (query or fragment) does not count. Until a
+    // turn is recorded, the observer records the first new user turn when no
+    // such change came first. Without the Navigation API nothing is recorded,
+    // which fails closed.
     const sent = bound ?? (document[binding] = {});
     sent.sent = true;
-    sent.path = location.pathname;
-    sent.capture = records => {
-      for (const { addedNodes } of records) {
-        for (const node of addedNodes) {
-          if (sent.query || node.nodeType !== 1) continue;
-          const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
-          if (!query) continue;
-          sent.query = query;
-          sent.queryPath = location.pathname;
-          sent.observer.disconnect();
+    const navigation = globalThis.navigation;
+    if (navigation) {
+      const path = location.pathname;
+      const earlier = new Set(document.querySelectorAll("user-query"));
+      const isNew = node => node && !earlier.has(node);
+      const stop = () => {
+        sent.observer.disconnect();
+        navigation.removeEventListener("currententrychange", sent.navigated);
+      };
+      sent.navigated = () => {
+        if (location.pathname === path) return;
+        sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
+        sent.chatChanged = !sent.query;
+        stop();
+      };
+      sent.capture = records => {
+        if (sent.query || sent.chatChanged) return;
+        for (const { addedNodes } of records) {
+          for (const node of addedNodes) {
+            if (node.nodeType !== 1) continue;
+            const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
+            if (!isNew(query)) continue;
+            sent.query = query;
+            stop();
+            return;
+          }
         }
-      }
-    };
-    sent.observer = new MutationObserver(sent.capture);
-    sent.observer.observe(document, { childList: true, subtree: true });
+      };
+      sent.observer = new MutationObserver(sent.capture);
+      sent.observer.observe(document, { childList: true, subtree: true });
+      navigation.addEventListener("currententrychange", sent.navigated);
+    }
     buttons[0].click();
     return identity;
   }
@@ -967,7 +993,7 @@ async function cancelAndClose() {
   } catch {
     // A failed picker change can still require restoration.
   }
-  const chats = [tab, stalled?.tab];
+  const chats = [tab, stalled?.tab, ...raced];
   tab = stalled?.tab ?? tab;
   await putBack();
   await Promise.allSettled(chats.map(closeOwned));
@@ -985,23 +1011,20 @@ async function resumeFirstChat(deadline = replyDeadline, accountDeadline = deadl
   const replacement = tab;
   ({ tab, models, canResume } = stalled);
   stalled = undefined;
-  try {
-    await closeOwned(replacement);
-  } catch {
-    // Aside also closes its tabs when the driver disconnects.
-  }
+  await closeQuietly(replacement);
   return true;
 }
 
 // After the replacement has sent, one bounded read decides whether the original
-// may still supply the reply. It stays eligible only if that read returns,
-// which means its document still shows this request's account, chat and turn.
-// A timeout, a mismatch or any other failed read leaves only the replacement;
-// a visible challenge stops the request.
+// may still supply the reply. It stays eligible only if that read returns from
+// the document that sent this request's prompt, still showing its account,
+// chat and turn; a reloaded document has lost that binding. A timeout, a
+// mismatch or any other failed read leaves only the replacement; a visible
+// challenge stops the request.
 async function originalEligible(original) {
   try {
-    await inspectChat("progress", Math.min(replyDeadline, Date.now() + finalReadBudget), original.tab);
-    return true;
+    const state = await inspectChat("progress", Math.min(replyDeadline, Date.now() + finalReadBudget), original.tab);
+    return state.sent === true;
   } catch {
     if (googleSorry) throw new Error("google_sorry");
     return false;
@@ -1009,12 +1032,15 @@ async function originalEligible(original) {
 }
 
 // Waits within the reply deadline for the first of these chats whose response
-// shows its completed toolbar. When every wait fails and one of them ran out,
-// the request keeps its timeout classification.
+// shows its completed toolbar. The first chat, the original, wins a tie: it is
+// read whenever its toolbar is visible once a wait resolves. When every wait
+// fails and one of them ran out, the request keeps its timeout classification.
 async function firstCompleted(chats) {
+  const toolbar = chat => chat.tab.locator("model-response " + replyToolbar);
+  let first;
   try {
-    return await beforeDeadline(timeout => Promise.any(chats.map(async chat => {
-      await chat.tab.locator("model-response " + replyToolbar).waitFor({ state: "visible", timeout });
+    first = await beforeDeadline(timeout => Promise.any(chats.map(async chat => {
+      await toolbar(chat).waitFor({ state: "visible", timeout });
       return chat;
     })));
   } catch (error) {
@@ -1022,17 +1048,51 @@ async function firstCompleted(chats) {
     for (const chat of chats) checkGooglePage(chat.tab.url());
     throw error.errors.some(isTimeout) ? new Error("browser_timeout") : error.errors[0];
   }
+  if (first === chats[0]) return first;
+  // A visibility read that fails or does not arrive leaves the chat that completed.
+  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(), replyDeadline).catch(() => false);
+  return tie ? chats[0] : first;
 }
 
-// The chat that is not read closes without its reply, but a challenge it
-// displays still stops the request and starts the cooldown.
-async function checkUnreadChat(chat) {
+// Reads the reply once its response shows the completed toolbar and Gemini has
+// stopped generating, with the address, account and user turn of one document.
+async function readReply() {
+  await beforeDeadline(timeout => completedReply().waitFor({ state: "visible", timeout }));
+  const stop = tab.getByRole("button", { name: stopButton });
+  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }));
+  if (!continuation) observeReplyAddress(tab, tab.url(), false);
+  await verifyAccount(false);
+  active();
+  const result = await inspectChat("reply");
+  if (!result.text) throw new Error("empty_response");
+  return result;
+}
+
+function completedReply() {
+  return continuation
+    ? tab.locator("model-response").nth(continuation.turns).locator(replyToolbar)
+    : tab.locator("model-response " + replyToolbar);
+}
+
+// A chat whose reply is not read still stops the request and starts the
+// cooldown if its document shows a challenge or Google's refusal page.
+async function checkForRefusal(chat, deadline) {
   try {
-    await readDocument(chat, Math.min(restorationDeadline, Date.now() + finalReadBudget));
+    checkGooglePage((await readDocument(chat, deadline)).href);
   } catch {
-    // Only a visible challenge matters here, and readDocument latches it.
+    // readDocument and checkGooglePage latch a refusal. Any other failure
+    // leaves the request's own outcome.
   }
   if (googleSorry) throw new Error("google_sorry");
+}
+
+async function closeQuietly(chat) {
+  try {
+    await closeOwned(chat);
+  } catch {
+    // The request's own outcome stands; Aside also closes its tabs when the
+    // driver disconnects.
+  }
 }
 
 function isIdentityFailure(error) {
@@ -1163,12 +1223,14 @@ globalThis.gemination = {
     }
   },
 
-  async submit(cooldown) {
+  // freshUntil is when the host's cooldown read stops authorizing a
+  // replacement's Send, on the clock host and page share. Without it the read
+  // counts as stale.
+  async submit(cooldown, freshUntil) {
     // Keep the legacy exact 30 s boundary. Bound editors keep their existing
     // exclusive deadline for picker and composer work.
     const deadline = stalled ? replyDeadline - resendSendMargin + Number(!bindEditor) : replyDeadline;
-    // A replacement must click while the host's cooldown read is fresh.
-    const freshUntil = Date.now() + finalReadBudget;
+    const freshness = Number.isFinite(freshUntil) ? freshUntil : 0;
     try {
       active();
       if (!prepared) throw new Error("conversation_mismatch");
@@ -1200,7 +1262,7 @@ globalThis.gemination = {
       // not arrive in time returns to the host, which rereads the cooldown.
       if (stalled) {
         try {
-          if (await resumeFirstChat(Math.min(deadline, freshUntil), deadline)) return false;
+          if (await resumeFirstChat(Math.min(deadline, freshness), deadline)) return false;
         } catch (error) {
           if (error?.message !== "browser_timeout" || Date.now() >= deadline) throw error;
           return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
@@ -1212,7 +1274,7 @@ globalThis.gemination = {
 
     let result;
     try {
-      result = await inspectChat("send", deadline, tab, stalled ? freshUntil : undefined);
+      result = await inspectChat("send", deadline, tab, stalled ? freshness : undefined);
     } catch (error) {
       // Losing the call's result leaves the click uncertain.
       return failSubmit(error);
@@ -1248,9 +1310,6 @@ globalThis.gemination = {
   async finish(cooldown = false) {
     let resend = false;
     let failed = false;
-    // After a replacement has sent, the chat that is not read stays open until
-    // a reply is verified or the request fails.
-    let unread;
     try {
       if (!continuation) observeReplyAddress(tab, tab.url(), false);
       active();
@@ -1264,50 +1323,58 @@ globalThis.gemination = {
           // The picker may close while the reply starts.
         }
       }
+      let result;
       if (stalled) {
-        // Both chats hold this prompt. The first eligible one to complete is read.
         const original = stalled;
         const replacement = { tab, models, canResume };
         stalled = undefined;
-        if (await originalEligible(original)) {
-          unread = original.tab;
-          const read = await firstCompleted([original, replacement]);
-          unread = read === original ? replacement.tab : original.tab;
-          ({ tab, models, canResume } = read);
-        } else {
-          await closeOwned(original.tab);
+        raced = [original.tab, replacement.tab];
+        let candidates = [original, replacement];
+        if (!(await originalEligible(original))) {
+          candidates = [replacement];
+          raced = [replacement.tab];
+          await closeQuietly(original.tab);
         }
+        // The first chat to complete is read. If its reply does not verify,
+        // the other one can still supply it within the reply deadline.
+        for (;;) {
+          ({ tab, models, canResume } = await firstCompleted(candidates));
+          try {
+            result = await readReply();
+            break;
+          } catch (error) {
+            if (candidates.length < 2 || Date.now() >= replyDeadline ||
+                (error?.message !== "conversation_mismatch" && error?.message !== "empty_response")) throw error;
+            candidates = candidates.filter(chat => chat.tab !== tab);
+          }
+        }
+      } else {
+        // Use the response toolbar and the composer's generation state before reading the answer.
+        const decideAt = sentAt + resendDecisionDelay;
+        if (canResend && replyDeadline - decideAt >= resendDecisionMargin) {
+          let started = true;
+          try {
+            await completedReply().waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
+          } catch (error) {
+            if (!isTimeout(error)) throw error;
+            const hasProgress = await chatStarted(tab);
+            const now = Date.now();
+            started = hasProgress || now < decideAt || replyDeadline - now < resendDecisionMargin;
+          }
+          if (!started) {
+            canResend = false;
+            resend = true;
+            console.log("GEMINATION_RESEND/1");
+            return;
+          }
+        }
+        result = await readReply();
       }
-      // Use the response toolbar and the composer's generation state before reading the answer.
-      const completed = continuation ? tab.locator("model-response").nth(continuation.turns).locator(replyToolbar) : tab.locator("model-response " + replyToolbar);
-      const decideAt = sentAt + resendDecisionDelay;
-      if (canResend && replyDeadline - decideAt >= resendDecisionMargin) {
-        let started = true;
-        try {
-          await completed.waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
-        } catch (error) {
-          if (!isTimeout(error)) throw error;
-          const hasProgress = await chatStarted(tab);
-          const now = Date.now();
-          started = hasProgress || now < decideAt || replyDeadline - now < resendDecisionMargin;
-        }
-        if (!started) {
-          canResend = false;
-          resend = true;
-          console.log("GEMINATION_RESEND/1");
-          return;
-        }
+      // The other chat in the race is checked within the reply deadline,
+      // leaving restoration its budget.
+      for (const chat of raced) {
+        if (chat !== tab) await checkForRefusal(chat, Math.min(replyDeadline, Date.now() + finalReadBudget));
       }
-      await beforeDeadline(timeout => completed.waitFor({ state: "visible", timeout }));
-      const stop = tab.getByRole("button", { name: stopButton });
-      await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }));
-      if (!continuation) observeReplyAddress(tab, tab.url(), false);
-      await verifyAccount(false);
-      active();
-      // The reply is read with the address, account and user turn of the same document.
-      const result = await inspectChat("reply");
-      if (!result.text) throw new Error("empty_response");
-      if (unread) await checkUnreadChat(unread);
       const id = savedChatId(result.href);
       const conversation = (continuation || canResume) && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
       const resumable = continuation && conversation && !canResume ? false : undefined;
@@ -1318,19 +1385,18 @@ globalThis.gemination = {
     } finally {
       if (!resend) {
         await putBack();
+        // When the request fails, including a race that ran out, every chat
+        // in the race is checked for Google's refusal.
+        if (failed && !googleSorry) {
+          const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
+          await Promise.all(raced.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+        }
         try {
           await closeOwned(tab);
         } catch (error) {
           if (!failed) throw error;
         }
-        if (unread) {
-          if (failed && !googleSorry) await checkUnreadChat(unread).catch(() => {});
-          try {
-            await closeOwned(unread);
-          } catch {
-            // The request's own outcome stands.
-          }
-        }
+        for (const chat of raced) await closeQuietly(chat);
         // A refusal seen while restoring the picker still starts the network
         // cooldown, after a reply too.
         if (googleSorry) throw new Error("google_sorry");
