@@ -1,11 +1,13 @@
-import { expect, test } from "bun:test";
+import { beforeAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Script } from "node:vm";
-import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+
+beforeAll(prepareMockCli, 120_000);
 
 const email = "owner@example.org";
 const pagePath = join(import.meta.dir, "../src/aside-page.js");

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -20,7 +20,9 @@ import {
   normalizeCustomPublicUrl,
   promptTunnelSelection,
 } from "../src/tunnel-selector.ts";
-import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+
+beforeAll(prepareMockCli, 120_000);
 
 const tempDirs: string[] = [];
 

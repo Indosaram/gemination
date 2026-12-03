@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
+import { createServer as createNetServer, type Server as NetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { killProcessGracefully } from "../src/platform.ts";
-import { makeMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+
+beforeAll(prepareMockCli, 120_000);
 
 const tempDirs: string[] = [];
 
@@ -12,6 +14,24 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+// The OS hands out ephemeral ports to every process's connections, in sequence on
+// Windows, so the ports just after a held ephemeral port, which the CLI probes and
+// binds a moment later, can be taken in between. Hold a port below every default
+// ephemeral range (Linux 32768+, macOS and Windows 49152+), with room for the CLI's
+// scan of the next 20 ports.
+async function holdPortBelowEphemeralRanges(): Promise<{ holder: NetServer; port: number }> {
+  const start = 20_000 + Math.floor(Math.random() * 10_000);
+  for (let port = start; port < 32_000; port += 1) {
+    const holder = createNetServer();
+    const listening = await new Promise<boolean>((resolveListen) => {
+      holder.once("error", () => resolveListen(false));
+      holder.listen(port, "127.0.0.1", () => resolveListen(true));
+    });
+    if (listening) return { holder, port };
+  }
+  throw new Error("No free port below the ephemeral port ranges");
 }
 
 async function stopCliProcess(proc: Bun.Subprocess): Promise<number> {
@@ -316,13 +336,7 @@ setInterval(() => {}, 1000);
 
   test("auto-shifts port when preferred port is already occupied", async () => {
     const cfgDir = makeTempDir("gemination-port-shift-");
-    const holder = createNetServer();
-    const heldPort = await new Promise<number>((resolvePort) => {
-      holder.listen(0, "127.0.0.1", () => {
-        const addr = holder.address();
-        resolvePort(typeof addr === "object" && addr ? addr.port : 49152);
-      });
-    });
+    const { holder, port: heldPort } = await holdPortBelowEphemeralRanges();
 
     const proc = Bun.spawn(
       ["bun", "run", "src/cli.ts", "up", "--tunnel", "none", "--port", String(heldPort), "--no-copy", "--config-dir", cfgDir],
@@ -346,7 +360,11 @@ setInterval(() => {}, 1000);
     try {
       while (Date.now() < deadline) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          // The CLI should still be serving; if it exited, show why in the failure.
+          out += `\n[exited ${await proc.exited}] ${await new Response(proc.stderr).text()}`;
+          break;
+        }
         if (value) out += decoder.decode(value, { stream: true });
         if (out.includes("Press Ctrl+C to stop.")) break;
       }

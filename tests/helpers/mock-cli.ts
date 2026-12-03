@@ -49,6 +49,15 @@ function ensureWinDispatcher(): string {
 }
 
 /**
+ * Compile the Windows dispatcher before a file's tests, so the build does not
+ * run inside the first test that creates a mock CLI and count against its
+ * timeout. Does nothing on POSIX. Call it from `beforeAll` with a long timeout.
+ */
+export function prepareMockCli(): void {
+  if (process.platform === "win32") ensureWinDispatcher();
+}
+
+/**
  * Create an executable mock CLI binary inside `dir` backed by `jsBody` executed via Bun.
  * On POSIX this writes a lightweight `#!/usr/bin/env sh` wrapper calling `bun`.
  * On Windows this writes a `.impl.mjs` paired with a compiled native `.exe` dispatcher so `CreateProcess` / `Bun.spawn` works without `.cmd`.
