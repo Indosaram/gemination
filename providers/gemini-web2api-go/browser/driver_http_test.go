@@ -77,6 +77,31 @@ func TestChatRejectsConcurrentDriverSubmission(t *testing.T) {
 	}
 }
 
+// Gateways that share an account and state directory hold one account lock. An
+// overlapping request answers like a busy gateway before any driver starts.
+func TestChatRefusesWhileAnotherGatewayHoldsTheAccount(t *testing.T) {
+	g := startTestGateway(t, driverPlan{Reply: "Sent after release."})
+	driver, err := driverFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := driver.acquireAccount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "browser_busy")
+	assertRetryHeaders(t, response, "", "false")
+	g.assertNoDriver(t)
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	response, body = g.chat(t, validChat)
+	if response.StatusCode != http.StatusOK || g.runs(t) != 1 {
+		t.Fatalf("after release: status %d, runs %d, body %s", response.StatusCode, g.runs(t), body)
+	}
+}
+
 func TestDriverReceivesCancellationBeforeItExits(t *testing.T) {
 	t.Run("client disconnect", func(t *testing.T) { checkCanceledDriver(t, 0, context.Canceled) })
 	t.Run("Google refusal while cleaning up", func(t *testing.T) { checkCanceledDriver(t, driverSorryExit, errDriverSorry) })
