@@ -4321,6 +4321,43 @@ test("reports Google's refusal when the first tab opens with a challenge after t
   expect({ prepared: await prepared, fills: page.trace.fills, sends: page.trace.sends }).toEqual({ prepared: "google_sorry", fills: [], sends: [] });
 }, 12_000);
 
+// Once cancellation began, no tab starts opening: cancel may already have
+// taken its inventory, so a replacement opened afterwards could escape it.
+test("opens no replacement once cancellation began while the original's progress read was pending", async () => {
+  const fixture = resendPage({ answers: [] });
+  const openTab = fixture.state.openTab as (url: string) => { evaluate: (read: unknown, input?: { action?: string }) => unknown };
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let holdProgress = false;
+  fixture.state.openTab = (url: string) => {
+    const tab = openTab(url);
+    if (fixture.opened.length !== 1) return tab;
+    const evaluate = tab.evaluate;
+    // The original's progress read arrives only after the test releases it.
+    return { ...tab, evaluate: async (read: unknown, input?: { action?: string }) => {
+      if (holdProgress && input?.action === "progress") {
+        holdProgress = false;
+        reading.resolve();
+        await release.promise;
+      }
+      return evaluate(read, input);
+    } };
+  };
+  await pageScript.runInNewContext(fixture.state);
+  const page = fixture.state.gemination!;
+  await submitPage(fixture.state);
+  await page.finish();
+  holdProgress = true;
+  const prepared = page.prepare().catch((error: Error) => error.message);
+  // The replacement's preparation is waiting for the original's progress when the client disconnects.
+  await reading.promise;
+  await page.cancel();
+  release.resolve();
+  expect({ prepared: await prepared, opened: fixture.opened, presses: fixture.presses }).toEqual({
+    prepared: "browser_cancelled", opened: ["tab-1"], presses: ["tab-1"],
+  });
+});
+
 test.each([
   { scenario: "filling the first chat", target: "tab-1", navigations: 1, lateReply: false },
   { scenario: "filling the replacement chat", target: "tab-2", navigations: 2, lateReply: false },

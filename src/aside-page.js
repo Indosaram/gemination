@@ -1131,10 +1131,12 @@ function ownedTabs() {
 
 // Tab openings still in flight. Cancellation waits for them within its
 // window, so a tab whose handle arrives after the client disconnected is still
-// read for Google's refusal.
+// read for Google's refusal. No opening starts once cancellation began, since
+// cancel may already have taken its inventory of tabs.
 const openings = new Set();
 
 async function openOwnedTab(url) {
+  active();
   const opening = openTab(url);
   openings.add(opening);
   try {
