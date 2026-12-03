@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, parse, sep } from "node:path";
+import { isAbsolute, join, parse, resolve, sep } from "node:path";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
 import type { GeminationConfig } from "./types.ts";
@@ -62,12 +62,17 @@ function gitArgs(request: GitInspectionRequest, exclusions: readonly string[]): 
   }
 }
 
-function canonicalGitDirectory(path: string): string {
-  if (!isAbsolute(path) || (process.platform === "win32" && parse(path).root.length <= 1) || /[\r\n\0\uFFFD]/u.test(path)) {
+// Git reports these paths relative to cwd, so they keep the naming of the approved
+// folders, such as a Windows 8.3 short name that Git's own absolute paths expand.
+// A path that Git cannot express relatively, such as one on another drive, stays absolute.
+function canonicalGitDirectory(cwd: string, path: string): string {
+  const { root } = parse(path);
+  const ambiguous = isAbsolute(path) ? process.platform === "win32" && root.length <= 1 : root !== "";
+  if (path === "" || ambiguous || /[\r\n\0\uFFFD]/u.test(path)) {
     throw new SecurityError("Git returned an ambiguous repository path");
   }
   try {
-    return realpathSync(path);
+    return realpathSync(resolve(cwd, path));
   } catch (err) {
     if (err instanceof Error) throw new SecurityError("A discovered Git repository path is unavailable");
     throw err;
@@ -93,8 +98,8 @@ export async function openApprovedGitRepository(
 
   // Discovery emits newline-delimited paths. Keep the paths verbatim and reject an ambiguous frame.
   const discovery = await run([
-    gitBin, ...SAFE_GIT_ARGS, "rev-parse", "--path-format=absolute",
-    "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--git-path", "objects",
+    gitBin, ...SAFE_GIT_ARGS, "rev-parse", "--path-format=relative",
+    "--show-toplevel", "--git-dir", "--git-common-dir", "--git-path", "objects",
   ], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
   if (discovery.timedOut || discovery.stdoutTruncated) {
     throw new SecurityError("Git repository discovery did not complete");
@@ -106,10 +111,10 @@ export async function openApprovedGitRepository(
   if (lines.length !== 5 || terminator !== "" || discovery.stderr) {
     throw new SecurityError("Git returned ambiguous repository discovery output");
   }
-  const worktree = canonicalGitDirectory(worktreePath);
-  const gitDir = canonicalGitDirectory(gitPath);
-  const commonDir = canonicalGitDirectory(commonPath);
-  const objects = canonicalGitDirectory(objectsPath);
+  const worktree = canonicalGitDirectory(cwd, worktreePath);
+  const gitDir = canonicalGitDirectory(cwd, gitPath);
+  const commonDir = canonicalGitDirectory(cwd, commonPath);
+  const objects = canonicalGitDirectory(cwd, objectsPath);
   if (!isPathInside(cwd, worktree)) {
     throw new SecurityError("Git discovered a worktree that does not contain the requested directory");
   }

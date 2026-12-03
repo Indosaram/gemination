@@ -939,11 +939,14 @@ console.log("written");`;
   });
 
   test.skipIf(process.platform === "win32")("git_inspect declines ambiguous newline-delimited repository paths", async () => {
-    const repo = join(realpathSync(workspaceDir), "a\nfolder");
+    // Discovery reports paths relative to the folder, so the newline must be in a reported path.
+    const repo = join(realpathSync(workspaceDir), "newline metadata checkout");
+    const metadata = join(realpathSync(workspaceDir), "a\nfolder");
     mkdirSync(repo);
-    runFixtureGit(repo, "init", "-q", "-b", "main");
+    mkdirSync(metadata);
+    runFixtureGit(repo, "init", "-q", "-b", "main", `--separate-git-dir=${join(metadata, "store")}`);
 
-    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    const { client, close } = await connectTestClient({ roots: [repo, metadata], allowShell: false });
     try {
       expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
     } finally {

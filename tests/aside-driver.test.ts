@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Script } from "node:vm";
@@ -2520,8 +2520,10 @@ test.each([
   { disconnect: false, refused: false }, { disconnect: true, refused: false }, { disconnect: true, refused: true },
 ])("closes the page on parent pipe EOF and recovers any observed Google refusal (disconnect $disconnect, refused $refused)", async ({ disconnect, refused }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-control-"));
+  // A loopback connection synchronizes the disconnect. Unlike a directory watcher,
+  // it holds no handle that keeps Windows from removing the directory afterwards.
   const ready = Promise.withResolvers<void>();
-  const watcher = watch(dir, (_event, name) => { if (name === "waiting") ready.resolve(); });
+  const signal = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { socket.end(); ready.resolve(); }, data() {} } });
   const cancelled = join(dir, "cancelled");
   try {
     const aside = await makeMockAside(dir, `async code => {
@@ -2531,7 +2533,7 @@ test.each([
         return result(${JSON.stringify(refused ? "GEMINATION_COOLDOWN/1" : "")});
       }
       if (code === "await gemination.finish();") {
-        require("node:fs").writeFileSync(${JSON.stringify(join(dir, "waiting"))}, "");
+        await require("node:events").once(require("node:net").connect(${signal.port}, "127.0.0.1"), "connect");
         if (${disconnect}) return new Promise(() => {});
         return result('GEMINATION_REPLY/1 {"text":"finished"}');
       }
@@ -2541,7 +2543,7 @@ test.each([
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
       env: { ...process.env, GEMINATION_DRIVER_CONTROL: "stdin", GEMINATION_ASIDE_BIN: aside, GEMINATION_ASIDE_PROFILE: "profile-a", GEMINATION_GOOGLE_ACCOUNT: email },
     });
-    // The file event synchronizes the disconnect. Bound a broken child that never exits.
+    // The connection synchronizes the disconnect. Bound a broken child that never exits.
     const timer = setTimeout(() => driver.kill(), 8_000);
     try {
       driver.stdin.write(JSON.stringify({ prompt: "fixture", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "network") }) + "\n");
@@ -2565,7 +2567,7 @@ test.each([
       await driver.exited;
     }
   } finally {
-    watcher.close();
+    signal.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 }, 12_000);
