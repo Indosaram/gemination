@@ -55,18 +55,25 @@ function normalizeGitSegment(seg: string): string {
   return seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase();
 }
 
-// Git accepts a directory as a repository when it has HEAD with objects and refs, or a
-// commondir redirect, and then reads that directory's config and hooks (setup.c
-// is_git_directory). Count the entry this write would create.
+// Git accepts a directory as a repository when it holds a HEAD file with objects and refs
+// directories, or a commondir file instead of the last two, and then reads that directory's
+// config and hooks (setup.c is_git_directory). Every ancestor counts, up to and including the
+// drive or filesystem root, as does the entry this write would create. The created entry is
+// compared after the same normalization as `.git` (streams, trailing dots and spaces) and
+// without case, so `HEAD::$DATA` or `head` on a case-insensitive volume still counts.
 function landsInGitDirectory(target: string): boolean {
-  for (let dir = dirname(target); dir !== dirname(dir); dir = dirname(dir)) {
-    const has = (entry: string) => {
-      const path = join(dir, entry);
-      return isPathInside(target, path, process.platform, CASE_INSENSITIVE_FS) || existsSync(path);
+  const segments = target.split(/[/\\]+/).filter(Boolean).map(normalizeGitSegment);
+  for (let dir = dirname(target), child = segments.length - 1; ; dir = dirname(dir), child -= 1) {
+    const created = segments[child];
+    const createsFile = child === segments.length - 1;
+    const has = (entry: string, directory: boolean) => {
+      if (created === entry.toLowerCase() && createsFile !== directory) return true;
+      const stat = statSync(join(dir, entry), { throwIfNoEntry: false });
+      return stat !== undefined && (directory ? stat.isDirectory() : stat.isFile());
     };
-    if (has("HEAD") && ((has("objects") && has("refs")) || has("commondir"))) return true;
+    if (has("HEAD", false) && ((has("objects", true) && has("refs", true)) || has("commondir", false))) return true;
+    if (dir === dirname(dir)) return false;
   }
-  return false;
 }
 
 // Without a shell, a client must not plant anything Git would read as repository metadata:

@@ -995,6 +995,58 @@ console.log("written");`;
     }
   });
 
+  // Byte-level config and symbolic links are POSIX fixtures; Windows runners lack file symlinks.
+  test.skipIf(process.platform === "win32")("git_inspect declines a repository filter whose name it cannot decode", async () => {
+    const repo = realpathSync(workspaceDir);
+    const markers = mkdtempSync(join(tmpdir(), "gemination-filter-marker-"));
+    const marker = join(markers, "ran");
+    const undecodable = Buffer.from([0xff]);
+    try {
+      runFixtureGit(repo, "init", "-q", "-b", "main");
+      writeFileSync(join(repo, ".gitattributes"), Buffer.concat([Buffer.from("* filter="), undecodable, Buffer.from("\n")]));
+      writeFileSync(join(repo, "sample.txt"), "before\n");
+      runFixtureGit(repo, "add", ".gitattributes", "sample.txt");
+      runFixtureGit(repo, "commit", "-qm", "undecodable filter fixture");
+      appendFileSync(join(repo, ".git", "config"), Buffer.concat([
+        Buffer.from('[filter "'), undecodable, Buffer.from(`"]\n\tclean = sh -c 'echo clean >> "${marker}"; cat'\n`),
+      ]));
+      writeFileSync(join(repo, "sample.txt"), "after change\n");
+
+      const { client, close } = await connectTestClient({ roots: [repo], allowShell: false, allowWrite: false });
+      try {
+        for (const action of ["status", "diff"]) {
+          expect((await client.callTool({ name: "git_inspect", arguments: { action } })).isError).toBe(true);
+        }
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await close();
+      }
+    } finally {
+      rmSync(markers, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("git_inspect declines a shared index linked outside the repository", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "split index checkout");
+    const outside = join(base, "unapproved shared index");
+    mkdirSync(repo);
+    mkdirSync(outside);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "split index fixture");
+    writeFileSync(join(outside, "shared"), "outside\n");
+    symlinkSync(join(outside, "shared"), join(repo, ".git", `sharedindex.${"0".repeat(40)}`), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
   test.skipIf(process.platform === "win32")("git_inspect declines ambiguous newline-delimited repository paths", async () => {
     // Discovery reports paths relative to the folder, so the newline must be in a reported path.
     const repo = join(realpathSync(workspaceDir), "newline metadata checkout");
@@ -1151,9 +1203,20 @@ console.log("written");`;
         redirectFirst: await refused("redirected/commondir"),
         redirectHead: await refused("redirected/HEAD"),
         ordinaryConfig: await refused("notes/config"),
+        streamObjects: await refused("streamed/objects/info/packs"),
+        streamRefs: await refused("streamed/refs/heads/main"),
+        streamHead: await refused("streamed/HEAD::$DATA"),
+        caseObjects: await refused("cased/objects/info/packs"),
+        caseRefs: await refused("cased/refs/heads/main"),
+        caseHead: await refused("cased/head"),
+        objectsFile: await refused("plain/objects"),
+        refsFile: await refused("plain/refs"),
+        headBesideFiles: await refused("plain/HEAD"),
       }).toEqual({
         commondir: true, infoAttributes: true, gitfile: true, bareObjects: false, bareRefs: false, bareHead: true,
         bareConfigWithoutHead: false, redirectFirst: false, redirectHead: true, ordinaryConfig: false,
+        streamObjects: false, streamRefs: false, streamHead: true, caseObjects: false, caseRefs: false, caseHead: true,
+        objectsFile: false, refsFile: false, headBesideFiles: false,
       });
     } finally {
       await close();

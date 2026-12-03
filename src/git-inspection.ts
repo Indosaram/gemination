@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
@@ -140,9 +140,14 @@ export async function openApprovedGitRepository(
       if (alternates && (!alternates.isFile() || alternates.size > 0)) {
         throw new SecurityError("Git alternate object storage cannot be verified");
       }
-      const indexFile = lstatSync(index, { throwIfNoEntry: false });
-      if (indexFile && !indexFile.isFile()) {
-        throw new SecurityError("Git index cannot be verified");
+      // A split index also reads entries from a shared index file in the Git directory.
+      const indexFiles = [index, ...[...new Set([gitDir, commonDir])]
+        .flatMap((directory) => readdirSync(directory).filter((name) => name.startsWith("sharedindex.")).map((name) => join(directory, name)))];
+      for (const file of indexFiles) {
+        const stat = lstatSync(file, { throwIfNoEntry: false });
+        if (stat && !stat.isFile()) {
+          throw new SecurityError("Git index cannot be verified");
+        }
       }
     } catch (err) {
       if (err instanceof Error) throw new SecurityError("Git repository paths must be available and within approved, unprotected workspace folders");
@@ -161,10 +166,11 @@ export async function openApprovedGitRepository(
   // every driver that repository-scoped config (local, worktree and the files they include)
   // defines; the owner's global and system drivers, such as Git LFS, stay in effect.
   const neutralizeRepositoryFilters = async (): Promise<Record<string, string>> => {
-    const listed = await run([
-      ...repoGit, "config", "-z", "--show-scope", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$",
-    ], cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
-    if (listed.timedOut || listed.stdoutTruncated || (listed.exitCode !== 0 && listed.exitCode !== 1)) {
+    // List every entry and select drivers here: Git's own key regex skips names with
+    // bytes that are not valid in the locale, which would leave such a driver active.
+    const listed = await run([...repoGit, "config", "-z", "--show-scope", "--list"],
+      cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+    if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
       throw new SecurityError("Git filter configuration could not be read");
     }
     // Each entry is `scope NUL key LF value NUL`; a key holds no line feed.
@@ -173,8 +179,11 @@ export async function openApprovedGitRepository(
     for (let i = 0; i + 1 < fields.length; i += 2) {
       const [scope, entry = ""] = [fields[i], fields[i + 1]];
       if (scope !== "local" && scope !== "worktree") continue;
-      const key = entry.split("\n", 1)[0] ?? "";
-      drivers.add(key.slice("filter.".length, key.lastIndexOf(".")));
+      const driver = /^filter\.(.+)\.(?:clean|smudge|process)$/.exec(entry.split("\n", 1)[0] ?? "")?.[1];
+      if (driver === undefined) continue;
+      // Undecodable bytes become U+FFFD, and an override for that text would miss the real driver.
+      if (driver.includes("\uFFFD")) throw new SecurityError("Git filter configuration could not be read");
+      drivers.add(driver);
     }
     // Separate key and value variables keep driver names that contain `=` intact.
     const settings = [["clean", ""], ["smudge", ""], ["process", ""], ["required", "false"]] as const;
