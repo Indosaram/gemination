@@ -62,6 +62,7 @@ export interface PersistedOAuthState {
   pinHash: string;
   clients: Record<string, OAuthClientRecord>;
   tokens: Record<string, TokenRecord>;
+  revocationId?: string;
 }
 
 export interface ManagedProcessInfo {

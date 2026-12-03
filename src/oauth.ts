@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -92,6 +93,11 @@ export function generateOwnerPin(): string {
 
 function normalizePinInput(pin: string): string {
   return pin.trim().toUpperCase();
+}
+
+function pinCredentials(pin: string): Pick<PersistedOAuthState, "pinSalt" | "pinHash"> {
+  const pinSalt = randomBytes(16).toString("hex");
+  return { pinSalt, pinHash: hashPinScrypt(pinSalt, normalizePinInput(pin)) };
 }
 
 export function normalizeResourceUri(value: string): string {
@@ -212,6 +218,7 @@ export class OAuthServer {
   private readonly statePath: string;
   private config: GeminationConfig;
   private state: PersistedOAuthState;
+  private pinOverride?: Pick<PersistedOAuthState, "pinSalt" | "pinHash">;
   private readonly authCodes = new Map<string, AuthorizationCodeRecord>();
   private readonly pendingConsents = new Map<string, { readonly clientName: string; readonly expiresAt: number; readonly resource?: string }>();
   private readonly successfulMcpRequests = new Map<string, McpToolObservation>();
@@ -229,7 +236,7 @@ export class OAuthServer {
     ensureDirSecure(configDir);
     this.statePath = join(configDir, "state.json");
     this.config = config;
-    this.state = this.loadOrCreateState();
+    this.state = this.withStateLock(() => this.loadOrCreateState());
   }
 
   setOnPinConsumed(cb: () => void): void {
@@ -282,30 +289,57 @@ export class OAuthServer {
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  private loadOrCreateState(): PersistedOAuthState {
-    if (existsSync(this.statePath)) {
-      const parsed = JSON.parse(readFileSync(this.statePath, "utf8")) as PersistedOAuthState;
-      const envPin = process.env.GEMINATION_PIN?.trim();
-      if (envPin) {
-        const pinSalt = randomBytes(16).toString("hex");
-        parsed.pinSalt = pinSalt;
-        parsed.pinHash = hashPinScrypt(pinSalt, normalizePinInput(envPin));
+  private readState(): PersistedOAuthState {
+    const parsed = JSON.parse(readFileSync(this.statePath, "utf8")) as PersistedOAuthState;
+    return {
+      version: 1,
+      pinSalt: parsed.pinSalt,
+      pinHash: parsed.pinHash,
+      clients: parsed.clients ?? {},
+      tokens: parsed.tokens ?? {},
+      revocationId: parsed.revocationId,
+    };
+  }
+
+  private syncState(): void {
+    const state = this.readState();
+    // Pending codes are process-local, so a revoke must invalidate them even if no tokens were stored.
+    if (state.revocationId !== this.state.revocationId) {
+      this.authCodes.clear();
+      this.successfulMcpRequests.clear();
+    } else {
+      for (const hash of this.successfulMcpRequests.keys()) {
+        if (!state.tokens[hash]) this.successfulMcpRequests.delete(hash);
       }
-      return {
-        version: 1,
-        pinSalt: parsed.pinSalt,
-        pinHash: parsed.pinHash,
-        clients: parsed.clients ?? {},
-        tokens: parsed.tokens ?? {},
-      };
+    }
+    this.state = state;
+  }
+
+  private withStateLock<T>(operation: () => T): T {
+    // The lock serializes JSON updates across the serving process and local CLI.
+    using lock = new Database(`${this.statePath}.lock`);
+    lock.exec("PRAGMA busy_timeout = 5000");
+    return lock.transaction(operation).immediate();
+  }
+
+  private withStateUpdate<T>(operation: () => T): T {
+    return this.withStateLock(() => {
+      this.syncState();
+      return operation();
+    });
+  }
+
+  private loadOrCreateState(): PersistedOAuthState {
+    const envPin = process.env.GEMINATION_PIN?.trim();
+    if (existsSync(this.statePath)) {
+      if (envPin) this.pinOverride = pinCredentials(envPin);
+      return this.readState();
     }
 
-    const pin = process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinSalt = randomBytes(16).toString("hex");
+    const pin = envPin || generateOwnerPin();
     const state: PersistedOAuthState = {
       version: 1,
-      pinSalt,
-      pinHash: hashPinScrypt(pinSalt, normalizePinInput(pin)),
+      ...pinCredentials(pin),
       clients: {},
       tokens: {},
     };
@@ -356,22 +390,27 @@ export class OAuthServer {
 
   initializeFreshCredentials(): { pin: string; staticClientId: string; staticClientSecret: string } {
     const pin = process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinSalt = randomBytes(16).toString("hex");
-    this.state.pinSalt = pinSalt;
-    this.state.pinHash = hashPinScrypt(pinSalt, normalizePinInput(pin));
-    this.globalPinFailures = [];
-    const { clientId, clientSecret } = this.createStaticClientInMemory();
-    this.persist();
+    const pinState = pinCredentials(pin);
+    const { clientId, clientSecret } = this.withStateUpdate(() => {
+      Object.assign(this.state, pinState);
+      const creds = this.createStaticClientInMemory();
+      this.persist();
+      return creds;
+    });
+    this.pinOverride = undefined;
+    this.clearPinFailures();
     return { pin, staticClientId: clientId, staticClientSecret: clientSecret };
   }
 
   resetPin(explicitPin?: string): string {
     const pin = explicitPin?.trim() || process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinSalt = randomBytes(16).toString("hex");
-    this.state.pinSalt = pinSalt;
-    this.state.pinHash = hashPinScrypt(pinSalt, normalizePinInput(pin));
-    this.globalPinFailures = [];
-    this.persist();
+    const pinState = pinCredentials(pin);
+    this.withStateUpdate(() => {
+      Object.assign(this.state, pinState);
+      this.persist();
+    });
+    this.pinOverride = undefined;
+    this.clearPinFailures();
     // A consent that expired unseen before this PIN is recorded as cancelled before the rotation.
     this.pruneExpiredConsents(Date.now());
     this.recordEvent("pin_rotated", "새 로컬 승인 코드(PIN) 발급됨");
@@ -379,9 +418,11 @@ export class OAuthServer {
   }
 
   rotateStaticClient(): { clientId: string; clientSecret: string } {
-    const creds = this.createStaticClientInMemory();
-    this.persist();
-    return creds;
+    return this.withStateUpdate(() => {
+      const creds = this.createStaticClientInMemory();
+      this.persist();
+      return creds;
+    });
   }
 
   getStaticClientId(): string | undefined {
@@ -402,6 +443,7 @@ export class OAuthServer {
   }
 
   getSummary(context: { readonly publicBaseUrl?: string; readonly pinIssued?: boolean } = {}): OAuthSummary {
+    this.syncState();
     const now = Date.now();
     this.pruneExpiredConsents(now);
     this.pruneExpiredAuthCodes(now);
@@ -463,11 +505,15 @@ export class OAuthServer {
   }
 
   revokeAllTokens(): number {
-    const count = Object.keys(this.state.tokens).length;
-    this.state.tokens = {};
-    this.successfulMcpRequests.clear();
-    this.authCodes.clear();
-    this.persist();
+    const count = this.withStateUpdate(() => {
+      const count = Object.keys(this.state.tokens).length;
+      this.state.tokens = {};
+      this.state.revocationId = randomToken();
+      this.persist();
+      this.successfulMcpRequests.clear();
+      this.authCodes.clear();
+      return count;
+    });
     this.recordEvent("revoked", `모든 OAuth 토큰 ${count}건 폐기됨`);
     return count;
   }
@@ -678,15 +724,19 @@ export class OAuthServer {
       clientSecretHash,
       createdAt: Date.now(),
     };
-    if (!this.evictOldestDynamicClientsIfNeeded(now)) {
+    const registered = this.withStateUpdate(() => {
+      if (!this.evictOldestDynamicClientsIfNeeded(now)) return false;
+      this.state.clients[clientId] = record;
+      this.persist();
+      return true;
+    });
+    if (!registered) {
       return oauthError(
         "temporarily_unavailable",
         "Maximum active dynamic OAuth clients reached. Revoke an unused session before registering another client.",
         503,
       );
     }
-    this.state.clients[clientId] = record;
-    this.persist();
     this.recordEvent("registered", `${clientName} (${clientId}) 클라이언트 등록됨`);
 
     const responsePayload: Record<string, unknown> = {
@@ -729,6 +779,7 @@ export class OAuthServer {
     if (!params.clientId) {
       return { ok: false, response: oauthError("invalid_request", "Missing client_id", 400) };
     }
+    this.syncState();
     const client = this.state.clients[params.clientId];
     if (!client) {
       return { ok: false, response: oauthError("invalid_client", "Unknown client_id", 400) };
@@ -1047,7 +1098,8 @@ export class OAuthServer {
     }
 
     const pinInput = normalizePinInput(fields.pin ?? "");
-    if (!pinInput || !verifyPinHash(this.state.pinSalt, pinInput, this.state.pinHash)) {
+    const { pinSalt, pinHash } = this.pinOverride ?? this.state;
+    if (!pinInput || !verifyPinHash(pinSalt, pinInput, pinHash)) {
       this.recordPinFailure(now);
       return this.renderConsentPage({
         client: validated.client,
@@ -1180,6 +1232,10 @@ export class OAuthServer {
       return oauthError("invalid_request", "Malformed token request body", 400);
     }
 
+    return this.withStateUpdate(() => this.exchangeToken(req, baseUrl, fields));
+  }
+
+  private exchangeToken(req: Request, baseUrl: string, fields: Record<string, string>): Response {
     const grantType = fields.grant_type;
     if (grantType === "authorization_code") {
       const code = fields.code;
@@ -1294,13 +1350,14 @@ export class OAuthServer {
     }
     const token = fields.token;
     if (token) {
-      const hash = sha256Hex(token);
-      const record = this.state.tokens[hash];
-      if (record) {
+      this.withStateUpdate(() => {
+        const hash = sha256Hex(token);
+        const record = this.state.tokens[hash];
+        if (!record) return;
+
         record.revoked = true;
-        if (record.pairedAccessHash && this.state.tokens[record.pairedAccessHash]) {
-          this.state.tokens[record.pairedAccessHash]!.revoked = true;
-        }
+        const pairedAccess = record.pairedAccessHash && this.state.tokens[record.pairedAccessHash];
+        if (pairedAccess) pairedAccess.revoked = true;
         if (record.kind === "access") {
           for (const candidate of Object.values(this.state.tokens)) {
             if (candidate.pairedAccessHash === hash) {
@@ -1310,7 +1367,7 @@ export class OAuthServer {
         }
         this.persist();
         this.recordEvent("revoked", `${record.clientId} 토큰 폐기됨`);
-      }
+      });
     }
     return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
   }
@@ -1344,6 +1401,7 @@ export class OAuthServer {
       };
     }
 
+    this.syncState();
     const record = this.state.tokens[sha256Hex(token)];
     if (!record || record.kind !== "access" || record.revoked || record.expiresAt <= Date.now()) {
       return {
