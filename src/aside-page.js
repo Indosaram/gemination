@@ -27,12 +27,14 @@
 // and checks the picker again in the document that sends the prompt. A picker
 // mismatch stops the send with web_model_mismatch. When the request ends, the
 // account's previous mode is put back unless the account is no longer shown or
-// the user checked another mode meanwhile. A request that has not sent puts it
-// back in its own tab at the address where it changed the picker, and a
-// continuation in its saved chat. A fresh chat that sent touches no chat: it
-// opens one more tab at the account's chat root and puts the choice back there,
-// in that tab's first document, then closes it. A configured default ID is
-// resolved to its picker label before using the same selection checks.
+// the user checked another mode meanwhile. A request whose Send was never
+// clicked puts it back in its own tab at the address where it changed the
+// picker, and a continuation in its saved chat. A fresh chat whose Send may
+// have been clicked, including one whose send result was lost or cancelled,
+// touches no chat: it opens one more tab at the account's chat root and puts
+// the choice back there, in the document that tab's first read checks, then
+// closes it. After Google's refusal nothing is put back. A configured default
+// ID is resolved to its picker label before using the same selection checks.
 // Continuations also preserve the preference from before opening the saved chat.
 //
 // A mode that offers thinking levels shows a thinking level row in the picker;
@@ -112,6 +114,10 @@ let raced = [];
 // The cleanup tab at the chat root is not one of them.
 let navigations = 0;
 let sentAt;
+// Set once a send action is issued to its document. A result that shows the
+// document did not click Send clears it; a lost or cancelled result leaves it
+// set.
+let sendStarted = false;
 let canResend = !continuation && request.allowResend === true;
 // The modes listed for the current chat, and the mode and level to put back.
 let models;
@@ -148,8 +154,8 @@ function checkGooglePage(href) {
 }
 
 // Exact URLs bind saved chats and editors. Restoration at the chat root binds
-// the cleanup tab's first document: its exact address here, and the token that
-// document holds, which checkBoundDocument compares.
+// the document the cleanup tab's first read checks: its exact address there,
+// and the token that document holds, which checkBoundDocument compares.
 function checkAddress(href, freshChat, expectedLocation = savedHref) {
   checkGooglePage(href);
   const url = new URL(href);
@@ -480,13 +486,18 @@ async function clickPickerOption(option, target, { restoring, deadline, location
   const clickDeadline = Date.now() + pickerTimeout(deadline);
   if (!restoring) active();
   // Resolve the exact item, verify its document and capture the displaced
-  // preference in the same operation that clicks it.
+  // preference in the same operation that clicks it. A challenge visible in
+  // that document stops the click.
   const current = await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
     const page = node.ownerDocument;
     const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
     const state = { href: page.location.href, account: account?.getAttribute("aria-label"), clicked: false };
+    const view = page.defaultView;
+    if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
+        !item.closest('[aria-hidden="true"], [inert]') && view?.getComputedStyle(item).visibility === "visible" &&
+        Array.from(item.getClientRects()).some(rect => rect.width > 0 && rect.height > 0))) return { ...state, challenge: true };
     const email = state.account?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
-    if (email?.toLowerCase() !== expected.email || !node.isConnected || page.defaultView?.document !== page) return state;
+    if (email?.toLowerCase() !== expected.email || !node.isConnected || view?.document !== page) return state;
     if (typeof expected.location === "string") {
       if (state.href !== expected.location) return state;
     } else {
@@ -520,10 +531,14 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     if (clicked) node.click();
     return { ...state, clicked, original };
   }, {
-    email: request.email, deadline: clickDeadline, location: expectedLocation, target,
+    email: request.email, deadline: clickDeadline, location: expectedLocation, target, challenge: challengeSelector,
     mode: restoring?.mode ?? (target.level === undefined ? undefined : wanted.id),
     label: restoring ? undefined : wanted.label, level: restoring?.level?.selected,
   }), clickDeadline);
+  if (current.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
   checkAddress(current.href, !restoring, expectedLocation);
   checkLabel(current.account);
   if (current.expired) throw new Error("browser_timeout");
@@ -702,13 +717,14 @@ function putBack() {
 }
 
 async function restorePreferences() {
-  // A fresh chat that sent touches no chat: its choices go back in a cleanup
-  // tab at the account's chat root, which is never opened after cancellation,
-  // Google's refusal or a shared cooldown.
-  const atRoot = !continuation && sentAt !== undefined;
+  // A fresh chat whose Send may have been clicked touches no chat: its choices
+  // go back in a cleanup tab at the account's chat root, which is never opened
+  // after cancellation or once the host reported a shared cooldown. After
+  // Google's refusal no picker is touched at all.
+  const atRoot = !continuation && (sentAt !== undefined || sendStarted);
   if (!cancelled) actionDeadline = Math.min(Date.now() + (atRoot ? rootRestorationBudget : restorationBudget), restorationDeadline);
   if (![restore, savedPreference].some(pending => pending?.mode || pending?.level)) return;
-  if (atRoot && sharedCooldown) return;
+  if (googleSorry || (atRoot && sharedCooldown)) return;
   // Set once a restoring click was attempted.
   let restored = false;
   try {
@@ -763,31 +779,57 @@ async function restorePreferences() {
   }
 }
 
-// Opens the cleanup tab at the account's chat root and binds its first
-// document once it shows this account at that exact address with no
-// challenge. The token stored in that document, which any navigation of it
-// clears, ties every later picker read and click to it; a reload or another
-// document holds none. Without the Navigation API nothing is bound.
+// Opens the cleanup tab at the account's chat root within the restoration
+// deadline and binds the document it shows. One read of that document checks
+// that it is at the exact chat root address and shows this account and no
+// challenge, and stores a token there; any navigation of the document clears
+// it, and a reload or another document holds none. The token ties every later
+// picker read and click to the document that read checked. Without the
+// Navigation API nothing is bound.
 async function openRootTab() {
-  const opened = await openOwnedTab(chatRoot);
+  const timeout = remainingTime();
+  const opening = openOwnedTab(chatRoot);
+  let timer;
+  const opened = await Promise.race([
+    opening,
+    new Promise(resolve => { timer = setTimeout(resolve, timeout); }),
+  ]).finally(() => clearTimeout(timer));
+  if (!opened) {
+    // A tab that arrives after the deadline gets no picker work and closes
+    // when it arrives.
+    opening.then(closeQuietly, () => {});
+    throw new Error("browser_timeout");
+  }
   heldTab = tab;
   tab = opened;
   checkGooglePage(tab.url());
-  await verifyAccount(true);
-  await readDocument(tab, actionDeadline);
-  const bound = await evaluateBeforeDeadline(() => tab.evaluate(() => {
+  // The account link shows once Gemini has loaded. This wait only paces the
+  // read below, which checks the document it binds.
+  const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
+  const roots = matches[0].accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
+  const bound = await evaluateBeforeDeadline(() => tab.evaluate(({ email, roots, selector }) => {
+    const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const label = link?.getAttribute("aria-label");
+    const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
+      !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+      Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    const state = { href: location.href, label, challenge };
     const key = Symbol.for("gemination.rootRestoration");
-    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-    const state = { href: location.href, label: account?.getAttribute("aria-label") };
-    if (document[key] || typeof navigation === "undefined") return state;
+    if (challenge || !roots.includes(location.href) || label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase() !== email ||
+        document[key] || typeof navigation === "undefined") return state;
     const binding = { token: crypto.randomUUID(), moved: false };
     navigation.addEventListener("navigate", () => { binding.moved = true; });
     document[key] = binding;
     return { ...state, token: binding.token };
-  }));
+  }, { email: request.email, roots, selector: challengeSelector }));
+  if (bound.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
   checkAddress(bound.href, true);
   checkLabel(bound.label);
-  if (!bound.token) throw new Error("conversation_mismatch");
+  if (!roots.includes(bound.href) || !bound.token) throw new Error("conversation_mismatch");
   return { root: bound.href, token: bound.token };
 }
 
@@ -1089,7 +1131,7 @@ function inspectTurn(root, spec) {
     sent.sent = true;
     document[binding] = sent;
     buttons[0].click();
-    return identity;
+    return { ...identity, clicked: true };
   }
   return { ...identity, turns, text: read(responses[spec.turns]) };
 }
@@ -1112,9 +1154,11 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
   const result = await beforeDeadline(() => evaluateBeforeDeadline(() => {
     // A send acts on its document at once, and progress and replies read the
     // document. Only the editor's history checks wait for it to resolve.
+    if (action === "send") sendStarted = true;
     if (legacy || action === "send" || action === "progress" || action === "reply") return chat.evaluate(inspectTurn, spec);
     return chat.getByRole("textbox", { name: /Gemini/i }).evaluate(inspectTurn, spec);
   }, deadline), deadline, chat);
+  if (action === "send") sendStarted = result.clicked === true;
   if (result.challenge) {
     googleSorry = true;
     throw new Error("google_sorry");
@@ -1346,12 +1390,13 @@ async function closeQuietly(chat) {
 }
 
 // Closes these tabs in order without letting a close that fails or never
-// settles hold the request's outcome.
+// settles hold the request's outcome, and without waiting past the
+// restoration deadline, which leaves the REPL call time to return its frame.
 async function closeAll(chats) {
   let timer;
   await Promise.race([
     Promise.all(chats.map(closeQuietly)),
-    new Promise(resolve => { timer = setTimeout(resolve, finalReadBudget); }),
+    new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, Math.min(finalReadBudget, restorationDeadline - Date.now()))); }),
   ]);
   clearTimeout(timer);
 }
@@ -1652,16 +1697,17 @@ globalThis.gemination = {
       throw error;
     } finally {
       if (!resend) {
-        await putBack();
         // Every still-open tab the request owns: its own chat, a stalled
         // original that has not entered a race yet, and every raced chat.
         const owned = ownedTabs();
         // When the request fails, including a race that ran out, each of them
-        // is checked for Google's refusal.
+        // is checked for Google's refusal before restoration, so a challenge
+        // already shown stops it before any cleanup tab opens.
         if (failed && !googleSorry) {
           const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
           await Promise.all(owned.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
         }
+        await putBack();
         // The reply frame is already printed; closing never replaces it.
         await closeAll(owned);
         // A refusal seen while restoring the picker still starts the network

@@ -2071,7 +2071,9 @@ function pickerPage({
         return nodes;
       };
       const pickerDocument = {
-        get defaultView(): { document: object } { return { document: pickerDocument }; },
+        get defaultView(): { document: object; getComputedStyle(node: object): object } {
+          return { document: pickerDocument, getComputedStyle: () => ({ display: "block", visibility: "visible" }) };
+        },
         location: { get href() { return visiblePage?.(id).href ?? visibleHref; } },
         querySelector(selector: string): object | null {
           if (selector.startsWith("a.mavatar-footer-left")) return { getAttribute: accountLabel };
@@ -2483,7 +2485,7 @@ function historyPage(options: HistoryFixture = {}) {
     const location = { get href() { return view.href; }, get pathname() { return new URL(view.href).pathname; } };
     const getComputedStyle = (node: { computedStyle?: () => object }) => node?.computedStyle?.() ?? { display: "block", visibility: "visible" };
     const makeDocument = () => ({
-      get defaultView(): { document: object } { return { document: doc }; },
+      get defaultView(): { document: object; getComputedStyle: typeof getComputedStyle } { return { document: doc, getComputedStyle }; },
       readyState: "complete",
       location,
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector) ?? tab.pickerDocument.querySelector(selector),
@@ -3108,6 +3110,47 @@ test.each(["query and fragment", "a departure and return", "another chat", "anot
   expect(page.thinking.selected[quick.id]).toBe("High");
 });
 
+// The cleanup tab binds the root document that one read checks for the exact
+// root address, this account and no challenge. A reload right after that read
+// leaves a document without the token, and a query or fragment the address
+// gains before it is not the exact root, so nothing is put back in either case.
+test.each(["a reload after the read", "a query and fragment before the read"] as const)("puts nothing back when the cleanup tab's root document changes around its binding read: %s", async change => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  let changed = false;
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = (url: string) => {
+    const tab = openTab(url);
+    if (page.trace.opened.length !== 2) return tab;
+    const cleanup = page.tabs.get("tab-2")!.view;
+    return { ...tab,
+      // The account link shows while the address gains a query and fragment.
+      locator(selector: string) {
+        const located = tab.locator(selector) as { waitFor(options: object): unknown };
+        if (change !== "a query and fragment before the read" || changed || !selector.startsWith("a.mavatar-footer-left")) return located;
+        return { ...located, waitFor(options: object) {
+          changed = true;
+          cleanup.href += "?view=chat#section";
+          return located.waitFor(options);
+        } };
+      },
+      // The tab loads another root document right after the first read of its document.
+      evaluate(read: unknown, input?: unknown) {
+        const result = tab.evaluate(read, input);
+        if (change === "a reload after the read" && !changed) {
+          changed = true;
+          page.reloadDocument("tab-2");
+        }
+        return result;
+      },
+    };
+  };
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+  expect({ changed, frames: page.trace.frames.map(frame => frame.split(" ", 1)[0]), clickedIn: page.clickedIn, closed: page.trace.closed })
+    .toEqual({ changed: true, frames: ["GEMINATION_REPLY/1"], clickedIn: ["tab-1"], closed: ["tab-2 " + quick.id, "tab-1 " + quick.id] });
+});
+
 test.each(["?view=chat", "#section"])("requires the exact saved-chat address before dispatch if the picker gains %s", async suffix => {
   const page = historyPage({ onSavedModeRead(view) { view.href += suffix; } });
   await pageScript.runInNewContext(page.state);
@@ -3486,6 +3529,49 @@ test("puts nothing back at a chat root the user loads after the tab reported the
     .toEqual({ choices: [quick.id], frames: [], opened: ["tab-1"], closed: ["tab-1 " + quick.id] });
 });
 
+// A send whose result is lost or cancelled may have clicked Send. Its chat
+// can still be at the root, or the user can reload that exact root, so the
+// request's tab gets no restoring click: a lost result puts the account's
+// choice back in a cleanup tab, and a cancellation opens none.
+test.each(["the send's result is lost", "the client cancels before the send's result"] as const)("leaves the request's tab untouched after a Send that may have clicked when %s", async scenario => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  page.view.answered = false;
+  const clicked = Promise.withResolvers<void>();
+  const result = Promise.withResolvers<never>();
+  result.promise.catch(() => {});
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = (url: string) => {
+    const tab = openTab(url);
+    if (page.trace.opened.length !== 1) return tab;
+    return { ...tab, evaluate(read: unknown, input?: { action?: string }) {
+      const observed = tab.evaluate(read, input);
+      if (input?.action !== "send" || !page.trace.sends.length) return observed;
+      // Send was clicked; the page never receives the call's result.
+      clicked.resolve();
+      return result.promise;
+    } };
+  };
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  expect(await api.prepare()).toBe(true);
+  const sending = dispatchPrepared(page.state);
+  await clicked.promise;
+  // The user reloads the chat root, which still shows this account and Quick.
+  page.reloadDocument();
+  if (scenario === "the send's result is lost") {
+    result.reject(new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation"));
+    await expect(sending).rejects.toThrow("Execution context was destroyed");
+  } else {
+    const cancelled = api.cancel();
+    result.reject(new Error("page.evaluate: Target closed"));
+    await Promise.allSettled([sending, cancelled]);
+  }
+  expect({ sends: page.trace.sends, clickedIn: page.clickedIn, frames: page.trace.frames, closed: page.trace.closed })
+    .toEqual(scenario === "the send's result is lost"
+      ? { sends: [quick.id], clickedIn: ["tab-1", "tab-2"], frames: [restoredFrame(primary, null)], closed: ["tab-2 " + primary.id, "tab-1 " + primary.id] }
+      : { sends: [quick.id], clickedIn: ["tab-1"], frames: [], closed: ["tab-1 " + quick.id] });
+});
+
 // A chat whose own turn replaced the request's never gets a restoring click.
 // A rejected reply puts the account's choice back at the chat root; a
 // cancellation opens no cleanup tab and puts nothing back.
@@ -3608,6 +3694,36 @@ test("reports Google's challenge in the cleanup tab without a restoring click", 
   await expect(page.state.gemination!.finish()).rejects.toThrow("google_sorry");
   expect({ frames: page.trace.frames.map(frame => frame.split(" ", 1)[0]), clickedIn: page.clickedIn, opened: page.trace.opened, closed: page.trace.closed })
     .toEqual({ frames: ["GEMINATION_REPLY/1"], clickedIn: ["tab-1"], opened: ["tab-1", "tab-2"], closed: ["tab-2 " + quick.id, "tab-1 " + quick.id] });
+});
+
+// The click that puts a preference back checks its document for Google's
+// challenge itself: one that appears as the cleanup tab's picker reopens for
+// the restoring choice stops it before the click.
+test("puts nothing back when Google's challenge appears as the cleanup tab's picker reopens for the restoring choice", async () => {
+  let openings = 0;
+  const page = historyPage({
+    fresh: true, webModel: quick,
+    onPickerOpen(tab) {
+      if (tab === "tab-2" && ++openings === 2) page.tabs.get("tab-2")!.view.challenge = true;
+    },
+  });
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  await expect(page.state.gemination!.finish()).rejects.toThrow("google_sorry");
+  expect({ openings, frames: page.trace.frames.map(frame => frame.split(" ", 1)[0]), clickedIn: page.clickedIn, closed: page.trace.closed })
+    .toEqual({ openings: 2, frames: ["GEMINATION_REPLY/1"], clickedIn: ["tab-1"], closed: ["tab-2 " + quick.id, "tab-1 " + quick.id] });
+});
+
+// A failed request's own chat is read for Google's refusal before any
+// restoration, so a challenge that replaced the reply's toolbar stops the
+// request before the cleanup tab opens.
+test("opens no cleanup tab when the failed request's chat already shows Google's challenge", async () => {
+  const page = historyPage({ fresh: true, webModel: quick, answers: [undefined] });
+  // The challenge replaces the reply's toolbar after the resend decision's progress read.
+  page.afterProgress(() => { page.view.challenge = true; });
+  await expect(runPage(page.state)).rejects.toThrow("google_sorry");
+  expect({ frames: page.trace.frames, clickedIn: page.clickedIn, opened: page.trace.opened, closed: page.trace.closed })
+    .toEqual({ frames: [], clickedIn: ["tab-1"], opened: ["tab-1"], closed: ["tab-1 " + quick.id] });
 });
 
 // The displayed prompt is laid out as a browser shows it: block-level elements,
@@ -4335,6 +4451,59 @@ test("delivers the reply when the cleanup tab's close never settles", async () =
     finished: "settled", frames: [listedReply("answer", quick, quickLevels), restoredFrame(primary, null)],
     closed: ["tab-2 " + primary.id, "tab-1 " + primary.id], level: "Low",
   });
+});
+
+// The cleanup tab's opening and the closes after the reply each end by the
+// restoration deadline, a second before the driver's, so a verified reply
+// settles the request when neither settles. A cleanup tab that arrives later
+// gets no picker work and closes.
+test("delivers the reply by the restoration deadline when the cleanup tab's opening and the request tab's close never settle", async () => {
+  const page = historyPage({ fresh: true, webModel: quick });
+  // The page's timers run only when the test fires them.
+  const timers = new Map<number, { run: () => void; ms: number }>();
+  let timerId = 0;
+  page.state.setTimeout = (run: () => void, ms: number) => { timers.set(++timerId, { run, ms }); return timerId; };
+  page.state.clearTimeout = (id: number) => { timers.delete(id); };
+  // Fires the only pending timer once it ends by the restoration deadline.
+  const fireBound = () => {
+    expect(timers.size).toBe(1);
+    const [id, timer] = [...timers][0]!;
+    expect(page.elapsed() + timer.ms).toBeLessThanOrEqual(114_000);
+    timers.delete(id);
+    page.advance(timer.ms);
+    timer.run();
+  };
+  const opening = Promise.withResolvers<void>();
+  const arrival = Promise.withResolvers<void>();
+  const closing = { "tab-1": Promise.withResolvers<void>(), "tab-2": Promise.withResolvers<void>() };
+  const openTab = page.state.openTab as (url: string) => FixtureTab;
+  page.state.openTab = (url: string) => {
+    if (!page.trace.opened.length) return openTab(url);
+    opening.resolve();
+    return arrival.promise.then(() => openTab(url));
+  };
+  const closeTab = page.state.closeTab as (tab: { id: string }) => unknown;
+  page.state.closeTab = (tab: { id: string }) => {
+    const closed = closeTab(tab);
+    closing[tab.id as keyof typeof closing]?.resolve();
+    return closed;
+  };
+  page.hangClose("tab-1");
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  // The reply completes half a second before its deadline, so the cleanup
+  // tab's opening may run until the restoration deadline.
+  page.advance(98_500);
+  const finished = page.state.gemination!.finish().then(() => "settled", (error: unknown) => error);
+  await opening.promise;
+  fireBound();
+  await closing["tab-1"].promise;
+  fireBound();
+  expect(await finished).toBe("settled");
+  arrival.resolve();
+  await closing["tab-2"].promise;
+  expect({ frames: page.trace.frames.map(frame => frame.split(" ", 1)[0]), clickedIn: page.clickedIn, opened: page.trace.opened, closed: page.trace.closed })
+    .toEqual({ frames: ["GEMINATION_REPLY/1"], clickedIn: ["tab-1"], opened: ["tab-1", "tab-2"], closed: ["tab-1 " + quick.id, "tab-2 " + quick.id] });
 });
 
 // A stand-in for `aside mcp`: an MCP stdio server whose repl tool answers each
