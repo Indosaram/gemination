@@ -1,0 +1,168 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+// modelID is the model that sends with the web mode the account's picker shows.
+// Each mode the picker listed in the latest reply is modelID-<slug of its label>.
+const modelID = "gemini-web"
+
+type listedModel struct {
+	id   string
+	mode webMode
+}
+
+func (g *gateway) listModels(w http.ResponseWriter, _ *http.Request) {
+	g.webModelsMu.Lock()
+	models := g.webModels // Published slices and their levels are immutable.
+	g.webModelsMu.Unlock()
+	data := make([]map[string]any, len(models)+1)
+	data[0] = g.modelMetadata(listedModel{id: modelID})
+	for i, model := range models {
+		data[i+1] = g.modelMetadata(model)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+func (g *gateway) modelMetadata(model listedModel) map[string]any {
+	return map[string]any{
+		"id": model.id, "object": "model", "created": 0, "owned_by": "gemination",
+		"max_model_len": g.limits.contextWindow, "max_output_tokens": g.limits.outputTokens, "reasoning": model.mode.supportsReasoning(),
+		"input_modalities": []string{"text"}, "output_modalities": []string{"text"},
+	}
+}
+
+// webModel finds the web mode a model ID names. The plain model names none.
+// It reports false for an ID no reply listed.
+func (g *gateway) webModel(id string) (*webMode, bool) {
+	if id == modelID {
+		return nil, true
+	}
+	g.webModelsMu.Lock()
+	defer g.webModelsMu.Unlock()
+	for _, model := range g.webModels {
+		if model.id == id {
+			mode := model.mode
+			return &mode, true
+		}
+	}
+	return nil, false
+}
+
+// rememberWebModels replaces the picker listing. A mode needs its own slug to
+// be listed. A mode whose levels were unread keeps those from the same ID and
+// label in the previous listing.
+func (g *gateway) rememberWebModels(modes []webMode) {
+	slugs := make(map[string]int, len(modes))
+	for _, mode := range modes {
+		slugs[webModelSlug(mode.Label)]++
+	}
+	g.webModelsMu.Lock()
+	defer g.webModelsMu.Unlock()
+	listed := make([]listedModel, 0, len(modes))
+	for _, mode := range modes {
+		slug := webModelSlug(mode.Label)
+		if slug == "" || slugs[slug] != 1 {
+			continue
+		}
+		if mode.Thinking == nil {
+			for _, earlier := range g.webModels {
+				if earlier.mode.ID == mode.ID && earlier.mode.Label == mode.Label {
+					mode.Thinking = earlier.mode.Thinking
+					break
+				}
+			}
+		}
+		listed = append(listed, listedModel{id: modelID + "-" + slug, mode: mode})
+	}
+	g.webModels = listed
+}
+
+// webModelSlug lowercases the ASCII letters and digits of label and joins
+// their runs with hyphens.
+func webModelSlug(label string) string {
+	var slug strings.Builder
+	gap := false
+	for _, r := range strings.ToLower(label) {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+			gap = true
+			continue
+		}
+		if gap && slug.Len() > 0 {
+			slug.WriteByte('-')
+		}
+		gap = false
+		slug.WriteRune(r)
+	}
+	return slug.String()
+}
+
+type thinkingLevel struct {
+	effort string
+	labels []string
+}
+
+var thinkingLevels = [...]thinkingLevel{
+	{"low", []string{"Low", "낮음"}},
+	{"medium", []string{"Medium", "중간", "Standard"}},
+	{"high", []string{"High", "높음"}},
+}
+
+// observed returns the picker's exact label for this level, if shown.
+func (level thinkingLevel) observed(labels []string) string {
+	for _, shown := range labels {
+		trimmed := strings.TrimSpace(shown)
+		for _, label := range level.labels {
+			if strings.EqualFold(trimmed, label) {
+				return shown
+			}
+		}
+	}
+	return ""
+}
+
+func (mode webMode) supportsReasoning() bool {
+	for _, level := range thinkingLevels {
+		if level.observed(mode.Thinking) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+var reasoningUnavailable = invalidRequest("Reasoning controls are unavailable for this model.")
+
+// chooseWebModel names the mode and optional thinking level to confirm before
+// sending. A nil mode corresponds to the plain gemini-web model.
+func chooseWebModel(mode *webMode, effort string) (*webModeChoice, *apiError) {
+	keepLevel := effort == "" || effort == "none"
+	if mode == nil {
+		if keepLevel {
+			return nil, nil
+		}
+		return nil, reasoningUnavailable
+	}
+	if keepLevel {
+		return &webModeChoice{ID: mode.ID, Label: mode.Label}, nil
+	}
+
+	supported := make([]string, 0, len(thinkingLevels))
+	for _, level := range thinkingLevels {
+		label := level.observed(mode.Thinking)
+		if label == "" {
+			continue
+		}
+		if effort == level.effort {
+			return &webModeChoice{ID: mode.ID, Label: mode.Label, Thinking: label}, nil
+		}
+		supported = append(supported, level.effort)
+	}
+	if len(supported) == 0 {
+		return nil, reasoningUnavailable
+	}
+	quoted := `"` + strings.Join(supported, `", "`) + `"`
+	return nil, invalidRequest(fmt.Sprintf("reasoning_effort %q is not supported for this model; supported values are %s.", effort, quoted))
+}

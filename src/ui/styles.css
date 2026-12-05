@@ -446,6 +446,7 @@ pre {
 /* Main Scroll Surface */
 .workspace-main {
   grid-area: main;
+  position: relative;
   min-width: 0;
   min-block-size: 0;
   overflow-y: auto;
@@ -577,6 +578,47 @@ pre {
   font-size: 14px;
   color: var(--soft);
   max-width: 68ch;
+}
+
+.workspace-checklist,
+.file-receipts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workspace-checklist li,
+.file-receipts li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  padding-block: 10px;
+}
+
+.workspace-checklist li + li,
+.file-receipts li + li {
+  border-top: 1px solid var(--line);
+}
+
+.workspace-checklist p,
+.receipt-status,
+.studio-chat-form p {
+  margin: 0;
+}
+
+.receipt-path {
+  min-width: 0;
+  flex: 1 1 250px;
+  overflow-wrap: anywhere;
+}
+
+.receipt-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
 }
 
 .field-label {
@@ -839,6 +881,16 @@ input[type="search"] {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.composer-controls label,
+#composerRootSelect {
+  min-width: 0;
+}
+
+.studio-chat-form .field-label,
+#composerClipboardFallback .field-label {
+  margin-bottom: 0;
 }
 
 /* Notices (flattened divider inside panel; zero nested card border) */

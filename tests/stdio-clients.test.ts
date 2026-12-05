@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createAccount, readAccountsFile, writeAccountsFile } from "../src/accounts.ts";
 import { defaultConfig } from "../src/config.ts";
 import { startGeminationHttpServer } from "../src/http-server.ts";
 import {
@@ -15,6 +17,7 @@ import {
 } from "../src/mcp-clients.ts";
 import { OAuthServer } from "../src/oauth.ts";
 import { ProcessManager } from "../src/process-manager.ts";
+import { ensureRotationCore } from "../src/rotation-client.ts";
 import { AuditLogger } from "../src/security.ts";
 
 const tempDirs: string[] = [];
@@ -336,6 +339,53 @@ describe("MCP stdio transport end-to-end", () => {
       await transport.close().catch(() => {});
     }
   });
+
+  test("a fresh named profile reads work recorded over MCP and handed off by the CLI", async () => {
+    const base = makeTempDir("gemination-stdio-handoff-");
+    createAccount(base, "work");
+    createAccount(base, "next");
+    writeAccountsFile(base, { ...readAccountsFile(base), active: "work", order: ["work", "next"] });
+    const cli = join(import.meta.dir, "../src/cli.ts");
+    const env = { GEMINATION_CONFIG_DIR: base, GEMINATION_ROTATION_CORE: ensureRotationCore() };
+    const workKey = "connector-release";
+    async function callWorkContext(profile: string, args: Record<string, unknown>) {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: ["--no-env-file", "run", cli, "stdio", "--profile", profile],
+        env,
+        stderr: "pipe",
+      });
+      const client = new Client({ name: "handoff-test", version: "1.0.0" });
+      try {
+        await client.connect(transport);
+        const result = CallToolResultSchema.parse(await client.callTool({
+          name: "work_context", arguments: { work_key: workKey, ...args },
+        }));
+        const content = result.content[0];
+        if (result.isError || content?.type !== "text") throw new Error(JSON.stringify(result));
+        return JSON.parse(content.text);
+      } finally {
+        await client.close();
+        await transport.close();
+      }
+    }
+
+    await callWorkContext("work", {
+      action: "record", account: "work", progress_summary: "reviewed the connector", open_files: ["src/cli.ts"], thread_id: "review-7",
+    });
+    const handoff = Bun.spawnSync([
+      process.execPath, "--no-env-file", "run", cli, "profiles", "failure", "work",
+      "--signal", "quota_exceeded", "--work-key", workKey,
+    ], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe", timeout: 5_000 });
+    expect(handoff.exitCode).toBe(0);
+
+    expect(await callWorkContext("next", { action: "get" })).toMatchObject({
+      context: {
+        workKey, lastProgressSummary: "reviewed the connector", openFiles: ["src/cli.ts"], threadId: "review-7", lastAccount: "next",
+        handoffs: [{ from: "work", to: "next", at: expect.any(Number), note: "실패 신호 quota_exceeded" }],
+      },
+    });
+  }, 15_000);
 });
 
 describe("Studio context-pack & local client HTTP endpoints", () => {

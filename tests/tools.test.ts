@@ -1,10 +1,26 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { defaultConfig } from "../src/config.ts";
+import { readRecentFileReceipts, withFileReceiptWriter } from "../src/file-receipts.ts";
 import { ProcessManager } from "../src/process-manager.ts";
 import { AuditLogger } from "../src/security.ts";
 import { createGeminationMcpServer } from "../src/tools.ts";
@@ -14,7 +30,7 @@ let workspaceDir: string;
 let configDir: string;
 let processManager: ProcessManager;
 
-async function connectTestClient(overrides: Partial<GeminationConfig> = {}): Promise<{
+async function connectTestClient(overrides: Partial<GeminationConfig> = {}, clientConfigDir = configDir): Promise<{
   client: Client;
   close: () => Promise<void>;
 }> {
@@ -25,9 +41,9 @@ async function connectTestClient(overrides: Partial<GeminationConfig> = {}): Pro
   };
   const mcpServer = createGeminationMcpServer({
     config: cfg,
-    configDir,
+    configDir: clientConfigDir,
     defaultCwd: cfg.roots[0]!,
-    audit: new AuditLogger(configDir),
+    audit: new AuditLogger(clientConfigDir),
     processManager,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -44,6 +60,28 @@ async function connectTestClient(overrides: Partial<GeminationConfig> = {}): Pro
 function parseToolJson(result: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
   const content = (result.content as Array<{ type: string; text?: string }>) ?? [];
   return JSON.parse(content[0]?.text ?? "{}") as Record<string, unknown>;
+}
+
+function receiptOperationId(result: Record<string, unknown>): unknown {
+  const { receipt } = result;
+  return receipt && typeof receipt === "object" && "operationId" in receipt
+    ? receipt.operationId
+    : undefined;
+}
+
+function runFixtureGit(cwd: string, ...args: string[]): void {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith("GIT_")) delete env[key];
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = join(workspaceDir, "unused-config");
+  env.GIT_TEMPLATE_DIR = "";
+  const result = Bun.spawnSync([
+    "git", "-c", "user.name=Git Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgSign=false", ...args,
+  ], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 }
 
 beforeEach(() => {
@@ -120,6 +158,605 @@ describe("Gemination MCP tools", () => {
     } finally {
       await close();
     }
+  });
+
+  test("file receipt for an identical overwrite preserves the file's mtime", async () => {
+    const path = join(workspaceDir, "unchanged.txt");
+    const content = "unchanged\n";
+    writeFileSync(path, content);
+    utimesSync(path, 1_700_000_000, 1_700_000_000);
+    const mtime = statSync(path).mtimeMs;
+    const { client, close } = await connectTestClient();
+    try {
+      const result = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "unchanged.txt", content },
+      }));
+
+      expect(statSync(path).mtimeMs).toBe(mtime);
+      expect(result).toMatchObject({ bytesWritten: 0, receipt: { changed: false } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt skips a repeated append after reopening the tools", async () => {
+    const path = join(workspaceDir, "append.txt");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "append.txt", content: "next\n", append: true } };
+    const initial = await connectTestClient();
+    const originalReceiptId = await initial.client.callTool(append)
+      .then((result) => receiptOperationId(parseToolJson(result)))
+      .finally(initial.close);
+    const restarted = await connectTestClient();
+    try {
+      const result = parseToolJson(await restarted.client.callTool(append));
+
+      expect(readFileSync(path)).toEqual(Buffer.from("start\nnext\n"));
+      expect(originalReceiptId).toEqual(expect.any(String));
+      expect(result).toMatchObject({
+        bytesWritten: 0,
+        append: true,
+        receipt: { changed: false, duplicateOf: originalReceiptId },
+      });
+    } finally {
+      await restarted.close();
+    }
+  });
+
+  test("file receipt identifies a repeated empty append to an existing file", async () => {
+    const path = join(workspaceDir, "append.txt");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "append.txt", content: "", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      const first = parseToolJson(await client.callTool(append));
+      const originalReceiptId = receiptOperationId(first);
+
+      const result = parseToolJson(await client.callTool(append));
+
+      expect(originalReceiptId).toEqual(expect.any(String));
+      expect(result).toMatchObject({ receipt: { changed: false, duplicateOf: originalReceiptId } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt hashes the full bytes after a distinct second append", async () => {
+    const path = join(workspaceDir, "append.bin");
+    const prefix = Buffer.from([0xff, 0x00, 0xab]);
+    writeFileSync(path, prefix);
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool({ name: "write_file", arguments: { path: "append.bin", content: "first\n", append: true } });
+      const previousBytes = readFileSync(path);
+
+      const result = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "append.bin", content: "café\n", append: true },
+      }));
+
+      const finalBytes = readFileSync(path);
+      expect(finalBytes).toEqual(Buffer.concat([prefix, Buffer.from("first\ncafé\n")]));
+      expect(result).toMatchObject({
+        receipt: {
+          beforeSha256: createHash("sha256").update(previousBytes).digest("hex"),
+          afterSha256: createHash("sha256").update(finalBytes).digest("hex"),
+          bytes: finalBytes.length,
+          changed: true,
+        },
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt allows repeating an append after the file content changes", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      writeFileSync(path, "replaced\n");
+
+      const result = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("replaced\nentry\n");
+      expect(result).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt does not repeat an append whose final receipt was lost", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      const first = receiptOperationId(parseToolJson(await client.callTool(append)));
+      // Keep only the pending record, as if the process died before completing the receipt.
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+
+      const retry = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+      expect(first).toEqual(expect.any(String));
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+      // The retry completes the original operation instead of leaving it unfinished.
+      expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([
+        retry.receipt,
+        expect.objectContaining({ operationId: first, changed: true }),
+      ]);
+    } finally {
+      await close();
+    }
+  });
+
+  test.each(["completed", "unfinished"])("file receipt deduplicates a %s append retried through another profile", async (state) => {
+    const profileDir = join(configDir, "profiles", "second");
+    const origin = await connectTestClient();
+    const resumed = await connectTestClient({}, profileDir);
+    try {
+      const append = { name: "write_file", arguments: { path: "shared.txt", content: "entry\n", append: true } };
+      const first = parseToolJson(await origin.client.callTool(append));
+      if (state === "unfinished") {
+        const ledger = join(configDir, "file-receipts.jsonl");
+        writeFileSync(ledger, `${readFileSync(ledger, "utf8").split("\n")[0]}\n`);
+      }
+
+      const retry = parseToolJson(await resumed.client.callTool(append));
+
+      expect(readFileSync(join(workspaceDir, "shared.txt"), "utf8")).toBe("entry\n");
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: receiptOperationId(first) } });
+      expect(readRecentFileReceipts(configDir, 5)).toEqual([
+        expect.objectContaining({ operationId: receiptOperationId(first), changed: true, beforeSha256: null, bytes: 6 }),
+      ]);
+      expect<unknown>(readRecentFileReceipts(profileDir, 5)).toEqual([retry.receipt]);
+    } finally {
+      await Promise.all([origin.close(), resumed.close()]);
+    }
+  });
+
+  test("file receipt refuses a different profile's changes after an unfinished partial append", async () => {
+    const path = join(workspaceDir, "shared.txt");
+    const ledger = join(configDir, "file-receipts.jsonl");
+    const origin = await connectTestClient();
+    const resumed = await connectTestClient({}, join(configDir, "profiles", "second"));
+    try {
+      const append = { name: "write_file", arguments: { path: "shared.txt", content: "entry\n", append: true } };
+      writeFileSync(path, "start\n");
+      await origin.client.callTool(append);
+      writeFileSync(ledger, `${readFileSync(ledger, "utf8").split("\n")[0]}\n`);
+      writeFileSync(path, "start\nent");
+
+      const result = await resumed.client.callTool(append);
+
+      expect(result.isError).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe("start\nent");
+    } finally {
+      await Promise.all([origin.close(), resumed.close()]);
+    }
+  });
+
+  test("file receipt recovers a legacy named profile's pending append and keeps its Studio history", async () => {
+    const path = realpathSync(workspaceDir);
+    const target = join(path, "shared.txt");
+    const originDir = join(configDir, "profiles", "first");
+    const resumedDir = join(configDir, "profiles", "second");
+    const content = "saved entry\n";
+    const digest = createHash("sha256").update(content).digest("hex");
+    const originalId = "legacy-operation";
+    const legacy = {
+      operationId: originalId, tool: "write_file", path: target, beforeSha256: null,
+      afterSha256: digest, bytes: Buffer.byteLength(content), changed: true, at: "2026-01-01T00:00:00.000Z",
+      request: { kind: "append", contentSha256: digest }, pending: true,
+    };
+    mkdirSync(originDir, { recursive: true });
+    writeFileSync(join(originDir, "file-receipts.jsonl"), `${JSON.stringify(legacy)}\n`);
+    writeFileSync(target, content);
+    const resumed = await connectTestClient({}, resumedDir);
+    try {
+      const result = parseToolJson(await resumed.client.callTool({
+        name: "write_file", arguments: { path: "shared.txt", content, append: true },
+      }));
+
+      expect(readFileSync(target, "utf8")).toBe(content);
+      expect(result).toMatchObject({ receipt: { changed: false, duplicateOf: originalId } });
+      expect(readRecentFileReceipts(originDir, 5).map(({ operationId }) => operationId)).toEqual([originalId]);
+      expect<unknown>(readRecentFileReceipts(resumedDir, 5).map(({ operationId }) => operationId)).toEqual([receiptOperationId(result)]);
+      expect(readRecentFileReceipts(configDir, 5)).toEqual([]);
+    } finally {
+      await resumed.close();
+    }
+  });
+
+  test("file receipt records the pending operation before the file changes", () => {
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const path = join(workspaceDir, "log.txt");
+    const sha = createHash("sha256").update("A").digest("hex");
+    let ledgerAtMutation = "";
+    const receipt = withFileReceiptWriter(configDir, (record) => record({
+      tool: "write_file",
+      path,
+      beforeSha256: null,
+      afterSha256: sha,
+      bytes: 1,
+      changed: true,
+    }, { kind: "append", contentSha256: sha }, () => {
+      ledgerAtMutation = readFileSync(ledgerPath, "utf8");
+      writeFileSync(path, "A");
+    }));
+
+    const lines = ledgerAtMutation.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
+    expect(lines).toEqual([expect.objectContaining({ operationId: receipt.operationId, pending: true })]);
+  });
+
+  test("file receipt does not repeat an append whose final receipt was lost after ten minutes", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      const first = receiptOperationId(parseToolJson(await client.callTool(append)));
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+
+      setSystemTime(new Date("2026-01-01T00:11:00.000Z"));
+      const retry = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+    } finally {
+      setSystemTime();
+      await close();
+    }
+  });
+
+  test("file receipt runs the append retry window from the recovery of an unfinished append", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      const first = receiptOperationId(parseToolJson(await client.callTool(append)));
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+
+      setSystemTime(new Date("2026-01-01T01:00:00.000Z"));
+      const recovered = parseToolJson(await client.callTool(append));
+      setSystemTime(new Date("2026-01-01T01:09:00.000Z"));
+      const retry = parseToolJson(await client.callTool(append));
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+
+      setSystemTime(new Date("2026-01-01T01:10:01.000Z"));
+      const later = parseToolJson(await client.callTool(append));
+
+      expect(recovered).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+      expect(retry).toMatchObject({ receipt: { changed: false, duplicateOf: first } });
+      expect(later).toMatchObject({ receipt: { changed: true } });
+      expect(readFileSync(path, "utf8")).toBe("entry\nentry\n");
+    } finally {
+      setSystemTime();
+      await close();
+    }
+  });
+
+  test("file receipt refuses to change a file that an unfinished append left partway", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      // Keep only the pending record and half of the appended bytes, as if the process died mid-append.
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+      writeFileSync(path, "start\nent");
+
+      const retry = await client.callTool(append);
+      const edit = await client.callTool({ name: "edit_file", arguments: { path: "log.txt", target: "ent", replacement: "x" } });
+
+      expect(retry.isError).toBe(true);
+      expect(edit.isError).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe("start\nent");
+
+      await client.callTool({ name: "write_file", arguments: { path: "log.txt", content: "start\n" } });
+      const afterOverwrite = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("start\nentry\n");
+      expect(afterOverwrite).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt refuses to recreate a file removed after an unfinished append", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    writeFileSync(path, "start\n");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+      rmSync(path);
+
+      const retry = await client.callTool(append);
+
+      expect(retry.isError).toBe(true);
+      expect(existsSync(path)).toBe(false);
+
+      await client.callTool({ name: "write_file", arguments: { path: "log.txt", content: "start\n" } });
+      const afterOverwrite = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("start\nentry\n");
+      expect(afterOverwrite).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt retries an unfinished append to a new file that is still missing", async () => {
+    const path = join(workspaceDir, "log.txt");
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append);
+      // The pending record started from a missing file, and the file is missing again.
+      writeFileSync(ledgerPath, `${readFileSync(ledgerPath, "utf8").split("\n")[0]}\n`);
+      rmSync(path);
+
+      const retry = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(path, "utf8")).toBe("entry\n");
+      expect(retry).toMatchObject({ receipt: { beforeSha256: null, changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt allows an append that matches an older append after an overwrite", async () => {
+    const path = join(workspaceDir, "log.txt");
+    writeFileSync(path, "");
+    const append = (content: string) => ({ name: "write_file", arguments: { path: "log.txt", content, append: true } });
+    const { client, close } = await connectTestClient();
+    try {
+      await client.callTool(append("A"));
+      await client.callTool(append("B"));
+      await client.callTool({ name: "write_file", arguments: { path: "log.txt", content: "A" } });
+
+      const result = parseToolJson(await client.callTool(append("A")));
+
+      expect(readFileSync(path, "utf8")).toBe("AA");
+      expect(result).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt allows repeating an append after ten minutes", async () => {
+    const append = { name: "write_file", arguments: { path: "log.txt", content: "entry\n", append: true } };
+    const { client, close } = await connectTestClient();
+    try {
+      setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      await client.callTool(append);
+
+      setSystemTime(new Date("2026-01-01T00:10:01.000Z"));
+      const result = parseToolJson(await client.callTool(append));
+
+      expect(readFileSync(join(workspaceDir, "log.txt"), "utf8")).toBe("entry\nentry\n");
+      expect(result).toMatchObject({ receipt: { changed: true } });
+    } finally {
+      setSystemTime();
+      await close();
+    }
+  });
+
+  test.each([
+    ["the target disappears", "updated"],
+    ["the target remains", "original updated"],
+    ["the target appears twice", "original original"],
+  ])("file receipt suppresses a repeated edit when %s", async (_condition, replacement) => {
+    const path = join(workspaceDir, "edit.txt");
+    writeFileSync(path, "original\n");
+    const { client, close } = await connectTestClient();
+    try {
+      const edit = { name: "edit_file", arguments: { path: "edit.txt", target: "original", replacement } };
+      const first = await client.callTool(edit);
+      const originalReceiptId = receiptOperationId(parseToolJson(first));
+      const retry = await client.callTool(edit);
+
+      expect(retry.isError).not.toBe(true);
+      expect(readFileSync(path, "utf8")).toBe(`${replacement}\n`);
+      expect(originalReceiptId).toEqual(expect.any(String));
+      expect(parseToolJson(retry)).toMatchObject({
+        replacements: 0,
+        receipt: { changed: false, duplicateOf: originalReceiptId },
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt treats replaceAll as a distinct edit request", async () => {
+    const path = join(workspaceDir, "edit.txt");
+    writeFileSync(path, "original\n");
+    const { client, close } = await connectTestClient();
+    try {
+      const args = { path: "edit.txt", target: "original", replacement: "original original" };
+      await client.callTool({ name: "edit_file", arguments: args });
+
+      const result = parseToolJson(await client.callTool({
+        name: "edit_file", arguments: { ...args, replaceAll: true },
+      }));
+
+      expect(result).toMatchObject({ replacements: 2, receipt: { changed: true } });
+      expect(readFileSync(path, "utf8")).toBe("original original original original\n");
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt ledger returns the newest valid entries after a malformed partial row", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      const ledgerPath = join(configDir, "file-receipts.jsonl");
+      const first = parseToolJson(await client.callTool({ name: "write_file", arguments: { path: "first.txt", content: "first" } }));
+      const second = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "résumé.txt", content: "second", append: true },
+      }));
+      appendFileSync(ledgerPath, `${"!".repeat(70 * 1024)}\n{}\n{"operationId":`);
+
+      const third = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path: "third.txt", content: "third" },
+      }));
+
+      expect<unknown>(readRecentFileReceipts(configDir, 2)).toEqual([third.receipt, second.receipt]);
+      expect<unknown>(readRecentFileReceipts(configDir, 1, ({ path }) => path.endsWith("first.txt"))).toEqual([first.receipt]);
+      if (process.platform !== "win32") expect(statSync(ledgerPath).mode & 0o777).toBe(0o600);
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt ledger finds a selected receipt behind more than a mebibyte of other paths", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      const selected = parseToolJson(await client.callTool({ name: "write_file", arguments: { path: "kept.txt", content: "kept" } }));
+      const other = JSON.stringify({
+        operationId: "other-root-operation",
+        tool: "write_file",
+        path: join(configDir, "other-root", "file.txt"),
+        beforeSha256: null,
+        afterSha256: "0".repeat(64),
+        bytes: 1,
+        changed: true,
+        at: new Date().toISOString(),
+      });
+      appendFileSync(join(configDir, "file-receipts.jsonl"), `${other}\n`.repeat(Math.ceil((1024 * 1024) / other.length) + 1));
+
+      expect<unknown>(readRecentFileReceipts(configDir, 1, ({ path }) => path.endsWith("kept.txt"))).toEqual([selected.receipt]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt ID and changed flag appear in the masked audit summary", async () => {
+    const path = "Bearer fixture-audit-value.txt";
+    const { client, close } = await connectTestClient();
+    try {
+      const result = parseToolJson(await client.callTool({
+        name: "write_file",
+        arguments: { path, content: "content\n" },
+      }));
+
+      const operationId = receiptOperationId(result);
+      expect(operationId).toEqual(expect.any(String));
+      const [event] = new AuditLogger(configDir).readRecent(1);
+      expect(event?.summary).toContain(`receipt=${String(operationId).slice(0, 8)} changed=true`);
+      expect(event?.summary).not.toContain("fixture-audit-value");
+    } finally {
+      await close();
+    }
+  });
+
+  test("file receipt failure leaves the target untouched when the ledger cannot be opened", async () => {
+    const path = join(workspaceDir, "create.txt");
+    mkdirSync(join(configDir, "file-receipts.jsonl"));
+    const { client, close } = await connectTestClient();
+    try {
+      const result = await client.callTool({
+        name: "write_file",
+        arguments: { path: "create.txt", content: "first append", append: true },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("file receipt ledger read refuses a FIFO without waiting for a writer", () => {
+    const ledgerPath = join(configDir, "file-receipts.jsonl");
+    expect(Bun.spawnSync(["mkfifo", ledgerPath]).exitCode).toBe(0);
+    // A blocking open would hang this process, so read in a child with a deadline.
+    const script = `import { readRecentFileReceipts } from ${JSON.stringify(join(import.meta.dir, "../src/file-receipts.ts"))};
+try { readRecentFileReceipts(process.env.TEST_CONFIG_DIR, 20); console.log("read"); } catch (error) { console.log(error.message); }`;
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+      env: { ...process.env, TEST_CONFIG_DIR: configDir },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 4_000,
+    });
+
+    expect(result.stdout.toString().trim()).toBe("The file receipt ledger is not a regular file");
+  });
+
+  test.skipIf(process.platform === "win32")("file receipt lock refuses a FIFO without waiting for a writer", () => {
+    expect(Bun.spawnSync(["mkfifo", join(configDir, "file-receipts.jsonl.lock")]).exitCode).toBe(0);
+    // A blocking open would hang this process, so record in a child with a deadline.
+    const script = `import { withFileReceiptWriter } from ${JSON.stringify(join(import.meta.dir, "../src/file-receipts.ts"))};
+try { withFileReceiptWriter(process.env.TEST_CONFIG_DIR, () => undefined); console.log("locked"); } catch (error) { console.log(error.message); }`;
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+      env: { ...process.env, TEST_CONFIG_DIR: configDir },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 4_000,
+    });
+
+    expect(result.stdout.toString().trim()).toBe("The file receipt lock is not a regular file");
+  });
+
+  test("file receipt makes a second profile's write to the same file wait for the first", () => {
+    const path = join(workspaceDir, "log.txt");
+    const profileDir = join(configDir, "profiles", "second");
+    // The child is stopped at the deadline if it waits for the first write, as it should.
+    const script = `import { appendFileSync } from "node:fs";
+import { withFileReceiptWriter } from ${JSON.stringify(join(import.meta.dir, "../src/file-receipts.ts"))};
+withFileReceiptWriter(process.env.TEST_CONFIG_DIR, (record) => record({
+  tool: "write_file", path: process.env.TEST_PATH, beforeSha256: null, afterSha256: "0".repeat(64), bytes: 1, changed: true,
+}, undefined, () => appendFileSync(process.env.TEST_PATH, "B")));
+console.log("written");`;
+    let child = "";
+    const receipt = withFileReceiptWriter(configDir, (record) => record({
+      tool: "write_file",
+      path,
+      beforeSha256: null,
+      afterSha256: createHash("sha256").update("A").digest("hex"),
+      bytes: 1,
+      changed: true,
+    }, undefined, () => {
+      appendFileSync(path, "A");
+      child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+        env: { ...process.env, TEST_CONFIG_DIR: profileDir, TEST_PATH: path },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 1_500,
+      }).stdout.toString();
+    }));
+
+    expect(child).not.toContain("written");
+    expect(readFileSync(path, "utf8")).toBe("A");
+    expect(receipt.afterSha256).toBe(createHash("sha256").update("A").digest("hex"));
+  });
+
+  test("file receipt is not recorded when the file holds other bytes after the write", () => {
+    const path = join(workspaceDir, "log.txt");
+    expect(() => withFileReceiptWriter(configDir, (record) => record({
+      tool: "write_file",
+      path,
+      beforeSha256: null,
+      afterSha256: createHash("sha256").update("A").digest("hex"),
+      bytes: 1,
+      changed: true,
+    }, undefined, () => writeFileSync(path, "AB")))).toThrow(/changed while this write was in progress/);
+
+    expect(readRecentFileReceipts(configDir, 5)).toEqual([]);
   });
 
   test("run_command, background process lifecycle, and git_inspect", async () => {
@@ -225,6 +862,385 @@ describe("Gemination MCP tools", () => {
     }
   });
 
+  test("a running MCP client keeps folder approvals pinned after a directory is replaced", async () => {
+    const base = realpathSync(workspaceDir);
+    const pinned = join(base, "approved");
+    const unchanged = join(base, "other approved");
+    const replacement = join(base, "replacement");
+    for (const directory of [pinned, unchanged, replacement]) {
+      mkdirSync(directory);
+      writeFileSync(join(directory, "sample.txt"), directory === unchanged ? "unchanged folder\n" : "fixture text\n");
+    }
+    const { client, close } = await connectTestClient({ roots: [pinned, unchanged] });
+    try {
+      const read = (path: string) => client.callTool({ name: "read_file", arguments: { path } });
+      expect((await read("sample.txt")).isError).not.toBe(true);
+
+      renameSync(pinned, join(base, "original"));
+      symlinkSync(replacement, pinned, process.platform === "win32" ? "junction" : "dir");
+      expect((await read("sample.txt")).isError).toBe(true);
+      const write = await client.callTool({
+        name: "write_file",
+        arguments: { path: "new.txt", content: "temporary test fixture\n" },
+      });
+      expect(write.isError).toBe(true);
+      expect(existsSync(join(replacement, "new.txt"))).toBe(false);
+      expect(parseToolJson(await read(join(unchanged, "sample.txt"))).content).toContain("unchanged folder");
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect declines an enclosing repository outside the approved folder", async () => {
+    const repo = realpathSync(workspaceDir);
+    const approved = join(repo, "approved folder");
+    mkdirSync(approved);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sibling.txt"), "original sibling fixture\n");
+    runFixtureGit(repo, "add", "sibling.txt");
+    runFixtureGit(repo, "commit", "-qm", "fixture commit");
+    writeFileSync(join(repo, "sibling.txt"), "updated sibling fixture\n");
+
+    const { client, close } = await connectTestClient({ roots: [approved], allowShell: false, allowWrite: false });
+    try {
+      for (const action of ["status", "diff", "log", "branch"]) {
+        const inspected = await client.callTool({ name: "git_inspect", arguments: { action } });
+        expect(inspected.isError).toBe(true);
+        expect(JSON.stringify(inspected.content)).not.toContain("sibling fixture");
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect requires separately located Git metadata to be approved", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "worktree");
+    const metadata = join(base, "git metadata");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main", `--separate-git-dir=${metadata}`);
+    writeFileSync(join(repo, "sample.txt"), "initial fixture\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "separate metadata fixture");
+
+    const limited = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await limited.client.callTool({ name: "git_inspect", arguments: { action: "log" } })).isError).toBe(true);
+    } finally {
+      await limited.close();
+    }
+
+    const approved = await connectTestClient({ roots: [repo, metadata], allowShell: false });
+    try {
+      const result = await approved.client.callTool({ name: "git_inspect", arguments: { action: "log" } });
+      expect(parseToolJson(result)).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("separate metadata fixture") });
+    } finally {
+      await approved.close();
+    }
+  });
+
+  // File symbolic links need a privilege that Windows runners do not grant by default.
+  test.skipIf(process.platform === "win32")("git_inspect declines an index linked outside the approved folder", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "linked index checkout");
+    const external = join(base, "unapproved index repository");
+    mkdirSync(repo);
+    mkdirSync(external);
+    runFixtureGit(external, "init", "-q", "-b", "main");
+    writeFileSync(join(external, "external-only-name.txt"), "external\n");
+    runFixtureGit(external, "add", "external-only-name.txt");
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "approved fixture");
+    rmSync(join(repo, ".git", "index"));
+    symlinkSync(join(external, ".git", "index"), join(repo, ".git", "index"), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      const inspected = await client.callTool({ name: "git_inspect", arguments: { action: "status" } });
+      expect(inspected.isError).toBe(true);
+      expect(JSON.stringify(inspected.content)).not.toContain("external-only-name");
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect does not run filter commands defined in repository config", async () => {
+    const repo = realpathSync(workspaceDir);
+    const markers = mkdtempSync(join(tmpdir(), "gemination-filter-marker-"));
+    // Git runs filters through its POSIX shell, which takes forward slashes on Windows too.
+    const marker = join(markers, "ran").replaceAll("\\", "/");
+    try {
+      runFixtureGit(repo, "init", "-q", "-b", "main");
+      // The second driver's name holds a Unicode line separator, which a `.` pattern skips.
+      writeFileSync(join(repo, ".gitattributes"), "sample.txt filter=fixture\nother.txt filter=line\u2028separated\n");
+      writeFileSync(join(repo, "sample.txt"), "before\n");
+      writeFileSync(join(repo, "other.txt"), "other before\n");
+      runFixtureGit(repo, "add", ".gitattributes", "sample.txt", "other.txt");
+      runFixtureGit(repo, "commit", "-qm", "filter fixture");
+      runFixtureGit(repo, "config", "filter.fixture.clean", `sh -c 'echo clean >> "${marker}"; cat'`);
+      runFixtureGit(repo, "config", "filter.fixture.process", `sh -c 'echo process >> "${marker}"; exit 1'`);
+      runFixtureGit(repo, "config", "filter.line\u2028separated.clean", `sh -c 'echo separated >> "${marker}"; cat'`);
+      writeFileSync(join(repo, "sample.txt"), "after change\n");
+      writeFileSync(join(repo, "other.txt"), "other after change\n");
+
+      const { client, close } = await connectTestClient({ roots: [repo], allowShell: false, allowWrite: false });
+      try {
+        const inspect = async (action: string) =>
+          parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action } }));
+        expect(await inspect("status")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("sample.txt") });
+        expect(await inspect("diff")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("+after change") });
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await close();
+      }
+    } finally {
+      rmSync(markers, { recursive: true, force: true });
+    }
+  });
+
+  // Byte-level config and symbolic links are POSIX fixtures; Windows runners lack file symlinks.
+  test.skipIf(process.platform === "win32")("git_inspect declines a repository filter whose name it cannot decode", async () => {
+    const repo = realpathSync(workspaceDir);
+    const markers = mkdtempSync(join(tmpdir(), "gemination-filter-marker-"));
+    const marker = join(markers, "ran");
+    const undecodable = Buffer.from([0xff]);
+    try {
+      runFixtureGit(repo, "init", "-q", "-b", "main");
+      writeFileSync(join(repo, ".gitattributes"), Buffer.concat([Buffer.from("* filter="), undecodable, Buffer.from("\n")]));
+      writeFileSync(join(repo, "sample.txt"), "before\n");
+      runFixtureGit(repo, "add", ".gitattributes", "sample.txt");
+      runFixtureGit(repo, "commit", "-qm", "undecodable filter fixture");
+      appendFileSync(join(repo, ".git", "config"), Buffer.concat([
+        Buffer.from('[filter "'), undecodable, Buffer.from(`"]\n\tclean = sh -c 'echo clean >> "${marker}"; cat'\n`),
+      ]));
+      writeFileSync(join(repo, "sample.txt"), "after change\n");
+
+      const { client, close } = await connectTestClient({ roots: [repo], allowShell: false, allowWrite: false });
+      try {
+        for (const action of ["status", "diff"]) {
+          expect((await client.callTool({ name: "git_inspect", arguments: { action } })).isError).toBe(true);
+        }
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await close();
+      }
+    } finally {
+      rmSync(markers, { recursive: true, force: true });
+    }
+  });
+
+  // Git reads a split index's entries from the shared index file it names. A case-folding
+  // volume opens that name under another case or spelled with `ſ`; elsewhere Git cannot open it.
+  test.skipIf(process.platform === "win32").each(["sharedindex.", "SharedIndex.", "ſharedIndex."])("git_inspect declines a split index whose shared index links outside the repository (%s)", async (prefix) => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "split index checkout");
+    const outside = join(base, "unapproved shared index");
+    mkdirSync(repo);
+    mkdirSync(outside);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "split index fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    const [shared, ...others] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
+    expect({ shared: shared?.length, others }).toEqual({ shared: "sharedindex.".length + 40, others: [] });
+    renameSync(join(repo, ".git", shared!), join(outside, "shared"));
+    symlinkSync(join(outside, "shared"), join(repo, ".git", prefix + shared!.slice("sharedindex.".length)), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  // Git follows the shared index while it reads the index, so a linked one must be refused
+  // before any Git command runs: a Git process that opened the FIFO behind this link would
+  // wait for a writer that never comes.
+  test.skipIf(process.platform === "win32")("git_inspect refuses a linked shared index before any Git command opens it", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "fifo shared index checkout");
+    const fifo = join(base, "outside fifo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "fifo fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    const [shared, ...others] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
+    expect({ shared: shared?.length, others }).toEqual({ shared: "sharedindex.".length + 40, others: [] });
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    rmSync(join(repo, ".git", shared!));
+    symlinkSync(fifo, join(repo, ".git", shared!), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  // Other volumes also fold dotless `ı`, drop zero-width characters, apply compatibility
+  // forms or ignore trailing dots, and would open such a name as the shared index. Each is
+  // refused before Git runs.
+  test.skipIf(process.platform === "win32").each([
+    ["sharedındex.", ""], ["shared\u200Bindex.", ""], ["\uFF33haredIndex.", ""], ["sharedindex.", "."],
+  ])("git_inspect declines a split index beside a link a case-folding volume could open as its shared index (%s…%s)", async (prefix, suffix) => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "folded name checkout");
+    const outside = join(base, "unapproved file");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "folded name fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    const [shared] = readdirSync(join(repo, ".git")).filter((name) => name.startsWith("sharedindex."));
+    writeFileSync(outside, "outside\n");
+    symlinkSync(outside, join(repo, ".git", prefix + shared!.slice("sharedindex.".length) + suffix), "file");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  // Entries that only share the prefix, such as a backup folder, are not shared indexes.
+  test("git_inspect reads a split index beside an unrelated sharedindex.backups folder", async () => {
+    const repo = join(realpathSync(workspaceDir), "backup folder checkout");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "backup folder fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    mkdirSync(join(repo, ".git", "sharedindex.backups"));
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect(parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "status" } }))).toMatchObject({ exitCode: 0 });
+    } finally {
+      await close();
+    }
+  });
+
+  // Only the shared index Git names is checked, and a regular one is read. A name whose
+  // compatibility form holds a path separator is never turned into a path.
+  test("git_inspect reads a split index beside an unreferenced file named like a shared index with a fullwidth solidus", async () => {
+    const repo = join(realpathSync(workspaceDir), "fullwidth name checkout");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "fullwidth fixture");
+    runFixtureGit(repo, "update-index", "--split-index");
+    writeFileSync(join(repo, ".git", "sharedindex.\uFF0F.."), "unrelated\n");
+
+    const { client, close } = await connectTestClient({ roots: [repo], allowShell: false });
+    try {
+      expect(parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "status" } }))).toMatchObject({ exitCode: 0 });
+    } finally {
+      await close();
+    }
+  });
+
+  // A linked worktree keeps its split index's shared file in its own Git directory.
+  test("git_inspect reads a split index in a linked worktree", async () => {
+    const base = realpathSync(workspaceDir);
+    const repo = join(base, "main checkout");
+    const linked = join(base, "linked checkout");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "sample.txt"), "approved\n");
+    runFixtureGit(repo, "add", "sample.txt");
+    runFixtureGit(repo, "commit", "-qm", "worktree fixture");
+    runFixtureGit(repo, "worktree", "add", "-q", "-b", "linked", linked);
+    runFixtureGit(linked, "update-index", "--split-index");
+    writeFileSync(join(linked, "sample.txt"), "linked change\n");
+
+    const { client, close } = await connectTestClient({ roots: [base], allowShell: false });
+    try {
+      expect(parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "status", path: linked } })))
+        .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("sample.txt") });
+    } finally {
+      await close();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("git_inspect declines ambiguous newline-delimited repository paths", async () => {
+    // Discovery reports paths relative to the folder, so the newline must be in a reported path.
+    const repo = join(realpathSync(workspaceDir), "newline metadata checkout");
+    const metadata = join(realpathSync(workspaceDir), "a\nfolder");
+    mkdirSync(repo);
+    mkdirSync(metadata);
+    runFixtureGit(repo, "init", "-q", "-b", "main", `--separate-git-dir=${join(metadata, "store")}`);
+
+    const { client, close } = await connectTestClient({ roots: [repo, metadata], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "git_inspect", arguments: { action: "status" } })).isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("git_inspect reports approved status, staged and unstaged diffs, history and branches", async () => {
+    const approvedParent = join(realpathSync(workspaceDir), "approved parent");
+    const repo = join(approvedParent, "repo with spaces");
+    const nested = join(repo, "nested");
+    const protectedDir = join(repo, "private state");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(protectedDir);
+    const tracked = join(nested, "sample.txt");
+    const protectedFile = join(protectedDir, "snapshot.txt");
+    const linked = join(realpathSync(workspaceDir), "separate checkout");
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(tracked, "public before\n");
+    writeFileSync(protectedFile, "private before\n");
+    runFixtureGit(repo, "add", "--", "nested/sample.txt", "private state/snapshot.txt");
+    runFixtureGit(repo, "commit", "-qm", "initial fixture content");
+    runFixtureGit(repo, "worktree", "add", "-qb", "topic", linked);
+    writeFileSync(tracked, "public staged\n");
+    writeFileSync(protectedFile, "private staged\n");
+    runFixtureGit(repo, "add", "--", "nested/sample.txt", "private state/snapshot.txt");
+    writeFileSync(tracked, "public unstaged\n");
+    writeFileSync(protectedFile, "private unstaged\n");
+
+    const { client, close } = await connectTestClient({ roots: [approvedParent], allowShell: false, allowWrite: false }, protectedDir);
+    try {
+      const inspect = async (action: string, staged = false) => parseToolJson(await client.callTool({
+        name: "git_inspect", arguments: { action, staged, path: nested },
+      }));
+      const status = await inspect("status");
+      expect(status.exitCode).toBe(0);
+      expect(status.stdout).toContain("sample.txt");
+      expect(status.stdout).not.toContain("private state");
+
+      for (const [staged, expected] of [[false, "public unstaged"], [true, "public staged"]] as const) {
+        const diff = await inspect("diff", staged);
+        expect(diff.exitCode).toBe(0);
+        expect(diff.stdout).toContain(`+${expected}`);
+        expect(diff.stdout).not.toContain("private state");
+        expect(diff.stdout).not.toContain("private staged");
+        expect(diff.stdout).not.toContain("private unstaged");
+      }
+
+      expect((await inspect("log")).stdout).toContain("initial fixture content");
+      const branches = await inspect("branch");
+      expect(branches.exitCode).toBe(0);
+      expect(branches.stdout).toContain("main");
+      expect(branches.stdout).toContain("topic");
+      expect(branches.stdout).not.toContain("separate checkout");
+    } finally {
+      await close();
+    }
+  });
+
   test("enforces read-only and no-shell policies", async () => {
     const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
     try {
@@ -291,6 +1307,49 @@ describe("Gemination MCP tools", () => {
         arguments: { path: ".git/hooks./pre-commit", content: "#!/bin/sh\necho pwn\n" },
       });
       expect(gitTrailingDotWrite.isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("blocks planted Git redirects and bare repository layouts when --no-shell", async () => {
+    const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
+    const refused = async (path: string) =>
+      (await client.callTool({ name: "write_file", arguments: { path, content: "fixture\n" } })).isError === true;
+    try {
+      // Write order matters: a layout is refused at the write that would make Git accept it.
+      expect({
+        commondir: await refused(".git/commondir"),
+        infoAttributes: await refused(".git/info/attributes"),
+        gitfile: await refused("nested checkout/.git"),
+        bareObjects: await refused("planted/objects/info/packs"),
+        bareRefs: await refused("planted/refs/heads/main"),
+        bareHead: await refused("planted/HEAD"),
+        bareConfigWithoutHead: await refused("planted/config"),
+        redirectFirst: await refused("redirected/commondir"),
+        redirectHead: await refused("redirected/HEAD"),
+        ordinaryConfig: await refused("notes/config"),
+        streamObjects: await refused("streamed/objects/info/packs"),
+        streamRefs: await refused("streamed/refs/heads/main"),
+        streamHead: await refused("streamed/HEAD::$DATA"),
+        caseObjects: await refused("cased/objects/info/packs"),
+        caseRefs: await refused("cased/refs/heads/main"),
+        caseHead: await refused("cased/head"),
+        objectsFile: await refused("plain/objects"),
+        refsFile: await refused("plain/refs"),
+        headBesideFiles: await refused("plain/HEAD"),
+        // A backslash is a name character on POSIX and a separator on Windows; either way the
+        // write creates `objects` in a folder that already holds HEAD and refs.
+        backslashRefs: await refused("backslashed/refs/heads/main"),
+        backslashHead: await refused("backslashed/HEAD"),
+        backslashObjects: await refused("backslashed/objects/a\\b"),
+      }).toEqual({
+        commondir: true, infoAttributes: true, gitfile: true, bareObjects: false, bareRefs: false, bareHead: true,
+        bareConfigWithoutHead: false, redirectFirst: false, redirectHead: true, ordinaryConfig: false,
+        streamObjects: false, streamRefs: false, streamHead: true, caseObjects: false, caseRefs: false, caseHead: true,
+        objectsFile: false, refsFile: false, headBesideFiles: true,
+        backslashRefs: false, backslashHead: false, backslashObjects: true,
+      });
     } finally {
       await close();
     }

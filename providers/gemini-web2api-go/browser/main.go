@@ -1,0 +1,73 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func main() {
+	port := flag.Int("port", 8083, "loopback HTTP port")
+	flag.Parse()
+	if flag.NArg() != 0 || *port < 1 || *port > 65535 {
+		fmt.Fprintln(os.Stderr, "Usage: browser-gateway [--port <1-65535>]")
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, *port); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, port int) error {
+	key := strings.TrimSpace(os.Getenv("API_KEY"))
+	if key == "" {
+		return errors.New("API_KEY is required")
+	}
+	driver, err := driverFromEnv()
+	if err != nil {
+		return fmt.Errorf("configure browser driver: %w", err)
+	}
+	settings, err := gatewaySettingsFromEnv()
+	if err != nil {
+		return err
+	}
+	// A request may wait for the error-reply retry delay or the minimum send
+	// interval before its browser session, never longer than the larger one.
+	server := &http.Server{
+		Addr:              net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		Handler:           newGateway(key, driver, settings, time.Now).handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second + max(settings.traffic.retryDelay, settings.traffic.minInterval),
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.ListenAndServe() }()
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("serve browser gateway: %w", err)
+		}
+	case <-ctx.Done():
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+		defer cancel()
+		if err := server.Shutdown(drain); err != nil {
+			return fmt.Errorf("shut down browser gateway: %w", err)
+		}
+	}
+	return nil
+}

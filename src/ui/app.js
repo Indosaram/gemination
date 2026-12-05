@@ -20,6 +20,12 @@
   let tunnelRadioInitialized = false;
   let toastTimer = null;
   let consecutiveFailures = 0;
+  let statusRequestId = 0;
+  let lastAppliedStatusRequest = 0;
+  let renderedStudioProfile = null;
+  let renderedChatUrl = "";
+  let studioBusy = false;
+  let lastFileReceiptsKey = "";
   let lastRootsKey = "";
   let lastClientsKey = "";
   let lastEventsKey = "";
@@ -37,6 +43,9 @@
   const drawerBackdropEl = document.getElementById("drawerBackdrop");
   const toastEl = document.getElementById("toast");
   const mobileMedia = window.matchMedia("(max-width: 900px)");
+  const composerRootSelect = document.getElementById("composerRootSelect");
+  const studioChatInput = document.getElementById("studioChatUrl");
+  const composerCopiedPrompt = document.getElementById("composerCopiedPrompt");
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -198,8 +207,12 @@
       tdTool.textContent = entry.tool;
 
       const tdOk = document.createElement("td");
-      tdOk.className = entry.ok ? "cell-ok" : "cell-err";
-      tdOk.textContent = entry.ok ? "OK" : "ERR";
+      if (entry.ok && (entry.tool === "write_file" || entry.tool === "edit_file")) {
+        tdOk.textContent = "영수증 확인";
+      } else {
+        tdOk.className = entry.ok ? "cell-ok" : "cell-err";
+        tdOk.textContent = entry.ok ? "OK" : "ERR";
+      }
 
       const tdDur = document.createElement("td");
       tdDur.textContent = `${entry.durationMs}ms`;
@@ -241,6 +254,180 @@
     }
   }
 
+  function describeOAuthConnection(data) {
+    const summary = data?.oauthSummary;
+    switch (summary?.connectionState) {
+      case "connected": {
+        const { at, clientName } = summary.lastSuccessfulMcpRequest;
+        return ["연결됨", `마지막 도구 호출 ${new Date(at).toLocaleString("ko-KR")} · ${clientName}`, "is-ok"];
+      }
+      case "token_issued":
+        return ["토큰 발급됨·도구 호출 대기", "Gemini에 허용한 폴더의 파일 목록을 요청하세요.", "is-warn"];
+      case "approval_pending":
+        if (summary.pendingTokenExchange) {
+          return ["승인 완료·토큰 발급 대기", "Gemini에서 연결 절차를 마치세요.", "is-warn"];
+        }
+        return [
+          data.latestPin ? "승인 대기 (PIN 발급됨)" : "승인 대기",
+          "Gemini에서 커넥터를 연결하고 승인 화면에 PIN을 입력하세요.",
+          "is-warn",
+        ];
+      case "denied":
+        return ["승인 거절됨", "연결하려면 Gemini에서 다시 승인을 요청하세요.", "is-err"];
+      case "cancelled":
+        return ["승인 취소됨", "승인 요청 시간이 지났습니다. Gemini에서 다시 연결하세요.", "is-warn"];
+      case "disconnected":
+        return ["미연결", "연결 안내에서 Gemini 커넥터를 등록하세요.", ""];
+      default:
+        return ["상태 확인 불가", "Studio 서버에 다시 연결되면 상태를 확인할 수 있습니다.", "is-warn"];
+    }
+  }
+
+  function renderOAuthConnection(data) {
+    const [label, detail, tone] = describeOAuthConnection(data);
+    document.getElementById("readyOAuthText").textContent = label;
+    document.getElementById("readyOAuthSub").textContent = detail;
+    const pill = document.getElementById("connOAuthState");
+    pill.className = tone ? `status-pill ${tone}` : "status-pill";
+    pill.textContent = label;
+    document.getElementById("connOAuthDetail").textContent = detail;
+    setChecklistStatus("Connector", label, detail, tone);
+  }
+
+  function setChecklistStatus(item, label, detail, tone = "") {
+    const pill = document.getElementById(`checklist${item}Status`);
+    pill.className = tone ? `status-pill ${tone}` : "status-pill";
+    pill.textContent = label;
+    document.getElementById(`checklist${item}Detail`).textContent = detail;
+  }
+
+  function syncStudioControls() {
+    const disabled = studioBusy || consecutiveFailures > 0 || !state?.studioState;
+    const newChatButton = document.getElementById("btnLaunchNewChat");
+    const forgetChatButton = document.getElementById("btnForgetChat");
+    newChatButton.hidden = !renderedChatUrl;
+    forgetChatButton.hidden = !renderedChatUrl;
+    composerRootSelect.disabled = disabled || !composerRootSelect.value;
+    document.getElementById("btnLaunchTask").disabled = composerRootSelect.disabled;
+    newChatButton.disabled = composerRootSelect.disabled;
+    studioChatInput.disabled = disabled;
+    const draft = studioChatInput.value.trim();
+    document.getElementById("btnSaveChat").disabled = disabled || !draft || draft === renderedChatUrl;
+    forgetChatButton.disabled = disabled;
+    document.getElementById("btnChecklistChat").disabled = disabled;
+  }
+
+  function setComposerLaunchStatus(message) {
+    const status = document.getElementById("composerLaunchStatus");
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  function showClipboardFallback(prompt) {
+    composerCopiedPrompt.value = prompt;
+    document.getElementById("composerClipboardFallback").hidden = !prompt;
+  }
+
+  function renderStudio(data) {
+    if (!data) {
+      for (const item of ["Root", "Write", "Chat"]) setChecklistStatus(item, "확인 불가", "", "is-warn");
+      syncStudioControls();
+      return;
+    }
+    const prefs = data.studioState;
+    const profile = prefs?.profile ?? null;
+    const profileChanged = profile !== renderedStudioProfile;
+    const chatUrl = prefs?.geminiChatUrl || "";
+    if (profileChanged) {
+      setComposerLaunchStatus("");
+      showClipboardFallback("");
+    }
+    if (profileChanged || studioChatInput.value === renderedChatUrl) studioChatInput.value = chatUrl;
+    renderedStudioProfile = profile;
+    renderedChatUrl = chatUrl;
+
+    const roots = data.studioRoots;
+    const previousRoot = composerRootSelect.value;
+    if (Array.from(composerRootSelect.options, (option) => option.value).join("\0") !== roots.join("\0")) {
+      composerRootSelect.replaceChildren(...roots.map((root) => {
+        const opt = new Option(formatRootOptionLabel(root), root);
+        opt.title = root;
+        return opt;
+      }));
+    }
+    const changingRoot = studioBusy && !profileChanged && roots.includes(previousRoot);
+    composerRootSelect.value = changingRoot ? previousRoot : (prefs?.lastRoot || roots[0] || "");
+    document.getElementById("composerContextBadge").textContent = profile
+      ? `Gemini 프로필 ${profile} · 허용 폴더 ${roots.length}개`
+      : "Studio 설정을 읽지 못했습니다.";
+
+    if (!studioBusy) {
+      document.querySelector("#btnLaunchTask span").textContent = chatUrl
+        ? "복사하고 저장된 채팅 열기"
+        : "복사하고 Gemini 열기";
+    }
+    document.getElementById("btnSaveChat").textContent = chatUrl ? "주소 바꾸기" : "주소 저장";
+    setChecklistStatus("Root", ...(roots.length
+      ? ["허용됨", formatRootOptionLabel(composerRootSelect.value), "is-ok"]
+      : ["폴더 필요", "Gemini가 접근할 작업 폴더를 추가하세요.", "is-warn"]));
+    setChecklistStatus("Write", ...(data.config.allowWrite
+      ? ["허용됨", "지정한 작업 폴더의 파일을 쓰고 수정할 수 있습니다.", "is-ok"]
+      : ["읽기 전용", "파일 쓰기나 수정이 필요한 경우에만 권한을 켜세요."]));
+    if (!prefs) setChecklistStatus("Chat", "확인 불가", "Studio 설정을 읽지 못했습니다.", "is-warn");
+    else if (chatUrl) setChecklistStatus("Chat", "저장됨", `${profile} 프로필에서 이 채팅을 다시 열 수 있습니다.`, "is-ok");
+    else setChecklistStatus("Chat", "선택 사항", "이어갈 채팅이 있으면 Gemini 주소를 저장하세요.");
+    syncStudioControls();
+  }
+
+  function formatReceiptTime(at) {
+    const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60_000));
+    if (minutes < 1) return "방금";
+    if (minutes < 60) return `${minutes}분 전`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)}시간 전`;
+    return `${Math.floor(minutes / 1440)}일 전`;
+  }
+
+  function renderFileReceipts(receipts) {
+    const list = document.getElementById("fileReceiptsList");
+    const key = JSON.stringify(receipts);
+    if (key !== lastFileReceiptsKey) {
+      lastFileReceiptsKey = key;
+      const status = document.getElementById("fileReceiptsStatus");
+      const hasReceipts = Boolean(receipts?.length);
+      status.hidden = hasReceipts;
+      status.textContent = receipts ? "현재 작업 폴더에 파일 쓰기·수정 영수증이 없습니다." : "파일 작업 영수증을 확인할 수 없습니다.";
+      list.hidden = !hasReceipts;
+      list.replaceChildren();
+      for (const receipt of receipts || []) {
+        const row = document.createElement("li");
+        const path = document.createElement("code");
+        path.className = "receipt-path";
+        path.textContent = receipt.path;
+
+        const details = document.createElement("div");
+        details.className = "receipt-details";
+        const tool = document.createElement("span");
+        tool.className = "muted-meta";
+        tool.textContent = receipt.tool === "write_file" ? "파일 쓰기" : "파일 수정";
+        const outcome = document.createElement("span");
+        outcome.className = receipt.changed && !receipt.duplicateOf ? "status-pill is-ok" : "status-pill";
+        outcome.textContent = receipt.duplicateOf ? "중복 요청" : receipt.changed ? "변경됨" : "변경 없음";
+        const sha = document.createElement("code");
+        sha.className = "muted-meta";
+        sha.textContent = `SHA-256 ${receipt.afterSha256.slice(0, 12)}`;
+        sha.title = receipt.afterSha256;
+        const time = document.createElement("time");
+        time.className = "muted-meta";
+        time.dateTime = receipt.at;
+        time.title = new Date(receipt.at).toLocaleString("ko-KR");
+        details.append(tool, outcome, sha, time);
+        row.append(path, details);
+        list.append(row);
+      }
+    }
+    for (const time of list.querySelectorAll("time")) time.textContent = formatReceiptTime(time.dateTime);
+  }
+
   function renderOfflineState() {
     document.getElementById("railStatusDot").className = "status-dot is-err";
     document.getElementById("railStatusTitle").textContent = "서버 연결 끊김";
@@ -250,6 +437,9 @@
     pillEl.textContent = "오프라인 (연결 끊김)";
     document.getElementById("readyTunnelText").textContent = "연결 끊김";
     document.getElementById("readyTunnelSub").textContent = "터미널에서 서버 상태를 확인하세요.";
+    renderOAuthConnection(null);
+    renderStudio(null);
+    renderFileReceipts(null);
   }
 
   function renderAccounts(accounts) {
@@ -444,7 +634,7 @@
       document.getElementById("readyTunnelSub").textContent =
         data.probeStatus && data.probeStatus.detail ? data.probeStatus.detail : data.publicBaseUrl;
     } else if (hasLocalClient) {
-      document.getElementById("readyTunnelText").textContent = "로컬 MCP 연동됨 (한국 OK)";
+      document.getElementById("readyTunnelText").textContent = "로컬 MCP 설정됨";
       document.getElementById("readyTunnelSub").textContent =
         `${registeredLocalClients.map((c) => c.id).join(", ")} · 터널 불필요`;
     } else {
@@ -463,18 +653,7 @@
       ? "전용 Chrome 프로필 지원"
       : "Chrome 미감지 (시스템 브라우저로 열림)";
 
-    const activeTokens = Number(data.oauthSummary?.activeTokenCount || 0);
-    document.getElementById("readyOAuthText").textContent =
-      activeTokens > 0
-        ? `연결됨 (토큰 ${activeTokens}개)`
-        : hasLocalClient
-          ? `로컬 stdio ${registeredLocalClients.length}개 활성`
-          : "아직 미연결";
-    document.getElementById("readyOAuthSub").textContent = data.latestPin
-      ? `PIN: ${data.latestPin}`
-      : hasLocalClient
-        ? "웹 맞춤 앱 없이 사용 가능"
-        : "필요 시 새 PIN 발급";
+    renderOAuthConnection(data);
 
     // Probe badge
     const probeBadge = document.getElementById("probeBadge");
@@ -514,7 +693,7 @@
       noticeEl.hidden = false;
       noticeEl.className = "notice is-ok";
       noticeEl.textContent =
-        "한국 리전 로컬 MCP(stdio) 연동 완료: gemini.google.com 웹 맞춤 앱이 없어도 Gemini CLI(`gemini`) 등에서 바로 도구를 쓸 수 있습니다. 일반 웹 채팅에서는 아래 '파일 트리 + Git diff 자동 첨부'를 켜고 프롬프트를 보내세요.";
+        "로컬 MCP는 Gemini CLI 등에서 사용할 수 있습니다. 일반 웹 채팅에 파일 트리와 Git diff를 보내려면 런처에서 첨부를 켜고 복사한 프롬프트를 붙여넣으세요.";
     } else if (!isExternallyConnected && tState.mode === "none") {
       noticeEl.hidden = false;
       noticeEl.className = "notice";
@@ -529,24 +708,8 @@
       noticeEl.hidden = true;
     }
 
-    // Composer root select (memoized)
-    const compSelect = document.getElementById("composerRootSelect");
-    const compKey = Array.from(compSelect.options).map((o) => o.value).join("\0");
-    if (compKey !== rootsKey) {
-      const prevCompVal = compSelect.value;
-      compSelect.replaceChildren();
-      for (const root of roots) {
-        const opt = document.createElement("option");
-        opt.value = root;
-        opt.textContent = formatRootOptionLabel(root);
-        opt.title = root;
-        compSelect.append(opt);
-      }
-      if (prevCompVal && roots.includes(prevCompVal)) {
-        compSelect.value = prevCompVal;
-      }
-    }
-    document.getElementById("composerContextBadge").textContent = `허용 폴더 ${roots.length}개`;
+    renderStudio(data);
+    renderFileReceipts(data.fileReceipts);
 
     // Connect & Login view (local stdio MCP clients)
     renderLocalClients(data.localClients);
@@ -1042,12 +1205,18 @@
     document.getElementById("previewPane").hidden = isGit;
   }
 
-  async function refresh() {
-    if (document.hidden && state) return;
+  async function refresh(afterStudioChange = false) {
+    if (!afterStudioChange && document.hidden && state) return;
+    const request = ++statusRequestId;
+    if (afterStudioChange) lastAppliedStatusRequest = request;
     try {
       const data = await apiGet("/_local/status");
+      if (request < lastAppliedStatusRequest) return;
+      lastAppliedStatusRequest = request;
       renderStatus(data);
     } catch {
+      if (request < lastAppliedStatusRequest) return;
+      lastAppliedStatusRequest = request;
       consecutiveFailures += 1;
       if (consecutiveFailures >= 1) {
         renderOfflineState();
@@ -1055,11 +1224,22 @@
     }
   }
 
+  function openStudioPanel(view, panelId) {
+    switchView(view);
+    const panel = document.getElementById(panelId);
+    panel.querySelector("h2").focus({ preventScroll: true });
+    panel.scrollIntoView({ block: "start" });
+  }
+
   // Navigation & Topbar bindings
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.getAttribute("data-view")));
   });
   document.getElementById("btnGoConnect").addEventListener("click", () => switchView("connect"));
+  document.getElementById("btnChecklistRoot").addEventListener("click", () => openStudioPanel("settings", "settingsRootsPanel"));
+  document.getElementById("btnChecklistWrite").addEventListener("click", () => openStudioPanel("settings", "settingsPermissionsPanel"));
+  document.getElementById("btnChecklistConnector").addEventListener("click", () => openStudioPanel("connect", "connectGuidePanel"));
+  document.getElementById("btnChecklistChat").addEventListener("click", () => studioChatInput.focus());
   document.getElementById("stepCardTunnel").addEventListener("click", () => {
     switchView("connect");
     const tState = state?.tunnelState || {};
@@ -1072,13 +1252,7 @@
     switchView("connect");
     document.getElementById("connectLoginPanel").scrollIntoView({ behavior: "smooth", block: "start" });
   });
-  document.getElementById("stepCardOAuth").addEventListener("click", () => {
-    switchView("connect");
-    const activeTokens = Number(state?.oauthSummary?.activeTokenCount || 0);
-    const hasLocal = Array.isArray(state?.localClients?.clients) && state.localClients.clients.some((c) => c.registered);
-    const targetId = activeTokens === 0 && hasLocal ? "connectLocalClientsPanel" : "connectGuidePanel";
-    document.getElementById(targetId).scrollIntoView({ behavior: "smooth", block: "start" });
-  });
+  document.getElementById("stepCardOAuth").addEventListener("click", () => openStudioPanel("connect", "connectGuidePanel"));
   document.getElementById("btnSeeAllActivity").addEventListener("click", () => switchView("activity"));
 
   sidebarToggleEl.addEventListener("click", () => {
@@ -1224,44 +1398,105 @@
   document.getElementById("btnRailKill").addEventListener("click", (e) => void revokeAllAction(e.currentTarget));
   document.getElementById("btnConnRevokeAll").addEventListener("click", (e) => void revokeAllAction(e.currentTarget));
 
-  document.getElementById("btnLaunchTask").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const prompt = (document.getElementById("composerInput").value || "").trim();
-    const targetRoot = document.getElementById("composerRootSelect").value || "";
-    const attachContext = Boolean(document.getElementById("chkAttachContext")?.checked);
-    let composed = prompt
-      ? `[로컬 작업 폴더: ${targetRoot}]\n${prompt}`
-      : `[로컬 작업 폴더: ${targetRoot}] local_info와 list_directory로 프로젝트 구조를 먼저 파악해줘.`;
-    let prefix = "";
-    let contextAttached = false;
-    let packFailed = false;
-    if (attachContext) {
-      setBusy(btn, true, "컨텍스트 생성 중...");
-      try {
-        const pack = await apiPost("/_local/context-pack", { root: targetRoot, prompt });
-        if (pack && typeof pack.composedPrompt === "string") {
-          composed = pack.composedPrompt;
-          contextAttached = true;
-        }
-      } catch (err) {
-        packFailed = true;
-        showToast(`컨텍스트 첨부 실패 (기본 프롬프트로 대체): ${err.message}`);
-      } finally {
-        setBusy(btn, false);
-      }
-    }
+  async function saveStudioChoice(patch, successMessage) {
+    const prefs = state?.studioState;
+    if (!prefs || studioBusy) return;
+    studioBusy = true;
+    syncStudioControls();
     try {
-      await navigator.clipboard.writeText(composed);
-      prefix = contextAttached
-        ? "컨텍스트+프롬프트를 복사했고"
-        : packFailed
-          ? "기본 프롬프트를 복사했고"
-          : "프롬프트를 복사했고";
-    } catch {
-      prefix = "";
+      const result = await apiPost("/_local/studio-state", { profile: prefs.profile, ...patch });
+      if (state?.studioState?.profile === prefs.profile && Object.hasOwn(patch, "geminiChatUrl")) {
+        studioChatInput.value = result.studioState.geminiChatUrl || "";
+      }
+      showToast(successMessage);
+      await refresh(true);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      studioBusy = false;
+      renderStudio(consecutiveFailures ? null : state);
     }
-    await openGemini("dedicated", prefix);
+  }
+
+  studioChatInput.addEventListener("input", syncStudioControls);
+  composerRootSelect.addEventListener("change", () => {
+    void saveStudioChoice({ lastRoot: composerRootSelect.value }, "작업 폴더 선택을 저장했습니다.");
   });
+  document.getElementById("studioChatForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    void saveStudioChoice({ geminiChatUrl: studioChatInput.value.trim() }, "Gemini 채팅 주소를 저장했습니다.");
+  });
+  document.getElementById("btnForgetChat").addEventListener("click", () => {
+    void saveStudioChoice({ geminiChatUrl: null }, "저장한 Gemini 채팅 주소를 지웠습니다.");
+  });
+
+  async function launchTask(btn, newChat) {
+    const profile = state?.studioState?.profile;
+    const targetRoot = composerRootSelect.value;
+    if (!profile || !targetRoot || studioBusy) return;
+    studioBusy = true;
+    setBusy(btn, true, "준비 중...");
+    syncStudioControls();
+    setComposerLaunchStatus("");
+    showClipboardFallback("");
+
+    const prompt = document.getElementById("composerInput").value.trim()
+      || "먼저 이 폴더의 파일 목록을 보여주고 프로젝트 구조를 설명해 줘.";
+    let composed = `[로컬 작업 폴더: ${targetRoot}]\n${prompt}`;
+    let contextMessage = "";
+    try {
+      if (document.getElementById("chkAttachContext").checked) {
+        try {
+          const pack = await apiPost("/_local/context-pack", { root: targetRoot, prompt });
+          composed = pack.composedPrompt;
+        } catch (err) {
+          contextMessage = `파일 트리와 Git diff를 첨부하지 못했습니다. ${err.message}`;
+        }
+      }
+      if (state?.studioState?.profile !== profile) return;
+
+      let copied = false;
+      let clipboardMessage = "클립보드에 복사하지 못했습니다. 아래 프롬프트를 직접 복사하세요.";
+      try {
+        await navigator.clipboard.writeText(composed);
+        copied = true;
+        clipboardMessage = "프롬프트를 복사했습니다.";
+      } catch {
+        if (state?.studioState?.profile === profile) showClipboardFallback(composed);
+      }
+
+      let launchMessage;
+      try {
+        const launch = await apiPost("/_local/browser/open-gemini", { profile, lastRoot: targetRoot, newChat });
+        if (launch.opened) {
+          launchMessage = launch.resumedChat
+            ? "저장한 Gemini 채팅 주소로 브라우저를 실행했습니다."
+            : "새 Gemini 채팅 주소로 브라우저를 실행했습니다.";
+        } else if (launch.note === "headless/CI") {
+          launchMessage = "현재 환경에서는 브라우저 실행이 꺼져 있습니다.";
+        } else {
+          launchMessage = launch.note || "Gemini를 열지 못했습니다. 해당 프로필의 브라우저에서 Gemini를 여세요.";
+        }
+        await refresh(true);
+      } catch (err) {
+        launchMessage = err.message;
+      }
+      if (state?.studioState?.profile === profile) {
+        setComposerLaunchStatus([contextMessage, clipboardMessage, launchMessage].filter(Boolean).join(" "));
+        if (!copied) {
+          composerCopiedPrompt.focus();
+          composerCopiedPrompt.select();
+        }
+      }
+    } finally {
+      studioBusy = false;
+      setBusy(btn, false);
+      renderStudio(consecutiveFailures ? null : state);
+    }
+  }
+
+  document.getElementById("btnLaunchTask").addEventListener("click", (e) => void launchTask(e.currentTarget, false));
+  document.getElementById("btnLaunchNewChat").addEventListener("click", (e) => void launchTask(e.currentTarget, true));
 
   // Tunnel controls
   document.getElementById("btnTunnelApply").addEventListener("click", async (e) => {

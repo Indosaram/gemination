@@ -1,16 +1,15 @@
 //! Length-prefixed JSON sidecar for the rotation core.
 //!
 //! Wire format: 4-byte big-endian length + UTF-8 JSON body, repeated. One request per frame, one
-//! response per frame, in order. The sidecar keeps the work-context store in memory and is
-//! stateless otherwise: the TypeScript side owns all persistence, so a crash loses nothing.
+//! response per frame, in order. TypeScript owns persistence and sends the stored work context
+//! with each merge.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 use rotation_core::{
-    apply_failure, apply_success, build_snapshot, classify_failure, normalize_order,
-    resolve_selection, AccountsState, ContextStore, FailureSignal, Handoff, ProfileMeta,
-    RotationPolicy, WorkContext, WorkContextPatch,
+    apply_failure, apply_success, build_snapshot, classify_failure, resolve_selection, AccountsState,
+    FailureSignal, ProfileMeta, RotationPolicy, WorkContext, WorkContextPatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,28 +70,15 @@ enum Request {
         text: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
-    ContextGet {
+    ContextMerge {
         id: Option<u64>,
         work_key: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    ContextPut {
-        id: Option<u64>,
-        work_key: String,
+        previous: Option<WorkContext>,
         #[serde(default)]
         patch: WorkContextPatch,
         #[serde(default)]
         account: Option<String>,
         now: i64,
-    },
-    #[serde(rename_all = "camelCase")]
-    ContextDelete {
-        id: Option<u64>,
-        work_key: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    ContextList {
-        id: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     Shutdown {
@@ -151,13 +137,6 @@ struct FailureResult {
     state: AccountsState,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ContextListResult {
-    contexts: Vec<WorkContext>,
-    count: usize,
-}
-
 fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0u8; 4];
     match reader.read_exact(&mut header) {
@@ -185,7 +164,6 @@ fn main() -> io::Result<()> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mut contexts = ContextStore::default();
 
     while let Some(frame) = read_frame(&mut reader)? {
         let request: Request = match serde_json::from_slice(&frame) {
@@ -205,7 +183,7 @@ fn main() -> io::Result<()> {
                     PingResult {
                         name: "rotation-core",
                         version: env!("CARGO_PKG_VERSION"),
-                        protocol: 1,
+                        protocol: 2,
                     },
                 ))?,
             ),
@@ -280,37 +258,18 @@ fn main() -> io::Result<()> {
                 let signal = classify_failure(signal.as_deref(), status, text.as_deref());
                 (id, serde_json::to_vec(&ok(id, signal))?)
             }
-            Request::ContextGet { id, work_key } => {
-                let context = contexts.get(&work_key).cloned();
-                (id, serde_json::to_vec(&ok(id, context))?)
-            }
-            Request::ContextPut {
+            Request::ContextMerge {
                 id,
                 work_key,
+                previous,
                 patch,
                 account,
                 now,
             } => {
-                let mut context = contexts.get(&work_key).cloned().unwrap_or(WorkContext {
-                    work_key: work_key.clone(),
-                    ..Default::default()
-                });
+                let mut context = previous.unwrap_or_default();
+                context.work_key = work_key;
                 context.merge(patch, now, account.as_deref());
-                let stored = context.clone();
-                contexts.put(context);
-                (id, serde_json::to_vec(&ok(id, stored))?)
-            }
-            Request::ContextDelete { id, work_key } => {
-                let removed = contexts.remove(&work_key);
-                (id, serde_json::to_vec(&ok(id, removed))?)
-            }
-            Request::ContextList { id } => {
-                let all = contexts.list();
-                let payload = ContextListResult {
-                    contexts: all.into_iter().cloned().collect(),
-                    count: contexts.len(),
-                };
-                (id, serde_json::to_vec(&ok(id, payload))?)
+                (id, serde_json::to_vec(&ok(id, context))?)
             }
             Request::Shutdown { id } => {
                 let body = serde_json::to_vec(&ok(id, ShutdownResult { stopped: true }))?;
@@ -324,11 +283,4 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
-}
-
-/// Keeps the unused-import warning honest: `normalize_order` and `Handoff` are part of the public
-/// core surface the TypeScript side documents.
-#[allow(dead_code)]
-fn _core_surface(state: &AccountsState, names: &[String]) -> (Vec<String>, Option<Handoff>) {
-    (normalize_order(state, names), None)
 }

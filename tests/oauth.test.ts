@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -195,6 +195,84 @@ describe("OAuthServer metadata and registration", () => {
 });
 
 describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
+  test("records explicit denial and expires an unanswered consent as cancelled only once", async () => {
+    const getUrl = new URL(`${BASE_URL}/oauth/authorize`);
+    getUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: oauth.getStaticClientId()!,
+      redirect_uri: "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      state: "deny-test",
+    }).toString();
+    const context = { publicBaseUrl: BASE_URL, pinIssued: true };
+    const otherEndpoint = { publicBaseUrl: "https://other.example", pinIssued: false };
+    const now = new Date("2026-01-01T00:00:00Z");
+    setSystemTime(now);
+    try {
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 1 });
+      const denyBody = new URLSearchParams(getUrl.searchParams);
+      denyBody.set("decision", "deny");
+      const denied = await oauth.handleAuthorizePost(new Request(getUrl, { method: "POST", body: denyBody }), BASE_URL);
+      expect(denied.status).toBe(302);
+      expect(new URL(denied.headers.get("location")!).searchParams.get("error")).toBe("access_denied");
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "denied", pendingConsentCount: 0 });
+
+      getUrl.searchParams.set("state", "abandon-test");
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 1 });
+      // A consent for this endpoint does not show up on another public endpoint.
+      expect(oauth.getSummary(otherEndpoint)).toMatchObject({ connectionState: "disconnected", pendingConsentCount: 0 });
+      setSystemTime(new Date(now.getTime() + 5 * 60 * 1000 + 1));
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "cancelled", pendingConsentCount: 0 });
+      expect(oauth.getSummary(otherEndpoint)).toMatchObject({ connectionState: "disconnected", pendingConsentCount: 0 });
+      expect(oauth.getRecentEvents().filter(({ kind }) => kind === "denied" || kind === "cancelled").map(({ kind }) => kind))
+        .toEqual(["cancelled", "denied"]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("shows a new PIN as waiting when a consent expired unseen before it was issued", () => {
+    const getUrl = new URL(`${BASE_URL}/oauth/authorize`);
+    getUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: oauth.getStaticClientId()!,
+      redirect_uri: "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      state: "expire-before-pin-test",
+    }).toString();
+    const context = { publicBaseUrl: BASE_URL, pinIssued: true };
+    const now = new Date("2026-01-01T00:00:00Z");
+    setSystemTime(now);
+    try {
+      expect(oauth.handleAuthorizeGet(getUrl, BASE_URL).status).toBe(200);
+      // Nothing reads the status while the consent expires; the owner then issues a new PIN.
+      setSystemTime(new Date(now.getTime() + 5 * 60 * 1000 + 1));
+      oauth.resetPin();
+
+      expect(oauth.getSummary(context)).toMatchObject({ connectionState: "approval_pending", pendingConsentCount: 0 });
+      expect(oauth.getRecentEvents().map(({ kind }) => kind).slice(0, 2)).toEqual(["pin_rotated", "cancelled"]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("keeps an endpoint's denial after other endpoints fill the event history", async () => {
+    const consent = new URLSearchParams({
+      response_type: "code",
+      client_id: oauth.getStaticClientId()!,
+      redirect_uri: "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      state: "deny-history-test",
+      decision: "deny",
+    });
+    const deny = (baseUrl: string) =>
+      oauth.handleAuthorizePost(new Request(`${baseUrl}/oauth/authorize`, { method: "POST", body: consent }), baseUrl);
+    expect((await deny(BASE_URL)).status).toBe(302);
+    for (let i = 0; i < 30; i += 1) expect((await deny("https://other.example")).status).toBe(302);
+    expect(oauth.getRecentEvents().some(({ resource }) => resource?.startsWith(BASE_URL))).toBe(false);
+    expect(oauth.getSummary({ publicBaseUrl: BASE_URL, pinIssued: true })).toMatchObject({ connectionState: "denied" });
+  });
+
   test("long state (>4KB), PKCE S256, single-use code, refresh rotation, and revoke", async () => {
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemination-check";
     const regRes = await oauth.handleRegister(
@@ -251,6 +329,11 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     expect(location.searchParams.get("state")).toBe(longState);
     const code = location.searchParams.get("code")!;
     expect(code.length).toBeGreaterThan(20);
+    expect(oauth.getSummary({ publicBaseUrl: BASE_URL })).toMatchObject({
+      connectionState: "approval_pending",
+      pendingConsentCount: 0,
+      pendingTokenExchange: true,
+    });
 
     // Wrong PKCE verifier fails and consumes the single-use code.
     const badTokenRes = await oauth.handleToken(
@@ -318,6 +401,12 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     // Bearer verification succeeds for matching resource, fails for wrong resource.
     expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(true);
     expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, "https://other.example").ok).toBe(false);
+    expect(oauth.getSummary({ publicBaseUrl: BASE_URL })).toMatchObject({
+      connectionState: "token_issued",
+      pendingTokenExchange: false,
+      lastSuccessfulMcpRequest: null,
+    });
+    expect(oauth.getSummary({ publicBaseUrl: "https://other.example" }).connectionState).toBe("disconnected");
 
     // Refresh token rotation invalidates old refresh token and old access token.
     const refreshRes = await oauth.handleToken(
@@ -446,7 +535,7 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
   });
 });
 
-describe("OAuthServer DCR active session protection", () => {
+describe("OAuthServer shared state and DCR active session protection", () => {
   const redirectUri = "https://oauth-redirect.googleusercontent.com/r/dcr-protection";
   const verifier = "verifier_abcdefghijklmnopqrstuvwxyz_0123456789";
 
@@ -485,29 +574,69 @@ describe("OAuthServer DCR active session protection", () => {
     return new URL(res.headers.get("location")!).searchParams.get("code")!;
   }
 
+  function codeExchangeRequest(clientId: string, code: string): Request {
+    return new Request(`${BASE_URL}/oauth/token`, {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+        code_verifier: verifier,
+        resource: `${BASE_URL}/mcp`,
+      }),
+    });
+  }
+
   async function exchangeCode(
     server: OAuthServer,
     clientId: string,
     code: string,
   ): Promise<{ access_token: string; refresh_token: string }> {
-    const res = await server.handleToken(
-      new Request(`${BASE_URL}/oauth/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          code,
-          redirect_uri: redirectUri,
-          client_id: clientId,
-          code_verifier: verifier,
-          resource: `${BASE_URL}/mcp`,
-        }).toString(),
-      }),
-      BASE_URL,
-    );
+    const res = await server.handleToken(codeExchangeRequest(clientId, code), BASE_URL);
     expect(res.status).toBe(200);
     return (await res.json()) as { access_token: string; refresh_token: string };
   }
+
+  function requestRefresh(server: OAuthServer, clientId: string, refreshToken: string): Promise<Response> {
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: clientId,
+    });
+    return server.handleToken(new Request(`${BASE_URL}/oauth/token`, { method: "POST", body }), BASE_URL);
+  }
+
+  test("standalone revocation denies loaded grants and pending codes across later writes", async () => {
+    const clientId = await registerClient(oauth, "Owner Gemini");
+    const tokens = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+    const pendingCode = await authorizeClient(oauth, clientId);
+    const cfg = { ...defaultConfig(), roots: [configDir] };
+    const bearerServer = new OAuthServer(configDir, cfg);
+    const refreshServer = new OAuthServer(configDir, cfg);
+    const staleWriter = new OAuthServer(configDir, cfg);
+    const revoker = new OAuthServer(configDir, cfg);
+    const bearer = `Bearer ${tokens.access_token}`;
+    expect(bearerServer.verifyBearerToken(bearer, BASE_URL).ok).toBe(true);
+
+    expect(revoker.revokeAllTokens()).toBe(2);
+
+    expect(bearerServer.verifyBearerToken(bearer, BASE_URL)).toMatchObject({ ok: false, error: "invalid_token" });
+    const deniedRefresh = await requestRefresh(refreshServer, clientId, tokens.refresh_token);
+    expect(deniedRefresh.status).toBe(400);
+    expect(await deniedRefresh.json()).toMatchObject({ error: "invalid_grant" });
+    const deniedCode = await oauth.handleToken(codeExchangeRequest(clientId, pendingCode), BASE_URL);
+    expect(deniedCode.status).toBe(400);
+    expect(await deniedCode.json()).toMatchObject({ error: "invalid_grant" });
+
+    const fresh = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+    await registerClient(staleWriter, "Registered after revocation");
+    const reopened = new OAuthServer(configDir, cfg);
+    expect(reopened.verifyBearerToken(bearer, BASE_URL)).toMatchObject({ ok: false, error: "invalid_token" });
+    expect((await requestRefresh(reopened, clientId, tokens.refresh_token)).status).toBe(400);
+    expect(reopened.verifyBearerToken(`Bearer ${fresh.access_token}`, BASE_URL).ok).toBe(true);
+    expect((await requestRefresh(reopened, clientId, fresh.refresh_token)).status).toBe(200);
+  });
 
   test("preserves dynamic client with active tokens across >=64 subsequent DCR registrations and refresh", async () => {
     const activeClientId = await registerClient(oauth, "Owner Gemini");
@@ -528,18 +657,7 @@ describe("OAuthServer DCR active session protection", () => {
     expect(dynamicClients.length).toBeLessThanOrEqual(64);
     expect(dynamicClients.some((c) => c.clientId === activeClientId)).toBe(true);
 
-    const refreshRes = await current.handleToken(
-      new Request(`${BASE_URL}/oauth/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "refresh_token",
-          refresh_token: tokens.refresh_token,
-          client_id: activeClientId,
-        }).toString(),
-      }),
-      BASE_URL,
-    );
+    const refreshRes = await requestRefresh(current, activeClientId, tokens.refresh_token);
     expect(refreshRes.status).toBe(200);
   });
 

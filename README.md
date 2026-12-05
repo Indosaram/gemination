@@ -13,7 +13,7 @@
 
 Google의 현재 정책상 **`gemini.google.com` 웹 채팅의 '맞춤 앱(Custom Apps / 커스텀 커넥터)' 기능은 미국(US) 지역 + 영어 설정 + 만 18세 이상 개인 Google 계정**으로 제한되어 있어, 한국 리전/한국어 계정에서는 메뉴가 나타나지 않거나 비활성화될 수 있습니다.
 
-Gemination `v0.2.0`은 이를 **공식 경로로 완전 해결**하기 위해 아래 두 가지를 기본 제공합니다:
+Gemination은 한국 리전에서 아래 두 가지 연결 방식을 제공합니다.
 
 1. **한국 리전 즉시 연동 — `stdio` MCP + 1클릭 클라이언트 등록 (`bun run connect`)**:
    - 외부 HTTPS 터널(Tailscale/Cloudflare)이나 웹 '맞춤 앱' 설정 없이 로컬 **Gemini CLI (`@google/gemini-cli`)**, **Claude Desktop**, **Cursor**, **Oh My Pi (omp)**, VS Code / Antigravity 등에 바로 연동됩니다.
@@ -36,7 +36,7 @@ Gemination `v0.2.0`은 이를 **공식 경로로 완전 해결**하기 위해 �
 ```sh
 git clone https://github.com/remorser58/gemination.git
 cd gemination
-bun install
+bun install --frozen-lockfile
 ```
 
 터널 방식에 따라 **둘 중 하나만** 준비하면 됩니다 (본인 도메인이 없어도 사용 가능):
@@ -137,6 +137,9 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 - **독립 포트의 로컬 전용 Studio UI (`http://127.0.0.1:3848/`)**:
   - 외부 터널·리버스 프록시가 절대 도달할 수 없도록 MCP 포트(`3847`)와 별도의 loopback 전용 포트(`port + 1`, 기본 `3848`)에서 동작 (`Host`, 프록시 헤더, `Sec-Fetch-Site`, CSRF 토큰 이중 검증)
   - MCP URL 원클릭 복사, 1회성 승인 PIN 재발급, 허용 폴더 추가/삭제, 쓰기/셸/시크릿 마스킹 실시간 토글, 최근 도구 감사 로그 조회, **원클릭 토큰 비상 차단(Revoke All)**
+  - **연결 상태와 남은 행동**: 미연결 → 승인 대기(PIN 발급됨) → 토큰 발급됨·도구 호출 대기 → 연결됨(클라이언트·시각) 순서로 표시하고, 거절하거나 응답하지 않은 승인은 `승인 거절·취소됨`으로 표시합니다. `남은 행동` 목록이 폴더·쓰기 권한·커넥터·채팅 설정 중 남은 단계로 안내합니다. 연결 기록은 메모리에만 있어 재시작 후에는 다음 도구 호출 성공 때 다시 `연결됨`이 됩니다.
+  - **작업 이어 하기**: 프로필별로 마지막 승인 폴더와 Gemini 채팅 주소를 `<설정 폴더>/studio-state.json`에 기억합니다. 런처는 그 채팅을 열고 프롬프트를 복사하며, 클립보드 쓰기가 막히면 선택 가능한 텍스트 상자로 보여 줍니다. 채팅 주소는 저장·교체·삭제하거나 새 채팅으로 바꿀 수 있습니다.
+  - **파일 실행 영수증**: `write_file`·`edit_file`은 파일을 바꾸기 전에 작업을 `<기본 설정 폴더>/file-receipts.jsonl`에 대기 중으로 기록하고, 실행한 뒤 영수증(작업 ID, 경로, 전후 SHA-256, 바이트 수, 변경 여부)을 남겨 결과에 함께 돌려줍니다. 대기 기록을 쓰지 못하면 파일을 바꾸지 않습니다. Studio의 최근 파일 패널은 현재 프로필과 승인 폴더에 해당하는 완료된 영수증만 보여 줍니다. 같은 설정 폴더의 프로필들은 파일 변경을 차례로 실행하며, 다른 프로필에서 보낸 재시도도 앞선 작업 기록과 대조합니다. 같은 추가·편집 요청이 반복되면 파일을 다시 바꾸지 않고 `changed: false`와 `duplicateOf`로 앞선 작업을 가리킵니다. 파일을 바꾼 뒤 영수증을 쓰지 못했거나 프로세스가 죽었어도, 같은 요청을 다시 보내면 언제 보내든 파일을 다시 바꾸지 않습니다. 영수증 없이 끝난 마지막 변경의 시작 내용과도 의도한 내용과도 파일이 다르면(변경이 중간에 멈춘 경우 등), 그 파일의 추가·편집을 거부합니다. 파일을 확인해 `write_file`로 덮어쓰면 다시 됩니다. 변경 직후 파일 내용이 의도와 다르면(Gemination 밖의 프로그램이 동시에 바꾼 경우 등) 영수증을 남기지 않고 오류를 돌려줍니다.
 - **실행 중 터미널 단축키**:
   - `c` (MCP URL 복사) · `p` (새 PIN 발급) · `d` (Studio UI 열기) · `g` (Gemini Web 열기) · `r` (모든 토큰 즉시 폐기) · `q` / `Ctrl+C` (종료)
 - **자동 시크릿 마스킹 (Secret Shield)**:
@@ -183,7 +186,7 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 3. **토큰/시크릿 해시 저장**: `~/.config/gemination/state.json` (`0600`)에는 원본 토큰·PIN·시크릿을 저장하지 않고 해시만 기록합니다.
 4. **Redirect URI 화이트리스트**: DCR 및 인가 요청 시 Google 공식 OAuth 리다이렉트 호스트(`oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`, `oauth-redirect-test.googleusercontent.com`, `vertexaisearch.cloud.google.com`) 및 로컬 테스트 주소(`127.0.0.1`, `localhost`)만 허용하며 프래그먼트(`#`)·userinfo 포함 URI를 거부합니다.
 5. **워크스페이스 격리 + Dangling Symlink & 민감 경로 차단**: `lstatSync`·`readlinkSync`·`realpathSync` 기반으로 깨진 심볼릭 링크를 악용한 탈출을 차단하며 `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.npmrc`, `~/.netrc`, `~/.git-credentials`, `~/.config/{gh,gcloud,gemination}`, `~/Library/Keychains`, Chrome 사용자 데이터 접근을 차단합니다.
-6. **최소 권한 플래그 및 주의사항**: `checkCommandSafety`는 우발적 파괴 명령을 막는 안전 가드레일이며 OS 수준 샌드박스가 아닙니다. 신뢰할 수 없는 저장소를 다룰 때는 **안전 모드(`--read-only --no-shell`)** 사용을 권장합니다 (`--no-shell` 모드에서는 `.git/config`·`.git/hooks` 수정 및 `rg`/`git` 외부 실행 옵션도 차단됩니다).
+6. **최소 권한 플래그 및 주의사항**: `checkCommandSafety`는 우발적 파괴 명령을 막는 안전 가드레일이며 OS 수준 샌드박스가 아닙니다. 신뢰할 수 없는 저장소를 다룰 때는 **안전 모드(`--read-only --no-shell`)** 사용을 권장합니다. `--no-shell` 모드에서는 `rg`/`git` 외부 실행 옵션과 함께 Git이 저장소 정보로 읽을 파일 쓰기도 차단됩니다. `.git` 폴더 안의 파일(`config`·`hooks`·`commondir`·`info/attributes` 등), `.git` 파일, 그리고 쓰고 나면 Git이 저장소로 인식할 폴더(`HEAD`와 `objects`·`refs`, 또는 `HEAD`와 `commondir`이 파일·폴더 종류와 관계없이 있는 bare 저장소 형태) 안의 파일이 대상이며, 이름은 대소문자와 NTFS 스트림 표기를 무시하고 비교합니다. `git_inspect`는 모드와 관계없이 저장소 설정(로컬·작업 트리 범위와 그 설정이 포함한 파일)에 정의된 필터 명령(`filter.<이름>.clean`·`smudge`·`process`)을 실행하지 않고, 이름을 읽을 수 없는 필터가 있으면 검사하지 않습니다. 전역·시스템 설정의 필터(예: Git LFS)는 그대로 적용됩니다.
 7. **감사 로그 & 즉시 폐기**: 모든 도구 호출은 `~/.config/gemination/audit.jsonl`에 시크릿 마스킹 후 기록되며, `bun run revoke` 또는 UI로 모든 활성 토큰을 즉시 폐기할 수 있습니다.
 
 ---
@@ -217,6 +220,7 @@ bun run revoke                                    # 발급된 모든 OAuth 토�
 bun run doctor                                    # Bun, Tailscale, cloudflared, caffeinate, rg, git, 포트 점검
 bun run typecheck && bun test tests               # 타입체크 및 테스트
 bun run core:build                                # Rust rotation-core 사이드카 빌드 (최초 1회, 이후 자동)
+                                                  # 업데이트 후 사이드카 프로토콜 오류가 나면 다시 실행하고, GEMINATION_ROTATION_CORE를 쓴다면 새 경로로 바꾼 뒤 재시작
 bun run core:test                                 # Rust 코어 단위 테스트
 bun run core:bench                                # 계정 선택/쿨다운/컨텍스트 핫패스 벤치마크
 ```
@@ -242,10 +246,76 @@ bun run src/cli.ts profiles open work             # 해당 계정 브라우저�
 실패 신호는 실제 응답에서만 판단합니다: 한도/쿼터 초과, 429, 로그인 만료, 캡차·차단. 성공한 계정에
 머물며, 실패가 아닌 이유로는 전환하지 않습니다. 모든 계정이 쿨다운이면 60초부터 지수 백오프(상한
 15분)로 회복을 폴링하고, 대기 상한을 넘으면 `retry_after`와 함께 명확한 오류를 돌려줍니다
-(MCP: `accounts_wait_ready`). 계정이 바뀌어도 작업 컨텍스트는 작업 키 단위로 유지됩니다
-(MCP: `work_context`).
+(MCP: `accounts_wait_ready`). 같은 설정 폴더의 계정은 `work_context`에서 같은 작업 키를 공유합니다.
+CLI에서 `profiles failure <계정> --work-key <작업 키>`로 인계한 뒤 새 프로필의 MCP에서 그 키로 이어갈 수 있습니다.
+이전 버전이 각 프로필에 저장한 기록도 공용 기록에 이어집니다.
 
 자세한 아키텍처와 UI 설계는 [docs/architecture.md](docs/architecture.md) 및 [docs/design.md](docs/design.md)를 참고하세요.
+
+---
+
+## OpenAI 호환 모델 게이트웨이
+
+Gemination 모델 게이트웨이는 로컬 `http://127.0.0.1:8083/v1`에서 OpenAI 호환 API를 제공합니다. 아래 명령은 Gemination 릴리스 소스를 내려받고 위 설치 절차를 마친 폴더에서 실행하세요.
+
+### Aside에서 로그인한 Gemini Web 계정 사용
+
+Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.
+
+```sh
+export GEMINATION_ASIDE_PROFILE='<your-aside-profile-id>'
+export GEMINATION_GOOGLE_ACCOUNT='you@example.com'
+export GEMINATION_PROVIDER_API_KEY="$(bun -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')"
+bun run provider build-browser
+bun run provider omp
+bun run provider serve
+```
+
+계정 값은 본인의 것으로 바꾸고, API 키는 서버와 클라이언트 실행 환경에 같은 값을 설정하세요. PowerShell에서는 `$env:변수명 = '값'`으로 설정합니다. `--config-dir` 또는 Gemination의 `--profile`을 사용한다면 빌드와 실행에 같은 옵션을 주세요.
+
+서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. 별도 설정이 없으면 `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. 한 번에 한 요청을 처리합니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요. Gemini 응답이 시간 안에 끝나지 않으면 504 `browser_timeout`을 반환합니다. 브라우저 세션이 실패한 응답(`browser_failed`, `browser_timeout`, `browser_canceled`, `invalid_browser_tool_reply`, 처리 중일 때의 429 `browser_busy`)에는 `X-Should-Retry: false`를 붙입니다. 프롬프트가 이미 전송됐을 수 있으므로 클라이언트가 자동으로 다시 보내지 않게 하려는 것입니다.
+
+서비스에서 `gemini-web`의 기본 모드를 고정하려면 `GEMINATION_ASIDE_MODE_ID`에 로그인한 계정의 모드 메뉴 항목에 있는 `data-mode-id` 값(16자리 16진수)을 설정하세요. 명시적으로 고른 `gemini-web-<이름>`이 우선합니다. 게이트웨이는 요청 중에만 그 모드를 선택하고, 사용자 선택이 그대로이면 끝난 뒤 원래 모드로 복구합니다.
+
+`gemini-web` 외의 모델은 Gemini Web 화면의 모델 선택 메뉴에 있는 항목입니다. 모델 목록을 모를 때 보내는 요청에서 드라이버가 같은 탭의 선택 메뉴를 열어 항목을 읽으므로(탭 이동 없음), 첫 요청이 끝난 뒤 `/v1/models`에 항목마다 `gemini-web-<이름>`이 나옵니다. `<이름>`은 화면의 항목 이름을 소문자로 바꾸고 영문자·숫자가 아닌 글자를 `-`로 이은 것입니다(예를 들어 `Quick`은 `gemini-web-quick`). 이름이 같아지는 항목이나 영문자·숫자가 없는 항목은 목록에 넣지 않습니다. 목록은 메모리에만 있어 게이트웨이를 다시 시작하면 다시 채워집니다. 목록에 없는 ID는 Gemini로 보내지 않고 404 `model_not_found`를 반환합니다. `gemini-web-<이름>`을 고르면 전송 직전에 같은 탭의 메뉴에서 모델 ID와 표시 이름, 지정한 생각 수준을 확인합니다. 선택이 바뀐 상태를 확인하면 요청당 최대 세 번 메뉴에서 다시 선택합니다. 이때 프롬프트 전송 횟수와 간격 제한은 그대로 적용됩니다. 마지막 확인과 전송 사이에도 다른 탭에서 수동으로 선택을 바꿀 수 있습니다. 선택을 확인하지 못하면 보내지 않고 422 `web_model_mismatch`(type `upstream_error`)와 `X-Should-Retry: false`를 반환하고, 다음 요청이 항목을 다시 읽을 때까지 목록을 비웁니다. 요청이 끝나면 원래 선택을 되돌립니다. 전송 버튼을 누르기 전에 끝난 요청은 메뉴를 바꾼 탭의 그 주소에서, 이어 쓰기는 저장된 채팅 주소에서 되돌립니다. 새 채팅에서 전송 버튼을 눌렀거나 눌렸는지 확인하지 못했으면 어느 채팅의 메뉴도 누르지 않고, 그 계정의 채팅 첫 화면을 새 탭으로 하나 더 열어 그 탭이 처음 연 문서에서만 되돌린 뒤 닫습니다. 그 문서가 채팅 첫 화면의 정확한 주소가 아니거나 다른 주소로 이동했거나 다시 로드됐거나 다른 계정을 보이면 되돌리지 않고, 되돌릴 시간 안에 새 탭이 열리지 않아도 되돌리지 않습니다. 클라이언트가 요청을 취소했거나 요청 중에 공유 쿨다운을 확인했으면 이 탭을 열지 않으므로, 요청이 고른 선택이 그대로 남습니다. Google이 요청을 거부하면 어느 탭에서도 되돌리지 않고, 되돌리는 중에 Google 확인 화면이 나타나면 그 화면 아래에서 선택을 바꾸지 않습니다. 그동안 계정이 바뀌었거나 다른 선택이 됐을 때도 되돌리지 않습니다. 되돌릴 시간을 남기기 위해 모델을 지정한 새 채팅은 답을 기다리는 시간이 11초 짧습니다. 응답의 `model`은 요청한 ID입니다.
+
+게이트웨이는 메뉴에서 대응하는 생각 수준을 읽은 `gemini-web-<이름>` 모델에만 `reasoning: true`를 표시합니다. 요청의 `reasoning_effort`는 메뉴에 표시된 수준 중 `low`는 `Low` 또는 `낮음`, `medium`은 `Medium`, `중간` 또는 `Standard`, `high`는 `High` 또는 `높음`에 대응합니다. 값을 생략하거나 `none`을 보내면 현재 수준을 사용합니다. 전송 전에 지정한 수준을 선택하고 확인합니다. 요청이 끝나면 모드와 같은 곳에서, 계정과 선택이 그대로일 때 원래 수준을 복원합니다. `gemini-web` 또는 지원하는 수준이 없는 모델에 노력을 지정하면 400을 반환합니다. 그 외에 `minimal`, `xhigh` 등 선택할 수 없는 값에는 400과 지원 값 목록을 반환합니다. OMP는 이 목록에서 가까운 수준을 골라 재시도할 수 있습니다. [Gemini의 생각 수준 안내](https://support.google.com/gemini/answer/18648722)
+
+Aside 게이트웨이는 모든 모델의 `max_model_len`과 `max_output_tokens`를 `/v1/models`에 담고 OMP 확장은 이 값을 컨텍스트와 출력 예산으로 사용합니다. 기본값은 각각 16,384와 4,096 토큰입니다. 16,384 토큰은 약 64 KiB로 추정하며, 96 KiB 프롬프트 상한 안에 도구 설명과 형식에 쓸 여유를 둡니다. Google이 공개한 Gemini Apps 컨텍스트 한도는 AI 요금제 미가입 32k, AI Plus 128k, AI Pro·Ultra 100만 토큰입니다. Gemini Web에서 반환할 출력 길이는 설정한 출력 예산과 다를 수 있습니다. [Gemini Apps 한도](https://support.google.com/gemini/answer/16275805)
+
+`bun run provider serve` 실행 전에 `GEMINATION_CONTEXT_WINDOW`와 `GEMINATION_MAX_OUTPUT_TOKENS`로 두 예산을 조정할 수 있습니다. 비워 두면 기본값을 사용합니다. 설정값은 1부터 9,007,199,254,740,991까지의 정수이며, 출력 예산은 컨텍스트 예산을 넘으면 그 크기로 줄입니다. 잘못된 값이면 시작할 때 해당 변수 이름과 함께 오류를 표시합니다. HTTP 요청 본문 상한은 1 MiB이고 브라우저로 보내는 프롬프트 상한은 형식과 도구 설명을 합쳐 UTF-8 96 KiB입니다.
+
+새 대화는 그 계정의 채팅 첫 화면(`https://gemini.google.com/u/<번호>/app`)으로 새 탭 하나를 엽니다. Gemini가 프롬프트를 받고도 답을 시작하지 않는 일이 있어, 보낸 지 40초와 최소 전송 간격이 모두 지난 뒤 탭 주소에 채팅 ID가 없고 응답 요소도 없으며 마감까지 45초 이상 남으면 새 채팅으로 한 번 다시 보낼 수 있습니다. 새 탭을 열기 직전과 첫 탭을 닫기 직전에 첫 채팅을 다시 확인합니다. 채팅 ID나 응답 요소가 생겼으면 첫 채팅에서 답을 읽습니다. 공유 쿨다운이 시작된 경우 첫 채팅이 여전히 멈춰 있으면 그 채팅을 닫고 기존 기한으로 429를 반환합니다. 이미 보낸 뒤라 선택한 모드는 되돌리지 않습니다. 다시 보내기 직전에 30초 이상 남지 않았으면 504 `browser_timeout`으로 끝냅니다. 한 번의 드라이버 실행이 Gemini에 보내는 것은 최대 2번입니다. 계정 확인, 답 대기, 답 읽기는 연 탭의 주소와 DOM만 씁니다. 드라이버는 끝날 때 프롬프트를 보내기까지 연 탭 수를 stderr에 `navigations=<n>`으로 씁니다. 선택을 되돌리려고 여는 정리 탭은 이 수에 들어가지 않습니다. 게이트웨이는 드라이버 stderr를 버리므로 드라이버를 직접 실행할 때 확인할 수 있습니다.
+
+OMP에서 파일을 읽고 쓰려면 작업 폴더에서 `omp --model gemination/gemini-web --tools read,write`로 실행하세요. `models.yml` 등에 프로바이더를 직접 등록한 경우에는 `--no-tools --tools read,write`로 두 내장 도구만 허용할 수 있습니다. 새로 설치한 OMP 확장으로 프로바이더를 불러오는 환경에서는 `--no-tools`를 생략해야 합니다.
+
+도구 결과가 돌아오면 게이트웨이는 직전 호출과 요청 기록을 대조합니다. 저장된 대화의 계정, 답변 수, 마지막 답변 본문까지 일치해야 그 대화에 새 결과를 보냅니다. 대화가 달라졌으면 전송 전에 중단합니다. 첫 요청에서 모드 메뉴를 확인할 수 없거나 호출 기록이 만료된 경우에는 다음 요청의 전체 기록으로 새 대화를 시작합니다. 같은 상태 폴더를 쓰는 게이트웨이는 한 계정의 웹 요청과 모드 복구가 끝날 때까지 다른 요청에 429 `browser_busy`를 반환합니다.
+
+Gemini Web이 답 대신 자체 오류 문장(`I encountered an error doing what you asked. Could you try again?` 또는 `Sorry, something went wrong. Please try your request again.`)만 보이고 함수 호출이 없으면 502 `gemini_error_reply`(type `upstream_error`)를 반환합니다. 도구는 실행되지 않았으므로 클라이언트가 같은 요청을 다시 보내면 됩니다. 게이트웨이는 스스로 다시 보내지 않습니다. 문장이 더 긴 답의 일부이거나 함수 호출과 함께 오면 평소처럼 처리합니다. 연속된 오류 문장 턴 수는 게이트웨이가 셉니다. 정상 답이 오면 0으로 돌아갑니다. 첫 오류 문장 뒤 다음 전송은 그 턴이 끝난 뒤 `GEMINATION_ERROR_REPLY_RETRY_DELAY`(기본 `15s`, 0 이상)가 지날 때까지 기다리고, 새 채팅으로 다시 보내지 않습니다. 연속 `GEMINATION_ERROR_REPLY_LIMIT`(기본 `2`, 1 이상)번째 오류 문장과, 드라이버가 이미 새 채팅으로 다시 보낸 턴의 오류 문장에는 `X-Should-Retry: false`를 붙입니다. 한도에 닿으면 그때부터 `GEMINATION_ERROR_REPLY_COOLDOWN`(기본 `15m`, 0보다 큼) 동안 모든 요청에 Gemini로 보내지 않고 바로 429 `gemini_error_cooldown`(type `rate_limit_error`)과 `Retry-After`(남은 초), `X-Should-Retry: false`를 돌려줍니다. OMP는 한 요청을 최대 6번 보내지만, 기본값에서 이 규칙으로 Gemini에 보내는 것은 최대 2번입니다. 기간은 Go 형식(`15s`, `15m`)으로 쓰고, 값이 잘못되면 게이트웨이가 시작하지 않습니다. 이 상태는 메모리에만 있어 게이트웨이를 다시 시작하면 지워집니다.
+
+Google이 이 네트워크의 트래픽을 비정상으로 보고 Gemini 대신 `/sorry/` 페이지(보안 문자 확인)를 띄우거나 Gemini 화면에 보안 문자 확인을 표시하면, 드라이버는 프롬프트를 보내기 전에 멈추고 보안 문자에는 손대지 않습니다. 이 페이지는 보통 계정이 아니라 네트워크(공인 IP) 단위로 걸리므로, 게이트웨이는 계정·슬롯을 가리지 않는 네트워크 쿨다운 하나를 `GEMINATION_GOOGLE_SORRY_COOLDOWN`(기본 `60m`, 0보다 큼) 동안 기록하고 429 `google_sorry_cooldown`(type `rate_limit_error`)과 `Retry-After`, `X-Should-Retry: false`를 돌려줍니다. 쿨다운 동안에는 같은 상태 디렉터리를 쓰는 이 컴퓨터의 모든 게이트웨이가 어떤 계정으로도 Gemini를 열지 않고 같은 429로 답합니다. 다른 슬롯으로 바꿔 보내도 마찬가지입니다. 기록은 디스크(`$XDG_STATE_HOME/gemination/google-cooldown/network`, 없으면 `~/.local/state/gemination/google-cooldown/network`)에 남으므로 게이트웨이를 다시 시작해도 유지되고, 계정 주소나 프로필은 담지 않습니다. 기록을 읽을 수 없으면 쿨다운이 걸린 것으로 보고, 기록을 쓰지 못해도 그 게이트웨이는 메모리에서 쿨다운을 지킵니다. 게이트웨이는 보안 문자를 풀거나 우회하지 않고, IP 변경·프록시·계정 바꾸기도 하지 않습니다. 쿨다운이 끝나기 전에 다시 시도하지 마세요.
+
+다른 기기의 게이트웨이와는 쿨다운을 나누지 않습니다. 한 네트워크(같은 공유기) 한 슬롯: 같은 네트워크에서는 한 기기의 게이트웨이 하나만 Gemini Web을 쓰세요. 한 기기에서 `/sorry/`가 보이면 같은 네트워크의 다른 기기도 쿨다운이 끝날 때까지 쉬게 하세요.
+
+게이트웨이는 요청을 한 번에 하나만 처리하고(처리 중에 온 요청은 429 `browser_busy`), 재전송을 포함해 Gemini로 보내는 각 전송의 시작 사이를 `GEMINATION_MIN_SEND_INTERVAL`(기본 `20s`, 0 이상) 이상 띄웁니다. 마지막 전송 이후 이 시간이 지나지 않았으면 남은 시간만큼 기다립니다. 드라이버가 마지막 전송 시점을 확인할 수 없으면 드라이버가 종료된 시점부터 간격을 셉니다. 기다리는 동안 쿨다운이 시작되면 그 쿨다운의 429로 답합니다. 오류 문장 뒤 대기와 겹치면 둘 중 늦은 시각까지 기다립니다. 간격은 게이트웨이마다 따로 지키므로, 한 네트워크에서 게이트웨이를 여러 개 띄우면 간격이 지켜지지 않습니다. 같은 Google 계정을 쓰는 게이트웨이는 상태 폴더(`XDG_STATE_HOME`, 없으면 `~/.local/state`)가 같으면 Aside 프로필이나 설정 폴더가 달라도 동시에 한 요청만 처리합니다. 다른 게이트웨이가 그 계정으로 처리하는 동안 온 요청은 Gemini에 보내기 전에 같은 429 `browser_busy`로 답합니다.
+
+Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 요청마다 새 nonce를 만들어 프롬프트에 넣습니다. 함수 호출로 인정하는 것은 줄 맨 앞에서 열고 닫는 최상위 코드 블록 하나가 `{"nonce": "<이번 요청의 nonce>", "name": "<도구 이름>", "arguments": {...}}` 객체 하나만 담은 경우뿐입니다. 이름이 요청에 선언된 도구여야 하고 인자가 그 도구의 스키마(`type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `items`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `minItems`, `maxItems`)에 맞아야 합니다. nonce가 없거나 이전 요청의 nonce인 블록, `arguments`가 없거나 객체가 아닌 블록(객체를 JSON 문자열로 감싼 경우 포함), 인용(`>`)·목록 안의 블록, 더 긴 코드 블록(줄 앞을 공백 3칸까지 들여 쓴 블록 포함) 안에 든 예시, 코드 블록 밖의 JSON은 실행하지 않고 텍스트로 남깁니다. Aside 드라이버는 화면에 코드 블록으로 렌더된 내용만 펜스 줄로 옮깁니다. 문단에 글자로 쓴 백틱(```` ``` ````)이나 물결표(`~~~`) 펜스 줄은 앞에 `\`를 붙여 넘기므로 호출이 되지 않습니다. 한계: Gemini Web 화면에서 4칸 들여쓰기로 쓴 코드 블록이 펜스 코드 블록과 구별되는지는 확인되지 않았습니다. 그래서 모델이 들여쓴 코드 블록에 이번 요청의 nonce가 든 호출을 쓰면 최상위 코드 블록으로 읽혀 실행될 수 있습니다. nonce는 요청마다 새로 만들어 프롬프트에만 넣으므로 이런 블록은 모델이 직접 써야만 생기며, 이 호출도 도구 이름·스키마 검사를 똑같이 거칩니다. 이름이나 인자가 맞지 않는 호출은 실행하지 않고 그 이유를 응답 텍스트에 `[Gemination did not run tool call ...]`로 적습니다. `pattern`처럼 목록에 없는 스키마 키워드는 게이트웨이가 검사하지 않고 호출을 받은 클라이언트의 검사에 맡깁니다. 큰 정수 인자는 반올림 없이 그대로 전달하고, `enum`·`const`·범위와 정수 검사는 숫자를 정확한 값으로 비교합니다.
+
+### 기본 Gemini 게이트웨이 사용
+
+Aside 프로필과 Google 계정 환경 변수를 설정하지 않고 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
+
+### 클라이언트 연결
+
+OpenAI 호환 클라이언트에 Base URL `http://127.0.0.1:8083/v1`과 `GEMINATION_PROVIDER_API_KEY`에 설정한 값을 입력하세요. 모델 조회와 채팅 경로는 각각 `/v1/models`, `/v1/chat/completions`입니다.
+
+```sh
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $GEMINATION_PROVIDER_API_KEY" \
+  http://127.0.0.1:8083/v1/models
+```
+
+`bun run provider omp`는 활성 OMP 에이전트 폴더에 `extensions/gemination-provider.js`를 설치합니다. OMP는 평소 시작할 때 이 확장을 불러오고, OMP 실행 환경에 `GEMINATION_PROVIDER_API_KEY`가 있으면 게이트웨이의 모델을 찾아 등록합니다. 호환되는 `providers.gemination` 항목이 OMP 모델 파일에 이미 있으면 그대로 사용하고 파일을 고치지 않습니다. OMP는 `models.json`을 `models.yml`로 옮길 수 있으니 둘 중 실제로 있는 파일을 확인하세요. 다른 로컬 포트를 사용하면 `provider serve`와 `provider omp`에 같은 `--port`를 지정하세요. 확장으로 등록한 주소를 바꾸려면 관리되는 확장 파일을 `extensions` 폴더 밖으로 옮긴 뒤 등록을 다시 실행하세요. 모델 파일로 등록한 경우에는 그 파일의 `providers.gemination.baseUrl`을 고치세요. 기존 HTTPS 게이트웨이는 `bun run provider omp https://gateway.example/v1`로 등록할 수 있습니다. MCP 도구는 아래의 `bun run connect omp`로 연결합니다.
 
 ---
 

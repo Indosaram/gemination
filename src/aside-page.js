@@ -1,0 +1,1719 @@
+// Runs in a local Aside REPL session that the driver owns. The driver supplies
+// request as JSON data with this program, which checks the account and defines
+// gemination.prepare, gemination.submit and gemination.finish. Submit checks
+// composer readiness and the requested picker before the driver rereads the
+// shared cooldown; the driver passes the time that read goes stale, and a
+// replacement sends only before it. Gemini starts answering after the call
+// that sent the prompt returns, so submit leaves the tabs open for finish.
+//
+// The driver stops at 115 s and Aside stops each call at 120 s. The driver
+// gives the reply 110 s from its own start, with time left to restore the
+// picker and close the tab even if connection and setup took time.
+//
+// Gemini Web sometimes accepts a prompt and shows its stop button without ever
+// starting a reply. At the later of 40 s after sending and the minimum send
+// interval, finish may ask for a resend if there is no chat ID or response,
+// at least 45 s remain, and request.allowResend is true. It keeps the
+// tab open. Prepare checks the first chat before and after opening a new tab.
+// Submit checks again before sending. If the first chat has started, finish
+// reads that reply. Otherwise the resend must leave 30 s to answer. Once the
+// replacement has sent, finish reads the first chat whose reply completes and
+// verifies; the original wins a tie.
+//
+// The model picker belongs to the account, so all its tabs show the same
+// checked mode. request.webModel names a listed mode by its data-mode-id and
+// label. Preparation checks that mode before and after filling the prompt.
+// Submit can reselect a changed preference up to three times across the request
+// and checks the picker again in the document that sends the prompt. A picker
+// mismatch stops the send with web_model_mismatch. When the request ends, the
+// account's previous mode is put back unless the account is no longer shown or
+// the user checked another mode meanwhile. A request whose Send was never
+// clicked puts it back in its own tab at the address where it changed the
+// picker, and a continuation in its saved chat. A fresh chat whose Send may
+// have been clicked, including one whose send result was lost or cancelled,
+// touches no chat: it opens one more tab at the account's chat root and puts
+// the choice back there, in the document that tab's first read checks, then
+// closes it. After Google's refusal nothing is put back. A configured default
+// ID is resolved to its picker label before using the same selection checks.
+// Continuations also preserve the preference from before opening the saved chat.
+//
+// A mode that offers thinking levels shows a thinking level row in the picker;
+// clicking it opens a submenu of levels with one selected. The reply frame
+// adds the levels of the checked mode when that submenu could be read, and an
+// empty list when the mode has no such row. request.webModel.thinking names a
+// level of the requested mode: submit selects it after the mode and sends only
+// when the reopened submenu shows it selected. When the request ends, the
+// account's previous level is put back, then its previous mode, each only
+// while the request's choice is still in place.
+const restorationBudget = 4_000;
+// A late Escape may use part of the cleanup window. Reserve the rest for
+// restoring the account’s original thinking level and model.
+const pickerDismissalGrace = 500;
+const restorationDeadline = request.driverDeadline - 1_000;
+// A fresh chat that selects a mode puts the account's choice back after its
+// reply in a new tab, which loads a page first, so it reserves this time.
+const rootRestorationBudget = 15_000;
+const restoresAtRoot = !request.continuation && Boolean(request.webModel || request.defaultModeId);
+const replyDeadline = restorationDeadline - (restoresAtRoot ? rootRestorationBudget : restorationBudget);
+let actionDeadline = replyDeadline;
+const resendDecisionDelay = Math.max(40_000, request.minSendIntervalMs ?? 0);
+const resendDecisionMargin = 45_000;
+const resendSendMargin = 30_000;
+// One bounded read of a chat that is not being waited on, such as the
+// original's eligibility check or a check for Google's challenge, gets this
+// time. A replacement's Send uses the freshness limit the host passes instead.
+const finalReadBudget = 1_000;
+// While two chats race, the chosen one's whole reply read (toolbar, Stop
+// button, account link and the reply evaluation) gets this time. A chat whose
+// toolbar already shows answers each of those few document calls in well under
+// a second, so two seconds is a wide margin that still leaves the other chat
+// nearly all of its time to verify.
+const candidateReadBudget = 2_000;
+// A response shows its toolbar once Gemini has finished writing it.
+const replyToolbar = "message-actions copy-button button";
+const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
+const matches = (await googleAccounts.list()).filter(
+  account => account.email.trim().toLowerCase() === request.email,
+);
+if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || matches[0].accountId < 0) {
+  throw new Error("account_unavailable");
+}
+const accountPath = "/u/" + matches[0].accountId + "/app";
+const chatRoot = "https://gemini.google.com" + accountPath;
+const continuation = request.continuation;
+const bindEditor = Boolean(continuation || request.includeConversation || request.defaultModeId);
+if (continuation && (!/^[A-Za-z0-9_-]{1,128}$/.test(continuation.id) ||
+    typeof continuation.id !== "string" || !Number.isInteger(continuation.turns) ||
+    continuation.turns < 1 || continuation.turns > 128 || !/^[a-f0-9]{64}$/.test(continuation.replyHash))) {
+  throw new Error("conversation_mismatch");
+}
+let savedHref;
+let prepared = false;
+let wanted = request.webModel;
+let cancelled = false;
+let googleSorry = false;
+let readyTab;
+let reselections = 0;
+let modelSelected = false;
+let cleanup;
+const closedTabs = new Set();
+// Each owned tab can move from the chat root to its first assigned ID. Any
+// observation, of the tab handle or the document, pins the first ID it sees;
+// a later other ID, or a document at the root after one, is refused. A
+// replacement tab has its own conversation.
+const replyChatIds = new WeakMap();
+let tab;
+// While a fresh chat's choices are put back at the chat root, tab is the
+// cleanup tab there and heldTab the request's own tab.
+let heldTab;
+let stalled;
+// After a replacement has sent, both chats hold this prompt. Each chat in the
+// race stays open until a reply is verified or the request ends.
+let raced = [];
+// The tabs opened for the request's chats, which the submit frame reports.
+// The cleanup tab at the chat root is not one of them.
+let navigations = 0;
+let sentAt;
+// Set once a send action is issued to its document. A result that shows the
+// document did not click Send clears it; a lost or cancelled result leaves it
+// set.
+let sendStarted = false;
+let canResend = !continuation && request.allowResend === true;
+// The modes listed for the current chat, and the mode and level to put back.
+let models;
+// A native receipt requires readable picker settings for this tab's run.
+let canResume = false;
+let restore;
+let changingPreference;
+let restoring;
+let savedPreference;
+// Set once the host reports a shared Google cooldown.
+let sharedCooldown = false;
+
+function active() {
+  if (googleSorry) throw new Error("google_sorry");
+  if (cancelled) throw new Error("browser_cancelled");
+}
+
+async function closeOwned(chat) {
+  if (!chat || closedTabs.has(chat)) return;
+  closedTabs.add(chat);
+  await closeTab(chat);
+}
+
+// Google answers unusual traffic from a network with its /sorry/ page instead
+// of Gemini. The program never interacts with that page: it throws
+// google_sorry, and the gateway stops every account on the machine for a
+// cooldown.
+function checkGooglePage(href) {
+  const url = new URL(href);
+  if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
+}
+
+// Exact URLs bind saved chats and editors. Restoration at the chat root binds
+// the document the cleanup tab's first read checks: its exact address there,
+// and the token that document holds, which checkBoundDocument compares.
+function checkAddress(href, freshChat, expectedLocation = savedHref) {
+  checkGooglePage(href);
+  const url = new URL(href);
+  const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
+  const correctPath = url.pathname === chatRoot || ((!freshChat || expectedLocation) && url.pathname.startsWith(chatRoot + "/"));
+  if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
+  if (!expectedLocation) return;
+  if (href !== (typeof expectedLocation === "string" ? expectedLocation : expectedLocation.root)) {
+    throw new Error("conversation_mismatch");
+  }
+}
+
+// A document read in the cleanup tab must be the document bound at the root:
+// a reload, another document or a navigation of it holds no matching token.
+function checkBoundDocument(read, location) {
+  if (typeof location?.root === "string" && read.rootToken !== location.token) throw new Error("conversation_mismatch");
+}
+
+function chatIdFromPath(url) {
+  const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
+  const suffix = url.pathname.slice(root.length + 1);
+  return url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
+}
+
+function savedChatId(href) {
+  const url = new URL(href);
+  return !url.search && !url.hash ? chatIdFromPath(url) : undefined;
+}
+
+// Pins the first chat ID any observation of this tab sees. A pinned ID only
+// narrows where a reply or restoration may act; it never proves that a chat
+// shows the request's turn.
+function observeReplyAddress(chat, href, fromDocument) {
+  checkAddress(href, false);
+  const url = new URL(href);
+  const id = chatIdFromPath(url);
+  const assigned = replyChatIds.get(chat);
+  if (!id) {
+    checkAddress(href, true);
+    // The tab handle can still report the root after the DOM acquired an ID.
+    if (fromDocument && assigned) throw new Error("conversation_mismatch");
+  } else if (assigned && id !== assigned) {
+    throw new Error("conversation_mismatch");
+  } else {
+    replyChatIds.set(chat, id);
+  }
+  return id;
+}
+
+async function chatStarted(chat, deadline) {
+  const state = await inspectChat("progress", deadline, chat);
+  if (state.turns || chatIdFromPath(new URL(state.href))) return true;
+  if (bindEditor && !state.sent) throw new Error("conversation_mismatch");
+  return false;
+}
+
+// Throws account_mismatch unless the account link's label names this account.
+function checkLabel(label) {
+  const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+  if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
+}
+
+async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline) {
+  checkAddress(tab.url(), freshChat, expectedHref);
+  const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }), deadline);
+  const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline);
+  checkLabel(label);
+}
+
+// Google can show its challenge inside the Gemini document as well as on its
+// /sorry/ page. Nothing is sent from, or recovered past, a document showing one.
+const challengeSelector = 'iframe[src*="recaptcha"], #captcha-form, form[action*="sorry"]';
+
+// Read a document's address, account and any visible challenge without
+// waiting for a locator. A visible challenge stops the request.
+async function readDocument(chat, deadline) {
+  const current = await beforeDeadline(() => evaluateBeforeDeadline(() => chat.evaluate(selector => {
+    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
+      !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+      Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    return { href: location.href, label: account?.getAttribute("aria-label"), challenge };
+  }, challengeSelector), deadline), deadline, chat);
+  if (current.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
+  return current;
+}
+
+async function verifyDispatchAccount(freshChat = true, expectedLocation = savedHref, deadline = actionDeadline) {
+  const current = await readDocument(tab, deadline);
+  checkAddress(current.href, freshChat, expectedLocation);
+  checkLabel(current.label);
+  remainingTime(deadline);
+  return current.href;
+}
+
+function isTimeout(error) {
+  return /time(?:d )?out/i.test(String(error?.message));
+}
+
+function remainingTime(deadline = actionDeadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error("browser_timeout");
+  return remaining;
+}
+
+// Gemini's reply waits share the remaining budget: run gets the milliseconds
+// left. A timeout is reported as browser_timeout so the gateway can answer 504
+// instead of a generic failure.
+async function beforeDeadline(run, deadline = actionDeadline, chat = tab) {
+  try {
+    return await run(remainingTime(deadline));
+  } catch (error) {
+    if (isTimeout(error)) {
+      checkGooglePage(chat.url());
+      throw new Error("browser_timeout");
+    }
+    throw error;
+  }
+}
+
+// Aside does not take an evaluation timeout. Bound the wait so cleanup can
+// still run. An action also checks its deadline inside the document.
+async function evaluateBeforeDeadline(run, deadline = actionDeadline) {
+  let timer;
+  try {
+    const timeout = remainingTime(deadline);
+    return await Promise.race([
+      run(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("browser_timeout")), timeout); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const modeMenu = '[data-test-id="bard-mode-menu-button"]';
+const modeItems = '[role="menuitemradio"][data-mode-id]';
+const checkedMode = modeItems + '[aria-checked="true"]';
+const levelRow = '.cdk-overlay-pane [value="thinking_level"]';
+function pickerTimeout(deadline = actionDeadline) {
+  const end = cancelled ? Math.min(deadline, actionDeadline) : deadline;
+  return Math.min(5_000, remainingTime(end));
+}
+
+async function openPicker(deadline) {
+  const checked = tab.locator(checkedMode);
+  if (!(await evaluateBeforeDeadline(() => checked.isVisible(), deadline))) {
+    await tab.locator(modeMenu).click({ timeout: pickerTimeout(deadline) });
+  }
+  return checked;
+}
+
+// Closes the open picker.
+async function closePicker(deadline) {
+  checkGooglePage(tab.url());
+  const checked = tab.locator(checkedMode);
+  if (!(await evaluateBeforeDeadline(() => checked.isVisible(), deadline))) return false;
+  try {
+    await checked.press("Escape", { timeout: pickerTimeout(deadline) });
+    await checked.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
+    return true;
+  } catch (error) {
+    checkGooglePage(tab.url());
+    if (!isTimeout(error) || await evaluateBeforeDeadline(() => checked.isVisible(), deadline)) throw error;
+    return false;
+  }
+}
+
+// Opens the thinking level submenu of the checked mode in the open picker and
+// reads its levels in menu order. A mode without the row has no levels. The
+// row names its submenu by ID; any other ID would change the selector. Like
+// modes, levels are menuitemradio items whose name is the .label of their
+// .label-container; the .sublabel beside it describes the item.
+async function openLevels(deadline) {
+  const row = tab.locator(levelRow);
+  if (!(await evaluateBeforeDeadline(() => row.count(), deadline))) return { levels: [] };
+  const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout(deadline) });
+  if (!/^[\w-]+$/.test(menu ?? "")) throw new Error("web_model_mismatch");
+  const items = tab.locator('[id="' + menu + '"] [role="menuitemradio"]');
+  const first = items.nth(0);
+  if (!(await evaluateBeforeDeadline(() => first.isVisible(), deadline))) await row.click({ timeout: pickerTimeout(deadline) });
+  await first.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
+  // Bind all levels, the owning mode and the account to the same DOM read.
+  const observed = await evaluateBeforeDeadline(() => first.evaluate((node, menuId) => {
+    const page = node.ownerDocument;
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
+    const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+    const menu = page.getElementById(menuId);
+    const levels = menu?.contains(node) ? Array.from(menu.querySelectorAll('[role="menuitemradio"]'), item => ({
+      label: (item.querySelector(".label-container > .label")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+      selected: item.classList.contains("selected") || item.getAttribute("aria-checked") === "true",
+    })) : [];
+    const mode = row?.getAttribute("aria-controls") === menuId && checked.length === 1 ? checked[0].getAttribute("data-mode-id") : undefined;
+    const bound = page[Symbol.for("gemination.rootRestoration")];
+    return { href: page.location.href, label: account?.getAttribute("aria-label"), mode, levels, rootToken: bound && !bound.moved ? bound.token : undefined };
+  }, menu), deadline);
+  const { levels } = observed;
+  const labels = new Set(levels.map(level => level.label));
+  if (labels.has("") || labels.size !== levels.length || levels.filter(level => level.selected).length !== 1) {
+    throw new Error("web_model_mismatch");
+  }
+  return { items, levels, observed };
+}
+
+function readMode(node, includeDocument) {
+  const mode = {
+    id: node.getAttribute("data-mode-id"),
+    label: (node.querySelector(".label-container > .label")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+  };
+  if (!includeDocument) return mode;
+  const page = node.ownerDocument;
+  const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  // The token of a cleanup tab's bound root document, until it navigates.
+  const bound = page[Symbol.for("gemination.rootRestoration")];
+  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), rootToken: bound && !bound.moved ? bound.token : undefined };
+}
+
+// Opens the picker, reads the checked mode ID and the listed modes in menu
+// order, with the thinking levels of the checked mode when levelsOf(id)
+// holds, and closes it again. Levels that cannot be read stay unknown.
+async function readPicker(levelsOf = () => false, options = {}) {
+  const { deadline } = options;
+  try {
+    const first = await readPickerOnce(levelsOf, options);
+    if (first.picker) return first.picker;
+
+    // The tab handle can lag behind the document. Reopen only in the chat
+    // that owned the checked row, without attributing new choices to navigation.
+    await verifyDispatchAccount(false, first.location, deadline);
+    const second = await readPickerOnce(levelsOf, { deadline, expectedLocation: first.location });
+    remainingTime(deadline);
+    if (second.picker) return second.picker;
+    throw new Error("web_model_mismatch");
+  } catch (error) {
+    // A locator may time out on its own before the request deadline.
+    if (isTimeout(error)) remainingTime(deadline);
+    throw error;
+  }
+}
+
+async function readPickerOnce(levelsOf, { original, deadline, expectedLocation }) {
+  const checked = await openPicker(deadline);
+  const requiredLocation = expectedLocation ?? (original ? savedHref : null);
+  const freshRoot = Boolean(continuation && !savedHref && !expectedLocation);
+  let location;
+  let dismissed;
+  let id;
+  let levels;
+  const listed = [];
+  try {
+    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
+    // Navigation may change the saved preference before the menu finishes loading.
+    const selected = await evaluateBeforeDeadline(() => checked.evaluate(readMode, true), deadline);
+    checkAddress(selected.href, freshRoot, requiredLocation);
+    checkBoundDocument(selected, requiredLocation);
+    checkLabel(selected.account);
+    location = expectedLocation ?? selected.href;
+    id = selected.id;
+    if (original && id !== original.id && /^[a-f0-9]{16}$/.test(id)) {
+      savedPreference = { mode: { original: original.id, selected: id, applied: true } };
+    }
+    const items = tab.locator(modeItems);
+    for (let i = 0, count = await evaluateBeforeDeadline(() => items.count(), deadline); i < count; i++) {
+      listed.push(await evaluateBeforeDeadline(() => items.nth(i).evaluate(readMode), deadline));
+    }
+    if (levelsOf(id)) {
+      let observed;
+      try {
+        ({ levels, observed } = await openLevels(deadline));
+      } catch {
+        // The checked mode's levels stay unknown.
+      }
+      if (observed) {
+        checkAddress(observed.href, false, location);
+        checkBoundDocument(observed, location);
+        checkLabel(observed.label);
+        if (observed.mode !== id) throw new Error("web_model_mismatch");
+      }
+      if (original && original.id === id) {
+        const before = selectedLevel(original);
+        const selected = selectedLevel({ levels });
+        if (before !== selected) {
+          if (!before || !selected) throw new Error("web_model_mismatch");
+          savedPreference = { level: { mode: id, original: before, selected } };
+        }
+      }
+    }
+    const current = await evaluateBeforeDeadline(() => checked.evaluate(readMode, true), deadline);
+    checkAddress(current.href, false, location);
+    checkBoundDocument(current, location);
+    checkLabel(current.account);
+    if (current.id !== id || !listed.some(mode => mode.id === current.id && mode.label === current.label)) {
+      throw new Error("web_model_mismatch");
+    }
+    if (original || expectedLocation) await verifyDispatchAccount(false, location, deadline);
+  } finally {
+    const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + pickerDismissalGrace, restorationDeadline);
+    dismissed = await closePicker(closeDeadline);
+  }
+  if (!dismissed) return { location };
+  const ids = new Set(listed.map(mode => mode.id));
+  if (!ids.has(id) || ids.size !== listed.length || listed.some(mode => !/^[a-f0-9]{16}$/.test(mode.id) || !mode.label)) {
+    throw new Error("web_model_mismatch");
+  }
+  return { location, picker: { id, listed, levels, location } };
+}
+
+function selectedLevel(picker) {
+  return picker.levels?.find(level => level.selected)?.label;
+}
+
+// The listed modes, with the checked mode's thinking levels when they were read.
+function described(picker) {
+  return picker.listed.map(mode => mode.id === picker.id && picker.levels
+    ? { ...mode, thinking: picker.levels.map(level => level.label) }
+    : mode);
+}
+
+async function clickPickerOption(option, target, { restoring, deadline, location }) {
+  const href = tab.url();
+  checkAddress(href, !restoring, restoring ? location : savedHref);
+  const expectedLocation = location ?? savedHref ?? href;
+  const clickDeadline = Date.now() + pickerTimeout(deadline);
+  if (!restoring) active();
+  // Resolve the exact item, verify its document and capture the displaced
+  // preference in the same operation that clicks it. A challenge visible in
+  // that document stops the click.
+  const current = await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
+    const page = node.ownerDocument;
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const state = { href: page.location.href, account: account?.getAttribute("aria-label"), clicked: false };
+    const view = page.defaultView;
+    if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
+        !item.closest('[aria-hidden="true"], [inert]') && view?.getComputedStyle(item).visibility === "visible" &&
+        Array.from(item.getClientRects()).some(rect => rect.width > 0 && rect.height > 0))) return { ...state, challenge: true };
+    const email = state.account?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+    if (email?.toLowerCase() !== expected.email || !node.isConnected || view?.document !== page) return state;
+    if (typeof expected.location === "string") {
+      if (state.href !== expected.location) return state;
+    } else {
+      // A restoring click at the chat root needs the document bound there,
+      // which no navigation has left since.
+      const bound = page[Symbol.for("gemination.rootRestoration")];
+      if (state.href !== expected.location.root || !bound || bound.moved || bound.token !== expected.location.token) return state;
+    }
+    const modes = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
+    const mode = modes.length === 1 ? modes[0].getAttribute("data-mode-id") : undefined;
+    if (!/^[a-f0-9]{16}$/.test(mode ?? "") || (expected.mode && mode !== expected.mode)) return state;
+    const title = item => item.querySelector(".label-container > .label")?.textContent?.replace(/\s+/g, " ").trim();
+    const { target } = expected;
+    let original = mode;
+    if (target.level !== undefined) {
+      if (expected.label && title(modes[0]) !== expected.label) return state;
+      const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+      const menu = page.getElementById(row?.getAttribute("aria-controls") ?? "");
+      if (node.getAttribute("role") !== "menuitemradio" || !menu?.contains(node)) return state;
+      const items = Array.from(menu.querySelectorAll('[role="menuitemradio"]'));
+      const selected = items.filter(item => item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
+      const label = item => (item.querySelector(".label-container > .label")?.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (selected.length !== 1 || label(node) !== target.level || items.filter(item => label(item) === target.level).length !== 1) return state;
+      original = label(selected[0]);
+      if (!original || (expected.level && original !== expected.level)) return state;
+    } else if (node.getAttribute("data-mode-id") !== target.mode || (expected.label && title(node) !== expected.label)) {
+      return state;
+    }
+    if (Date.now() >= expected.deadline) return { ...state, expired: true };
+    const clicked = original !== (target.level ?? target.mode);
+    if (clicked) node.click();
+    return { ...state, clicked, original };
+  }, {
+    email: request.email, deadline: clickDeadline, location: expectedLocation, target, challenge: challengeSelector,
+    mode: restoring?.mode ?? (target.level === undefined ? undefined : wanted.id),
+    label: restoring ? undefined : wanted.label, level: restoring?.level?.selected,
+  }), clickDeadline);
+  if (current.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
+  checkAddress(current.href, !restoring, expectedLocation);
+  checkLabel(current.account);
+  if (current.expired) throw new Error("browser_timeout");
+  if (!restoring) {
+    if (!current.original) throw new Error("web_model_mismatch");
+    if (current.clicked) {
+      // Cleanup before a send finds no chat ID, so it binds to this address.
+      if (target.level === undefined) restore = { ...restore, location: expectedLocation, mode: { original: current.original, selected: target.mode } };
+      else restore = { ...restore, location: expectedLocation, level: { mode: wanted.id, original: current.original, selected: target.level } };
+    }
+  }
+  return current.clicked;
+}
+
+// Clicks a listed mode, which also closes the picker.
+async function chooseMode(id, { restoring, deadline, location } = {}) {
+  await openPicker(deadline);
+  const option = tab.locator('[role="menuitemradio"][data-mode-id="' + id + '"]');
+  try {
+    if (await clickPickerOption(option, { mode: id }, { restoring, deadline, location })) {
+      await option.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
+      return;
+    }
+  } catch (error) {
+    if (restoring && !isIdentityFailure(error)) await closePicker(deadline);
+    throw error;
+  }
+  await closePicker(deadline);
+}
+
+// Clicks a thinking level of the checked mode and closes the picker when the
+// click leaves it open.
+async function chooseLevel(label, { restoring, deadline, location } = {}) {
+  await openPicker(deadline);
+  let clicked;
+  try {
+    const { items, levels } = await openLevels(deadline);
+    const index = levels.findIndex(level => level.label === label);
+    if (index < 0) throw new Error("web_model_mismatch");
+    clicked = await clickPickerOption(items.nth(index), { level: label }, { restoring, deadline, location });
+  } catch (error) {
+    if (!isIdentityFailure(error)) await closePicker(deadline);
+    throw error;
+  }
+  if (clicked) {
+    try {
+      // Leave time to close a menu that stays open and restore the mode.
+      const timeout = Math.min(restoring ? 500 : 5_000, pickerTimeout(deadline));
+      await tab.locator(checkedMode).waitFor({ state: "hidden", timeout });
+      return;
+    } catch {
+      // Some level choices leave the picker open.
+    }
+  }
+  await closePicker(deadline);
+}
+
+function listsMode(picker, wanted) {
+  return picker.listed.some(mode => mode.id === wanted.id && mode.label === wanted.label);
+}
+
+async function readWebModel(deadline = actionDeadline) {
+  try {
+    const picker = await readPicker(id => id === wanted.id && wanted.thinking !== undefined, { deadline, expectedLocation: savedHref });
+    remainingTime(deadline);
+    if (!listsMode(picker, wanted) ||
+        (picker.id === wanted.id && wanted.thinking !== undefined && !picker.levels?.some(level => level.label === wanted.thinking))) {
+      throw new Error("web_model_mismatch");
+    }
+    return picker;
+  } catch (error) {
+    pickerFailure(error, deadline);
+  }
+}
+
+function pickerFailure(error, deadline) {
+  checkGooglePage(tab.url());
+  if (isIdentityFailure(error) || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
+  remainingTime(deadline);
+  throw new Error("web_model_mismatch");
+}
+
+function isWantedModel(picker) {
+  return picker.id === wanted.id && (wanted.thinking === undefined || selectedLevel(picker) === wanted.thinking);
+}
+
+async function armDispatchPicker(deadline, observedDrift = false) {
+  active();
+  const picker = await readWebModel(deadline);
+  if (stalled && await resumeFirstChat()) return false;
+  try {
+    if (!isWantedModel(picker)) {
+      await applyWebModel(picker, deadline);
+    } else if (observedDrift) {
+      // Only a change that persists across the two observations is reselected.
+      throw new Error("web_model_mismatch");
+    }
+    // Leave the menu open for the same-document check after the host rereads
+    // the cooldown. The earlier read may have retried a dismissed menu.
+    const checked = await openPicker(deadline);
+    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
+    if (wanted.thinking !== undefined) {
+      const selected = await evaluateBeforeDeadline(() => checked.evaluate(readMode, true), deadline);
+      checkAddress(selected.href, true);
+      checkLabel(selected.account);
+      if (selected.id === wanted.id) await openLevels(deadline);
+    }
+    remainingTime(deadline);
+    readyTab = tab;
+  } catch (error) {
+    pickerFailure(error, deadline);
+  }
+  return !(stalled && await resumeFirstChat());
+}
+
+// Returns only when the picker shows request.webModel checked under its label,
+// at its thinking level when it names one.
+async function selectWebModel() {
+  const id = wanted?.id ?? request.defaultModeId;
+  const picker = await readPicker(checked => canResume || checked === id, { expectedLocation: savedHref });
+  canResume &&= picker.levels !== undefined;
+  wanted ??= picker.listed.find(mode => mode.id === id);
+  if (!wanted || !listsMode(picker, wanted)) throw new Error("web_model_mismatch");
+  await applyWebModel(picker, actionDeadline);
+}
+
+async function applyWebModel(initial, deadline) {
+  const levelsOf = checked => checked === wanted.id;
+  let picker = initial;
+  const options = { deadline, expectedLocation: savedHref };
+  if (modelSelected && !isWantedModel(picker)) {
+    if (reselections >= 3) throw new Error("web_model_mismatch");
+    reselections++;
+  }
+  if (picker.id !== wanted.id) {
+    if (restore?.mode) delete restore.mode;
+    await chooseMode(wanted.id, { deadline });
+    picker = await readPicker(levelsOf, options);
+    if (picker.id !== wanted.id || !listsMode(picker, wanted)) throw new Error("web_model_mismatch");
+    if (restore?.mode) {
+      restore.mode.applied = true;
+      if (savedPreference?.mode) {
+        if (restore.mode.original === savedPreference.mode.selected) restore.mode.original = savedPreference.mode.original;
+        savedPreference = undefined;
+      }
+    }
+  }
+  if (wanted.thinking !== undefined) {
+    if (!picker.levels?.some(level => level.label === wanted.thinking)) throw new Error("web_model_mismatch");
+    if (selectedLevel(picker) !== wanted.thinking) {
+      if (restore?.level) delete restore.level;
+      await chooseLevel(wanted.thinking, { deadline });
+      picker = await readPicker(levelsOf, options);
+      if (!listsMode(picker, wanted) || !isWantedModel(picker)) {
+        throw new Error("web_model_mismatch");
+      }
+      // Coalesce both changes to this one setting. A user can legitimately
+      // choose the intermediate saved-chat level while the request is running.
+      if (restore?.level && savedPreference?.level?.mode === wanted.id) {
+        if (restore.level.original === savedPreference.level.selected) restore.level.original = savedPreference.level.original;
+        savedPreference = undefined;
+      }
+    }
+  }
+  canResume &&= picker.levels !== undefined;
+  models = described(picker);
+  modelSelected = true;
+}
+
+// Puts the account's previous thinking level and then its previous mode back
+// once. It touches the picker only while it shows this account and the
+// request's choice is still in place, and it never replaces the request's own
+// outcome.
+function putBack() {
+  return restoring ??= restorePreferences();
+}
+
+async function restorePreferences() {
+  // A fresh chat whose Send may have been clicked touches no chat: its choices
+  // go back in a cleanup tab at the account's chat root, which is never opened
+  // after cancellation or once the host reported a shared cooldown. After
+  // Google's refusal no picker is touched at all.
+  const atRoot = !continuation && (sentAt !== undefined || sendStarted);
+  if (!cancelled) actionDeadline = Math.min(Date.now() + (atRoot ? rootRestorationBudget : restorationBudget), restorationDeadline);
+  if (![restore, savedPreference].some(pending => pending?.mode || pending?.level)) return;
+  if (googleSorry || (atRoot && sharedCooldown)) return;
+  // Set once a restoring click was attempted.
+  let restored = false;
+  try {
+    // Preferences belong to the account. Each action binds to the saved chat's
+    // exact address for a continuation, before any send to the address where
+    // the request changed the picker, and after a fresh chat sent to the
+    // cleanup tab's bound root document.
+    const options = { expectedLocation: atRoot ? await openRootTab() : savedHref ?? restore?.location };
+    const accountLocation = atRoot ? options.expectedLocation : savedHref;
+    for (const pending of [restore, savedPreference]) {
+      if (!pending?.mode && !pending?.level) continue;
+      await verifyAccount(false, accountLocation);
+      let picker = await readPicker(id => pending.level?.mode === id, options);
+      if (pending.level && picker.id === pending.level.mode && selectedLevel(picker) === pending.level.selected) {
+        restored = true;
+        await chooseLevel(pending.level.original, { location: picker.location, restoring: { mode: picker.id, level: pending.level } });
+        if (!pending.mode) continue;
+        await verifyAccount(!continuation, accountLocation);
+        picker = await readPicker(undefined, options);
+      }
+      if (pending.mode) {
+        if (picker.id === pending.mode.selected) {
+          if (picker.id !== pending.mode.original) {
+            restored = true;
+            await chooseMode(pending.mode.original, { location: picker.location, restoring: { mode: picker.id } });
+          }
+        } else if (pending.mode.applied || picker.id !== pending.mode.original) break;
+      }
+    }
+    // Report the picker as restoration left it, read in the same tab and
+    // document with the same address and account checks. The driver passes
+    // this frame over; the Aside session output keeps it as the record of the
+    // restored choice. level is the selected label, or null when the mode has
+    // no level row or its submenu could not be read; levelsRead tells those
+    // apart.
+    if (restored) {
+      const after = await readPicker(() => true, options);
+      console.log("GEMINATION_RESTORED/1 " + JSON.stringify({ mode: after.id, level: selectedLevel(after) ?? null, levelsRead: after.levels !== undefined }));
+    }
+  } catch {
+    // The request's outcome stands if the picker or account is no longer available.
+  } finally {
+    if (heldTab) {
+      const cleanupTab = tab;
+      tab = heldTab;
+      heldTab = undefined;
+      // The cleanup tab is read for Google's refusal before it closes.
+      if (!googleSorry) await checkForRefusal(cleanupTab, Math.min(restorationDeadline, Date.now() + finalReadBudget)).catch(() => {});
+      // A close that never settles cannot hold the request's outcome.
+      await closeAll([cleanupTab]);
+    }
+  }
+}
+
+// Opens the cleanup tab at the account's chat root within the restoration
+// deadline and binds the document it shows. One read of that document checks
+// that it is at the exact chat root address and shows this account and no
+// challenge, and stores a token there; any navigation of the document clears
+// it, and a reload or another document holds none. The token ties every later
+// picker read and click to the document that read checked. Without the
+// Navigation API nothing is bound.
+async function openRootTab() {
+  const timeout = remainingTime();
+  const opening = openOwnedTab(chatRoot);
+  let timer;
+  const opened = await Promise.race([
+    opening,
+    new Promise(resolve => { timer = setTimeout(resolve, timeout); }),
+  ]).finally(() => clearTimeout(timer));
+  if (!opened) {
+    // A tab that arrives after the deadline gets no picker work and closes
+    // when it arrives.
+    opening.then(closeQuietly, () => {});
+    throw new Error("browser_timeout");
+  }
+  heldTab = tab;
+  tab = opened;
+  checkGooglePage(tab.url());
+  // The account link shows once Gemini has loaded. This wait only paces the
+  // read below, which checks the document it binds.
+  const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
+  const roots = matches[0].accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
+  const bound = await evaluateBeforeDeadline(() => tab.evaluate(({ email, roots, selector }) => {
+    const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const label = link?.getAttribute("aria-label");
+    const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
+      !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+      Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    const state = { href: location.href, label, challenge };
+    const key = Symbol.for("gemination.rootRestoration");
+    if (challenge || !roots.includes(location.href) || label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase() !== email ||
+        document[key] || typeof navigation === "undefined") return state;
+    const binding = { token: crypto.randomUUID(), moved: false };
+    navigation.addEventListener("navigate", () => { binding.moved = true; });
+    document[key] = binding;
+    return { ...state, token: binding.token };
+  }, { email: request.email, roots, selector: challengeSelector }));
+  if (bound.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
+  checkAddress(bound.href, true);
+  checkLabel(bound.label);
+  if (!roots.includes(bound.href) || !bound.token) throw new Error("conversation_mismatch");
+  return { root: bound.href, token: bound.token };
+}
+
+// Runs inside the tab. History checks and replies use precisely the same
+// Markdown renderer.
+function inspectTurn(root, spec) {
+  // A document-level call passes only its spec. Progress and reply reads and a
+  // legacy request's dispatch act on the document. A bound send uses the editor
+  // its history check stored, so it never waits for a locator to resolve.
+  if (typeof root?.email === "string") {
+    spec = root;
+    root = spec.action === "send" && !spec.legacy ? document[Symbol.for("gemination.verifiedTurn")]?.editor : undefined;
+  }
+  // Recover fenced code as well as prose. Gemini renders fences as HTML and
+  // drops their labels. The gateway runs only a column-0 fence carrying the
+  // request nonce, so quoted and listed content keeps its markdown prefix.
+  // A list item continues at four spaces, so no fence inside it can open
+  // or close a top-level fence. Only a rendered code block may write a
+  // fence line: its lines carry a private marker while rendering, and any
+  // other line that would open or close a fence, such as backticks or
+  // tildes written in a paragraph, is escaped with a backslash.
+  const own = String.fromCharCode(1);
+  function prefixLines(text, first, rest) {
+    return text.split("\n").map((line, index) => (index ? rest : first) + line).join("\n");
+  }
+  function render(node) {
+    if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
+    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
+    if (node.matches("code-block,pre")) {
+      const pre = node.matches("pre") ? node : node.querySelector("pre");
+      if (pre) {
+        const code = pre.querySelector("code") || pre;
+        const content = (code.textContent || "").replaceAll(own, "");
+        const tag = [code, pre, node].flatMap(el => [el.getAttribute("data-language"),
+          ...Array.from(el.classList).filter(c => c.startsWith("language-")).map(c => c.slice(9))])
+          .find(value => value && /^[\w+#.-]{1,40}$/.test(value));
+        const fenceLength = Array.from(content.matchAll(/\x60+/g)).reduce((size, run) => Math.max(size, run[0].length + 1), 3);
+        const fence = String.fromCharCode(96).repeat(fenceLength);
+        return "\n\n" + prefixLines(fence + (tag || "") + "\n" + content.trimEnd() + "\n" + fence, own, own) + "\n\n";
+      }
+    }
+    const children = Array.from(node.childNodes, render).join("");
+    if (node.matches("br")) return "\n";
+    if (node.matches("li")) return "\n" + prefixLines(children.trim(), "- ", "    ");
+    if (node.matches("blockquote")) return "\n\n" + prefixLines(children.trim(), "> ", "> ") + "\n\n";
+    if (node.matches("td,th")) return children.trim() + "\t";
+    if (node.matches("code")) return String.fromCharCode(96) + children + String.fromCharCode(96);
+    if (node.matches("a[href]")) return "[" + children + "](" + node.getAttribute("href").replaceAll(own, "") + ")";
+    if (node.matches("p,div,section,tr,ul,ol,h1,h2,h3,h4,h5,h6")) return "\n\n" + children.trim() + "\n\n";
+    return children;
+  }
+
+  function renderBlock(root) {
+    return Array.from(root.childNodes, render).join("").trim().split("\n")
+      .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(\x60{3}|~{3})/, "$1\\$2"))
+      .join("\n").replaceAll(own, "");
+  }
+  // The text a user turn displays, laid out as innerText would: block-level
+  // elements, `br` and Gemini's one-element-per-line rendering break lines.
+  // Screen-reader labels (clipped to one pixel or classed for screen readers),
+  // control icons and text that is not displayed or not visible do not count.
+  function shownText(node, shown = true) {
+    if (node.nodeType === Node.TEXT_NODE) return shown ? node.textContent || "" : "";
+    if (node.nodeType !== 1 || node.matches('button,script,style,mat-icon,[aria-hidden="true"],.cdk-visually-hidden,[class*="screen-reader"]')) return "";
+    const style = getComputedStyle(node);
+    if (style.display === "none") return "";
+    const boxes = Array.from(node.getClientRects());
+    if (boxes.length && boxes.every(box => box.width <= 1 && box.height <= 1)) return "";
+    if (node.matches("br")) return "\n";
+    const text = Array.from(node.childNodes, child => shownText(child, style.visibility === "visible")).join("");
+    return /^(?:inline|contents)/.test(style.display) && !node.matches(".query-text-line") ? text : "\n" + text + "\n";
+  }
+  const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  const identity = { href: location.href, label: account?.getAttribute("aria-label") };
+  const visible = node => node.isConnected && node.ownerDocument === document &&
+    !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+    Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+  const words = text => text.replace(/\s+/g, " ").trim();
+  // A challenge in a document that sends, in a chat that has not answered, or
+  // in the chat whose reply is read stops every send, including a replacement.
+  if ((spec.action === "send" || spec.action === "ready" || spec.action === "progress" || spec.action === "reply") &&
+      Array.from(document.querySelectorAll(spec.challengeSelector)).some(visible)) {
+    return { ...identity, challenge: true };
+  }
+  const email = identity.label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+  if (email?.toLowerCase() !== spec.email) return { ...identity, error: "account_mismatch" };
+  const binding = Symbol.for("gemination.verifiedTurn");
+  const bound = document[binding];
+  // An unmounted bound editor returns the send to the host, which rechecks the
+  // composer and the shared cooldown before another send.
+  if (spec.action === "send" && !spec.legacy && root?.isConnected === false) return { ...identity, waitingForSend: true };
+  const editorAction = spec.action !== "progress" && spec.action !== "reply";
+  if ((!spec.legacy && ((editorAction && (root?.ownerDocument !== document || !root.isConnected)) || document.defaultView?.document !== document)) ||
+      (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
+  const responses = document.querySelectorAll("model-response");
+  const turns = responses.length;
+  // Gemini adds the user turn it sends, then its response. The first user turn
+  // that was not in this document before Send is this request's turn only if
+  // it exists before the document first starts a navigation to a different
+  // chat path. A fresh chat's ID may arrive in the same task as the turn, as
+  // long as the turn mounts first; a foreign chat opened in the tab navigates
+  // before its turns mount. The path that navigation commits to is the chat
+  // of this turn, and a document that later leaves it no longer shows the
+  // request's chat. A response belongs to this request only if it directly
+  // follows that element, the element displays exactly this prompt, and no
+  // later user turn exists. Without that evidence the reply is unproven.
+  if (bound?.sent) {
+    // A document that fails these checks never again proves its chat for the
+    // request, so neither a later read nor cleanup can treat it as the
+    // request's chat.
+    const mismatch = () => {
+      bound.mismatched = true;
+      return { ...identity, error: "conversation_mismatch" };
+    };
+    if (bound.mismatched || bound.movedAway || (bound.chatPath && location.pathname !== bound.chatPath)) return mismatch();
+    const response = responses[spec.turns];
+    if (response) {
+      const order = Array.from(document.querySelectorAll("user-query, model-response"));
+      const at = order.indexOf(response);
+      if (!bound.query || bound.chatChanged || order[at - 1] !== bound.query ||
+          words(shownText(bound.query)) !== words(spec.prompt) || order.slice(at + 1).some(node => node.matches("user-query"))) {
+        return mismatch();
+      }
+    }
+  }
+  if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
+  if (spec.action === "historyState") {
+    const loading = document.readyState !== "complete" ||
+      Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>
+        !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
+        Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
+    return { ...identity, turns, loading };
+  }
+  if (spec.legacy && turns && spec.action !== "reply") return { ...identity, error: "expected_new_chat" };
+  if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
+  const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
+  const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
+  // This tab belongs to one request. Keep the authenticated text and editor in
+  // their own document so navigation or locator re-resolution loses the binding.
+  if (spec.action === "history") {
+    if (!spec.turns) {
+      document[binding] = { editor: root, href: identity.href, sent: false };
+      return identity;
+    }
+    if (!previous) return { ...identity, error: "conversation_mismatch" };
+    return crypto.subtle.digest("SHA-256", new TextEncoder().encode(previous)).then(buffer => {
+      const hash = Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");
+      if (hash !== spec.replyHash) return { ...identity, error: "conversation_mismatch" };
+      document[binding] = { editor: root, href: identity.href, previous, sent: false };
+      return identity;
+    });
+  }
+  // A reply, including a fresh chat's first one, needs the document that sent it.
+  if ((spec.turns || spec.action === "reply") && (!bound || previous !== bound.previous || bound.sent !== (spec.action === "reply"))) {
+    return { ...identity, error: "conversation_mismatch" };
+  }
+  if (spec.action === "send" || spec.action === "ready") {
+    if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root ||
+        (root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
+      return { ...identity, error: "conversation_mismatch" };
+    }
+    const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
+    if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
+    const model = spec.model;
+    if (model && buttons.length === 1) {
+      const checked = document.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
+      const mode = checked.length === 1 && visible(checked[0]) ? checked[0] : undefined;
+      // A dismissed menu is checked again before the next cooldown read.
+      if (!mode) return { ...identity, pickerClosed: true };
+      const id = mode.getAttribute("data-mode-id");
+      const label = mode.querySelector(".label-container > .label")?.textContent?.replace(/\s+/g, " ").trim();
+      if (!id || !label || id === model.id && label !== model.label) return { ...identity, error: "web_model_mismatch" };
+      if (id !== model.id) return { ...identity, pickerDrift: true };
+      if (model.thinking !== undefined) {
+        const row = document.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+        const menu = document.getElementById(row?.getAttribute("aria-controls") ?? "");
+        const levels = Array.from(menu?.querySelectorAll('[role="menuitemradio"]') ?? []).filter(visible);
+        if (!levels.length) return { ...identity, pickerClosed: true };
+        const selected = levels.filter(item => item.classList.contains("selected") || item.getAttribute("aria-checked") === "true");
+        const labelOf = item => item?.querySelector(".label-container > .label")?.textContent?.replace(/\s+/g, " ").trim();
+        if (selected.length !== 1 || !labelOf(selected[0]) || levels.filter(item => labelOf(item) === model.thinking).length !== 1) {
+          return { ...identity, error: "web_model_mismatch" };
+        }
+        if (labelOf(selected[0]) !== model.thinking) return { ...identity, pickerDrift: true };
+      }
+    }
+    // No await or live locator between this document's checks and its UI action.
+    if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
+    if (buttons.length !== 1) return { ...identity, waitingForSend: true };
+    if (spec.action === "ready") return identity;
+    // A legacy document is bound when it sends. The Navigation API's navigate
+    // event fires synchronously before a same-document navigation commits,
+    // including history.pushState and replaceState, so the first navigation to
+    // another path decides whether this request's turn already exists, before
+    // the page's own currententrychange handlers can render another chat. A
+    // same-path navigation (query or fragment) does not count. Until a turn is
+    // recorded, the observer records the first new user turn when no such
+    // navigation came first. Without the Navigation API nothing is recorded,
+    // which fails closed. That first navigation is taken as Gemini assigning
+    // the new chat's ID unless it is one an ID assignment never produces: a
+    // history traversal, or a chat this document already linked to at Send,
+    // since a new chat's ID cannot be linked before it exists. Residuals: a
+    // navigate listener the page registered earlier could synchronously mount
+    // another chat's turn in the same dispatch, before this listener runs; and
+    // a chat not linked at Send, opened by an in-app push or replace before
+    // the ID arrives, passes only if Gemini reuses this request's turn
+    // elements for it.
+    const sent = bound ?? {};
+    const navigation = globalThis.navigation;
+    let observer;
+    let navigated;
+    const stop = () => {
+      observer?.disconnect();
+      navigation?.removeEventListener("navigate", navigated);
+    };
+    if (navigation) {
+      const path = location.pathname;
+      const earlier = new Set(document.querySelectorAll("user-query"));
+      const isNew = node => node && !earlier.has(node);
+      // A link and a navigation name the same chat when their paths do after
+      // percent-decoding, with or without a trailing slash. A malformed escape
+      // names no chat.
+      const chatId = pathname => {
+        try {
+          return decodeURIComponent(pathname).match(/^(?:\/u\/\d+)?\/app\/([A-Za-z0-9_-]{1,128})\/?$/)?.[1];
+        } catch {
+          return undefined;
+        }
+      };
+      const linked = new Set();
+      for (const anchor of document.querySelectorAll("a[href]")) {
+        let id;
+        try {
+          // An anchor resolves against its document's base URL, which a
+          // <base href> can change.
+          id = chatId(new URL(anchor.getAttribute("href"), anchor.baseURI).pathname);
+        } catch {
+          // A link that is not a URL names no chat.
+        }
+        if (id) linked.add(id);
+      }
+      navigated = event => {
+        const destination = new URL(event.destination.url).pathname;
+        if (sent.chatPath) {
+          if (destination === sent.chatPath) return;
+          sent.movedAway = true;
+          stop();
+          return;
+        }
+        if (destination === path) return;
+        if (event.navigationType === "traverse" || linked.has(chatId(destination))) {
+          sent.chatChanged = true;
+          stop();
+          return;
+        }
+        if (!sent.query) {
+          sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
+          observer.disconnect();
+          if (!sent.query) {
+            sent.chatChanged = true;
+            stop();
+            return;
+          }
+        }
+        sent.chatPath = destination;
+      };
+      observer = new MutationObserver(records => {
+        if (sent.query || sent.chatChanged) return;
+        for (const { addedNodes } of records) {
+          for (const node of addedNodes) {
+            if (node.nodeType !== 1) continue;
+            const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
+            if (!isNew(query)) continue;
+            sent.query = query;
+            observer.disconnect();
+            return;
+          }
+        }
+      });
+      observer.observe(document, { childList: true, subtree: true });
+      navigation.addEventListener("navigate", navigated);
+    }
+    // A replacement sends only while the host's cooldown read is still fresh,
+    // and no chat sends after its Send deadline, which keeps a replacement's
+    // reply margin. Both checks follow all setup and immediately precede the
+    // click, in the same synchronous run; a failed check undoes the setup and
+    // binds nothing.
+    if (!(Date.now() < spec.deadline)) {
+      stop();
+      return { ...identity, error: "browser_timeout" };
+    }
+    if (spec.freshUntil !== undefined && !(Date.now() < spec.freshUntil)) {
+      stop();
+      return { ...identity, stale: true };
+    }
+    // A continuation's chat already has its path; a fresh chat's is the first
+    // other path it navigates to.
+    if (navigation && spec.turns) sent.chatPath = location.pathname;
+    sent.sent = true;
+    document[binding] = sent;
+    buttons[0].click();
+    return { ...identity, clicked: true };
+  }
+  return { ...identity, turns, text: read(responses[spec.turns]) };
+}
+
+// freshUntil limits a replacement's send to the time its cooldown read stays fresh.
+async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUntil = undefined) {
+  const dispatch = action === "ready" || action === "send";
+  const legacy = !bindEditor && (dispatch || action === "progress" || action === "reply");
+  const freshReply = !continuation && (action === "progress" || action === "reply");
+  const reportedHref = chat.url();
+  if (freshReply) observeReplyAddress(chat, reportedHref, false);
+  else if (dispatch) checkAddress(reportedHref, true);
+  const spec = {
+    action, legacy, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
+    replyHash: continuation?.replyHash, prompt: request.prompt, deadline, challengeSelector, freshUntil,
+    model: action === "send" ? wanted : undefined,
+    sendButton: '[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])',
+  };
+  if (legacy && dispatch) spec.sendButton += ', button.send-button:enabled:not([aria-disabled="true"])';
+  const result = await beforeDeadline(() => evaluateBeforeDeadline(() => {
+    // A send acts on its document at once, and progress and replies read the
+    // document. Only the editor's history checks wait for it to resolve.
+    if (action === "send") sendStarted = true;
+    if (legacy || action === "send" || action === "progress" || action === "reply") return chat.evaluate(inspectTurn, spec);
+    return chat.getByRole("textbox", { name: /Gemini/i }).evaluate(inspectTurn, spec);
+  }, deadline), deadline, chat);
+  if (action === "send") sendStarted = result.clicked === true;
+  if (result.challenge) {
+    googleSorry = true;
+    throw new Error("google_sorry");
+  }
+  checkAddress(result.href, action === "history" || dispatch);
+  checkLabel(result.label);
+  if (result.error && action !== "send") throw new Error(result.error);
+  if (freshReply) observeReplyAddress(chat, result.href, true);
+  if (action !== "send") remainingTime(deadline);
+  return result;
+}
+
+async function verifySavedHistory() {
+  const previous = tab.locator("model-response").nth(continuation.turns - 1).locator("message-actions copy-button button");
+  for (;;) {
+    try {
+      await previous.waitFor({ state: "visible", timeout: Math.min(12_000, remainingTime()) });
+      break;
+    } catch (error) {
+      if (!isTimeout(error)) throw error;
+      checkGooglePage(tab.url());
+      const state = await inspectChat("historyState");
+      if (state.turns > continuation.turns || (!state.loading && state.turns < continuation.turns)) {
+        throw new Error("conversation_mismatch");
+      }
+      if (!state.loading) throw new Error("browser_timeout");
+    }
+  }
+  await inspectChat("history");
+}
+
+// Loading a saved conversation can change the account's default even without a
+// model override. Observe both sides before checking history or filling the editor.
+async function openSavedChat() {
+  const original = await readPicker(() => true);
+  if (!original.levels) throw new Error("web_model_mismatch");
+  const root = new URL(await verifyDispatchAccount());
+  await closeOwned(tab);
+  active();
+  savedHref = root.origin + root.pathname + "/" + continuation.id;
+  tab = await openOwnedTab(savedHref);
+  navigations++;
+  // A tab that opens after cancellation started waits for nothing: cancel
+  // reads it for Google's refusal as soon as this operation stops.
+  active();
+  await verifyAccount(false);
+  const opened = await readPicker(() => true, { original });
+  canResume &&= opened.levels !== undefined;
+}
+
+// The request's still-open tabs.
+function ownedTabs() {
+  return [...new Set([tab, heldTab, stalled?.tab, ...raced])].filter(chat => chat && !closedTabs.has(chat));
+}
+
+// Tab openings still in flight. Cancellation waits for them within its
+// window, so a tab whose handle arrives after the client disconnected is still
+// read for Google's refusal. No opening starts once cancellation began, since
+// cancel may already have taken its inventory of tabs.
+const openings = new Set();
+
+async function openOwnedTab(url) {
+  active();
+  const opening = openTab(url);
+  openings.add(opening);
+  try {
+    return await opening;
+  } finally {
+    openings.delete(opening);
+  }
+}
+
+// The tabs whose pending openings settle before until.
+async function settledOpenings(until) {
+  if (!openings.size) return [];
+  const arrived = [];
+  let timer;
+  const settled = Promise.allSettled([...openings]).then(results => {
+    for (const result of results) if (result.status === "fulfilled" && result.value) arrived.push(result.value);
+  });
+  await Promise.race([settled, new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, until - Date.now())); })]);
+  clearTimeout(timer);
+  return [...arrived];
+}
+
+async function cancelAndClose() {
+  // Every still-open tab the request owns is read first. A challenge the
+  // client never saw, for example one shown while the host waited for Send or
+  // while a picker operation was still pending, still starts the network
+  // cooldown: the host reports a latched refusal after cancel. The read only
+  // inspects the document, so it can run beside a pending picker evaluation,
+  // and it uses cancel's own window, which a late cancellation still has after
+  // the request's restoration deadline. Restoration is bounded by the same
+  // absolute window, so this read never makes it run later.
+  const refusalChecks = tabs => {
+    const deadline = Math.min(actionDeadline, Date.now() + finalReadBudget);
+    return Promise.all(tabs.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+  };
+  const checked = ownedTabs();
+  await refusalChecks(checked);
+  // A tab still opening is waited for while a read of it still fits in the
+  // window, and read once its handle arrives, whether or not its opener has
+  // assigned it yet. One that arrives later is left to its opener, which stops
+  // at active() and checks and closes it in failSubmit, and to Aside, which
+  // closes the session's tabs when the driver disconnects.
+  const arrived = (await settledOpenings(actionDeadline - finalReadBudget)).filter(chat => !checked.includes(chat));
+  if (!googleSorry) await refusalChecks(arrived.filter(chat => !closedTabs.has(chat)));
+  try {
+    await changingPreference;
+  } catch {
+    // A failed picker change can still require restoration.
+  }
+  // A tab the pending operation opened meanwhile gets the same check.
+  const chats = [...new Set([...ownedTabs(), ...arrived])].filter(chat => !closedTabs.has(chat));
+  if (!googleSorry) await refusalChecks(chats.filter(chat => !checked.includes(chat) && !arrived.includes(chat)));
+  tab = stalled?.tab ?? tab;
+  await putBack();
+  await Promise.allSettled(chats.map(closeOwned));
+}
+
+// Once the original's progress is known, the replacement's document check may
+// use accountDeadline instead of the read's own bound.
+async function resumeFirstChat(deadline = replyDeadline, accountDeadline = deadline) {
+  if (sentAt === undefined || !(await chatStarted(stalled?.tab ?? tab, deadline))) return false;
+  if (!stalled) return true;
+  // The replacement's document is read, with any challenge it shows, before it closes.
+  checkAddress(tab.url(), true);
+  await verifyDispatchAccount(true, savedHref, accountDeadline);
+  active();
+  const replacement = tab;
+  ({ tab, models, canResume } = stalled);
+  stalled = undefined;
+  await closeAll([replacement]);
+  return true;
+}
+
+// After the replacement has sent, one bounded read decides whether the original
+// may still supply the reply. It stays eligible only if that read returns from
+// the document that sent this request's prompt, still showing its account,
+// chat and turn; a reloaded document has lost that binding. A timeout, a
+// mismatch or any other failed read leaves only the replacement; a visible
+// challenge stops the request.
+async function originalEligible(original) {
+  try {
+    // While the replacement remains a candidate, this read gets at most half
+    // the time left, so the replacement keeps at least as much to verify.
+    const state = await inspectChat("progress", Date.now() + Math.min(finalReadBudget, (replyDeadline - Date.now()) / 2), original.tab);
+    return state.sent === true;
+  } catch {
+    if (googleSorry) throw new Error("google_sorry");
+    return false;
+  }
+}
+
+// Waits within the reply deadline for the first of these chats whose response
+// shows its completed toolbar. The first chat, the original, wins a tie: it is
+// read whenever its toolbar is visible once a wait resolves. When every wait
+// fails and one of them ran out, the request keeps its timeout classification.
+async function firstCompleted(chats) {
+  const toolbar = chat => chat.tab.locator("model-response " + replyToolbar);
+  let first;
+  try {
+    first = await beforeDeadline(timeout => Promise.any(chats.map(async chat => {
+      await toolbar(chat).waitFor({ state: "visible", timeout });
+      return chat;
+    })));
+  } catch (error) {
+    if (!(error instanceof AggregateError)) throw error;
+    for (const chat of chats) checkGooglePage(chat.tab.url());
+    throw error.errors.some(isTimeout) ? new Error("browser_timeout") : error.errors[0];
+  }
+  if (first === chats[0]) return first;
+  // A visibility read that fails or does not arrive within its own short
+  // budget, never more than half the time left before the reply deadline,
+  // leaves the chat that completed with at least as much time to verify.
+  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(),
+    Date.now() + Math.min(finalReadBudget, (replyDeadline - Date.now()) / 2)).catch(() => false);
+  return tie ? chats[0] : first;
+}
+
+// Reads the reply once its response shows the completed toolbar and Gemini has
+// stopped generating, with the address, account and user turn of one document.
+// While another candidate remains, the whole read of the chosen chat has one
+// short deadline, so it cannot spend the other's time to verify.
+async function readReply(deadline) {
+  const limit = deadline ?? actionDeadline;
+  await beforeDeadline(timeout => completedReply().waitFor({ state: "visible", timeout }), limit);
+  const stop = tab.getByRole("button", { name: stopButton });
+  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }), limit);
+  if (!continuation) observeReplyAddress(tab, tab.url(), false);
+  await verifyAccount(false, savedHref, limit);
+  active();
+  const result = await inspectChat("reply", deadline ?? replyDeadline);
+  if (!result.text) throw new Error("empty_response");
+  return result;
+}
+
+function completedReply() {
+  return continuation
+    ? tab.locator("model-response").nth(continuation.turns).locator(replyToolbar)
+    : tab.locator("model-response " + replyToolbar);
+}
+
+// A chat whose reply is not read still stops the request and starts the
+// cooldown if its document shows a challenge or Google's refusal page.
+async function checkForRefusal(chat, deadline) {
+  try {
+    checkGooglePage((await readDocument(chat, deadline)).href);
+  } catch {
+    // readDocument and checkGooglePage latch a refusal. A navigation can
+    // destroy the read's execution context while the tab handle already
+    // reports Google's refusal page, so that address is checked too.
+    try {
+      checkGooglePage(chat.url());
+    } catch {
+      // A refusal is latched; any other failure leaves the request's outcome.
+    }
+  }
+  if (googleSorry) throw new Error("google_sorry");
+}
+
+async function closeQuietly(chat) {
+  try {
+    await closeOwned(chat);
+  } catch {
+    // The request's own outcome stands; Aside also closes its tabs when the
+    // driver disconnects.
+  }
+}
+
+// Closes these tabs in order without letting a close that fails or never
+// settles hold the request's outcome, and without waiting past the
+// restoration deadline, which leaves the REPL call time to return its frame.
+async function closeAll(chats) {
+  let timer;
+  await Promise.race([
+    Promise.all(chats.map(closeQuietly)),
+    new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, Math.min(finalReadBudget, restorationDeadline - Date.now()))); }),
+  ]);
+  clearTimeout(timer);
+}
+
+function isIdentityFailure(error) {
+  return error instanceof Error && (error.message === "account_mismatch" || error.message === "conversation_mismatch" || error.message === "google_sorry");
+}
+
+async function failSubmit(error, recoverFirst = false) {
+  let failure = googleSorry ? new Error("google_sorry") : error;
+  const owned = [tab, stalled?.tab];
+  // A redirect during a DOM wait can look like a locator failure.
+  for (const chat of owned) {
+    if (!chat) continue;
+    try {
+      checkGooglePage(chat.url());
+    } catch (pageError) {
+      if (pageError instanceof Error && pageError.message === "google_sorry") failure = pageError;
+    }
+  }
+  // Google can also show its challenge at Gemini's own address, in place of
+  // the account link or composer a preparation wait timed out on.
+  if (!googleSorry) {
+    const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
+    await Promise.all(owned.filter(chat => chat && !closedTabs.has(chat)).map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+    if (googleSorry) failure = new Error("google_sorry");
+  }
+  // A failure before the replacement can click leaves the first reply eligible
+  // for recovery after checking both tabs again.
+  if (!cancelled && !continuation && recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
+    try {
+      if (await resumeFirstChat()) return false;
+    } catch (recoveryError) {
+      if (isIdentityFailure(recoveryError)) failure = recoveryError;
+    }
+  }
+  tab = stalled?.tab ?? tab;
+  await putBack();
+  // A close that fails or never settles cannot replace the submit failure.
+  await closeAll(owned.filter(Boolean));
+  throw failure;
+}
+
+function deferSubmit(frame) {
+  prepared = true;
+  console.log(frame);
+  return false;
+}
+
+globalThis.gemination = {
+  get navigations() { return navigations; },
+  get googleSorry() { return googleSorry; },
+  cancel() {
+    cancelled = true;
+    if (!cleanup) {
+      actionDeadline = Date.now() + restorationBudget;
+      let timer;
+      cleanup = Promise.race([cancelAndClose(), new Promise(resolve => { timer = setTimeout(resolve, restorationBudget); })])
+        .finally(() => clearTimeout(timer));
+    }
+    return cleanup;
+  },
+
+  // Keep the first chat open during replacement preparation and dispatch.
+  async prepare() {
+    try {
+      active();
+      if (continuation && navigations) throw new Error("conversation_mismatch");
+      if (await resumeFirstChat()) return false;
+      const candidate = await openOwnedTab(chatRoot);
+      navigations++;
+      if (tab) stalled = { tab, models, canResume };
+      canResume = request.includeConversation === true;
+      tab = candidate;
+      active();
+      checkGooglePage(tab.url());
+      if (stalled && await resumeFirstChat()) return false;
+      await evaluateBeforeDeadline(() => snapshot(tab, { interactive: true }));
+      await verifyAccount(true);
+      if (continuation) {
+        await (changingPreference = openSavedChat());
+        active();
+      }
+      const editor = tab.getByRole("textbox", { name: /Gemini/i });
+      await beforeDeadline(timeout => editor.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
+      if (continuation) {
+        await verifySavedHistory();
+      } else if (bindEditor) {
+        await inspectChat("history");
+      } else if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+      models = undefined;
+      if (wanted || request.defaultModeId) {
+        try {
+          active();
+          await (changingPreference = selectWebModel());
+        } catch (error) {
+          pickerFailure(error);
+        }
+      } else if (request.listModels || (canResume && !continuation)) {
+        try {
+          const picker = await readPicker(() => true);
+          canResume &&= picker.levels !== undefined;
+          if (request.listModels) models = described(picker);
+        } catch {
+          canResume = false;
+          // A plain request sends with the mode on screen and lists no modes.
+        }
+      }
+      active();
+      if (bindEditor) await verifyDispatchAccount();
+      await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
+      await verifyAccount(true);
+      if (wanted) {
+        await verifyDispatchAccount();
+        const picker = await readWebModel();
+        // A readable change during the fill uses the request's bounded
+        // reselection, unless the first chat has started meanwhile.
+        if (!isWantedModel(picker)) {
+          if (stalled && await resumeFirstChat()) return false;
+          try {
+            await (changingPreference = applyWebModel(picker, actionDeadline));
+          } catch (error) {
+            pickerFailure(error);
+          }
+        }
+      }
+      prepared = true;
+      return true;
+    } catch (error) {
+      return failSubmit(error, true);
+    }
+  },
+
+  // freshUntil is when the host's cooldown read stops authorizing a
+  // replacement's Send, on the clock host and page share. Without it the read
+  // counts as stale.
+  async submit(cooldown, freshUntil) {
+    // Keep the legacy exact 30 s boundary. Bound editors keep their existing
+    // exclusive deadline for picker and composer work.
+    const deadline = stalled ? replyDeadline - resendSendMargin + Number(!bindEditor) : replyDeadline;
+    const freshness = Number.isFinite(freshUntil) ? freshUntil : 0;
+    sharedCooldown ||= Boolean(cooldown);
+    try {
+      active();
+      if (!prepared) throw new Error("conversation_mismatch");
+      prepared = false;
+      if (cooldown) {
+        // A started first reply is still read. Nothing else is sent.
+        if (stalled && await resumeFirstChat(replyDeadline)) return false;
+        throw new Error("google_sorry_cooldown");
+      }
+      // Every wait happens before the host's last cooldown read. The call after
+      // that read performs only the document action that sends.
+      if (readyTab !== tab) {
+        await verifyDispatchAccount(true, savedHref, deadline);
+        if (stalled && await resumeFirstChat(deadline)) return false;
+        if (stalled && Date.now() < sentAt + resendDecisionDelay) throw new Error("browser_timeout");
+        if ((await inspectChat("ready", deadline)).waitingForSend) return deferSubmit("GEMINATION_WAIT_FOR_SEND/1");
+        if (wanted) {
+          if (!(await (changingPreference = armDispatchPicker(deadline)))) return false;
+        } else {
+          if (stalled && await resumeFirstChat()) return false;
+          readyTab = tab;
+        }
+        return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
+      }
+      active();
+      remainingTime(deadline);
+      // The original can start answering while the host rereads the cooldown.
+      // One bounded document read of it precedes the send. A read that does
+      // not arrive in time returns to the host, which rereads the cooldown.
+      if (stalled) {
+        try {
+          if (await resumeFirstChat(Math.min(deadline, freshness), deadline)) return false;
+        } catch (error) {
+          if (error?.message !== "browser_timeout" || Date.now() >= deadline) throw error;
+          return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
+        }
+      }
+    } catch (error) {
+      return failSubmit(error, true);
+    }
+
+    let result;
+    try {
+      result = await inspectChat("send", deadline, tab, stalled ? freshness : undefined);
+    } catch (error) {
+      // Losing the call's result leaves the click uncertain.
+      return failSubmit(error);
+    }
+    if (result.error) return failSubmit(new Error(result.error), true);
+    // The document ran the send action after the cooldown read went stale.
+    if (result.stale) return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
+    if (result.waitingForSend) {
+      readyTab = undefined;
+      return deferSubmit("GEMINATION_WAIT_FOR_SEND/1");
+    }
+    if (result.pickerDrift || result.pickerClosed) {
+      try {
+        if (!(await (changingPreference = armDispatchPicker(deadline, Boolean(result.pickerDrift))))) return false;
+        return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
+      } catch (error) {
+        return failSubmit(error, true);
+      }
+    }
+    sentAt = Date.now();
+    if (!continuation) {
+      try {
+        observeReplyAddress(tab, tab.url(), false);
+      } catch (error) {
+        return failSubmit(error);
+      }
+    }
+    return true;
+  },
+
+  // Waits for the reply, prints one GEMINATION_REPLY/1 frame and closes the tab.
+  // A shared cooldown lets a started reply finish but closes a stalled chat.
+  async finish(cooldown = false) {
+    let resend = false;
+    let failed = false;
+    sharedCooldown ||= cooldown;
+    try {
+      if (!continuation) observeReplyAddress(tab, tab.url(), false);
+      active();
+      if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
+      if (wanted && readyTab === tab) {
+        readyTab = undefined;
+        try {
+          await closePicker(Math.min(Date.now() + pickerDismissalGrace, replyDeadline));
+        } catch (error) {
+          if (isIdentityFailure(error)) throw error;
+          // The picker may close while the reply starts.
+        }
+      }
+      let result;
+      if (stalled) {
+        const original = stalled;
+        const replacement = { tab, models, canResume };
+        stalled = undefined;
+        raced = [original.tab, replacement.tab];
+        let candidates = [original, replacement];
+        // An ineligible original stays open until the request ends, so its
+        // close cannot hold the replacement's reply.
+        if (!(await originalEligible(original))) candidates = [replacement];
+        // The first chat to complete is read. While another remains, the whole
+        // read gets candidateReadBudget, but never more than half the time
+        // left before the reply deadline, so the other chat always keeps at
+        // least as much time as the first one spent. A read that fails or runs
+        // out leaves the other one to be read within the reply deadline. A
+        // refusal, another account or a cancellation still stops the request.
+        for (;;) {
+          ({ tab, models, canResume } = await firstCompleted(candidates));
+          try {
+            result = await readReply(candidates.length > 1
+              ? Date.now() + Math.min(candidateReadBudget, (replyDeadline - Date.now()) / 2)
+              : undefined);
+            break;
+          } catch (error) {
+            if (candidates.length < 2 || Date.now() >= replyDeadline || googleSorry || cancelled ||
+                error?.message === "account_mismatch") throw error;
+            candidates = candidates.filter(chat => chat.tab !== tab);
+          }
+        }
+      } else {
+        // Use the response toolbar and the composer's generation state before reading the answer.
+        const decideAt = sentAt + resendDecisionDelay;
+        if (canResend && replyDeadline - decideAt >= resendDecisionMargin) {
+          let started = true;
+          try {
+            await completedReply().waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
+          } catch (error) {
+            if (!isTimeout(error)) throw error;
+            const hasProgress = await chatStarted(tab);
+            const now = Date.now();
+            started = hasProgress || now < decideAt || replyDeadline - now < resendDecisionMargin;
+          }
+          if (!started) {
+            canResend = false;
+            resend = true;
+            console.log("GEMINATION_RESEND/1");
+            return;
+          }
+        }
+        result = await readReply();
+      }
+      // The other chat in the race is checked within the reply deadline,
+      // leaving restoration its budget.
+      for (const chat of raced) {
+        if (chat !== tab) await checkForRefusal(chat, Math.min(replyDeadline, Date.now() + finalReadBudget));
+      }
+      const id = savedChatId(result.href);
+      const conversation = (continuation || canResume) && id && result.turns <= 128 ? { id, turns: result.turns } : undefined;
+      const resumable = continuation && conversation && !canResume ? false : undefined;
+      console.log("GEMINATION_REPLY/1 " + JSON.stringify({ text: result.text, models, conversation, resumable }));
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      if (!resend) {
+        // Every still-open tab the request owns: its own chat, a stalled
+        // original that has not entered a race yet, and every raced chat.
+        const owned = ownedTabs();
+        // When the request fails, including a race that ran out, each of them
+        // is checked for Google's refusal before restoration, so a challenge
+        // already shown stops it before any cleanup tab opens.
+        if (failed && !googleSorry) {
+          const deadline = Math.min(restorationDeadline, Date.now() + finalReadBudget);
+          await Promise.all(owned.map(chat => checkForRefusal(chat, deadline).catch(() => {})));
+        }
+        await putBack();
+        // The reply frame is already printed; closing never replaces it.
+        await closeAll(owned);
+        // A refusal seen while restoring the picker still starts the network
+        // cooldown, after a reply too.
+        if (googleSorry) throw new Error("google_sorry");
+      }
+    }
+  },
+};

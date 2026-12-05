@@ -49,6 +49,15 @@ function ensureWinDispatcher(): string {
 }
 
 /**
+ * Compile the Windows dispatcher before a file's tests, so the build does not
+ * run inside the first test that creates a mock CLI and count against its
+ * timeout. Does nothing on POSIX. Call it from `beforeAll` with a long timeout.
+ */
+export function prepareMockCli(): void {
+  if (process.platform === "win32") ensureWinDispatcher();
+}
+
+/**
  * Create an executable mock CLI binary inside `dir` backed by `jsBody` executed via Bun.
  * On POSIX this writes a lightweight `#!/usr/bin/env sh` wrapper calling `bun`.
  * On Windows this writes a `.impl.mjs` paired with a compiled native `.exe` dispatcher so `CreateProcess` / `Bun.spawn` works without `.cmd`.
@@ -73,4 +82,27 @@ export function makeMockCli(dir: string, baseName: string, jsBody: string): stri
   writeFileSync(shPath, `#!/usr/bin/env sh\nexec bun "${implPath}" "$@"\n`, "utf8");
   chmodSync(shPath, 0o755);
   return shPath;
+}
+
+const WINDOWS_REMOVAL_LOCKS: Record<string, true> = { EBUSY: true, EPERM: true, ENOTEMPTY: true };
+
+/**
+ * Remove a directory that held mock CLIs. Windows can keep a mock executable or its module
+ * locked for a moment after the process exits, and nothing reports the release, so a locked
+ * removal is retried with a short linear backoff, like Node's `rmSync` `maxRetries` (which Bun
+ * accepts but does not apply). A lock that outlasts the retries is still thrown.
+ */
+export async function removeMockCliDir(dir: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (process.platform !== "win32" || attempt === 8 || typeof code !== "string" || !Object.hasOwn(WINDOWS_REMOVAL_LOCKS, code)) {
+        throw error;
+      }
+      await Bun.sleep(50 * attempt);
+    }
+  }
 }

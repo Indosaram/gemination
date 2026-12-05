@@ -130,6 +130,7 @@ export class RotationCoreClient {
   private proc: Bun.Subprocess<"pipe", "pipe", "inherit"> | null = null;
   private buffer = new Uint8Array(0);
   private readonly pending: PendingFrame[] = [];
+  private workContextProtocol: Promise<{ protocol: number }> | undefined;
   private nextId = 1;
   private closed = false;
 
@@ -175,6 +176,7 @@ export class RotationCoreClient {
       reader.releaseLock();
       this.failAll(new Error("rotation-core 프로세스가 종료되었습니다."));
       this.proc = null;
+      this.workContextProtocol = undefined;
     }
   }
 
@@ -262,25 +264,23 @@ export class RotationCoreClient {
     return this.request({ op: "classify", ...input });
   }
 
-  contextGet<T>(workKey: string): Promise<T | null> {
-    return this.request({ op: "contextGet", workKey });
-  }
-
-  contextPut<T>(input: {
+  async contextMerge<T>(input: {
     workKey: string;
+    previous?: T;
     patch: Record<string, unknown>;
     account?: string;
     now: number;
   }): Promise<T> {
-    return this.request({ op: "contextPut", ...input });
-  }
-
-  contextDelete(workKey: string): Promise<boolean> {
-    return this.request({ op: "contextDelete", workKey });
-  }
-
-  contextList<T>(): Promise<{ contexts: T[]; count: number }> {
-    return this.request({ op: "contextList" });
+    // A cached binary can predate the work-context merge request.
+    this.workContextProtocol ??= this.request<{ protocol: number }>({ op: "ping" });
+    const { protocol } = await this.workContextProtocol;
+    if (protocol < 2) {
+      throw new Error(
+        `work_context 기록에는 최신 rotation-core가 필요합니다. \`${coreBuildCommand()}\`를 실행한 뒤 Gemination을 다시 시작하세요. `
+        + "GEMINATION_ROTATION_CORE를 사용 중이라면 새 바이너리 경로로 갱신하세요.",
+      );
+    }
+    return this.request({ op: "contextMerge", ...input });
   }
 
   async close(): Promise<void> {

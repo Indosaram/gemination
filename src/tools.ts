@@ -1,6 +1,7 @@
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -8,13 +9,19 @@ import {
   writeFileSync,
 } from "node:fs";
 import { arch, hostname, platform, release } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import { version as PKG_VERSION } from "../package.json";
 import {
-  getGitNullHooksPath,
+  type FileReceipt,
+  fingerprintFileWrite,
+  sha256,
+  withFileReceiptWriter,
+} from "./file-receipts.ts";
+import { openApprovedGitRepository } from "./git-inspection.ts";
+import {
   killProcessGracefully,
   resolveShellCommand,
 } from "./platform.ts";
@@ -37,16 +44,6 @@ import {
 import type { ToolContext } from "./types.ts";
 
 export const MAX_EDITABLE_FILE_BYTES = 10 * 1024 * 1024;
-export const SAFE_GIT_ARGS = [
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  `core.hooksPath=${getGitNullHooksPath()}`,
-  "-c",
-  "diff.external=",
-  "-c",
-  "core.pager=cat",
-] as const;
 
 const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
 
@@ -59,29 +56,31 @@ function normalizeGitSegment(seg: string): string {
   return seg.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase();
 }
 
-export function isProtectedGitMetadataPath(absPath: string): boolean {
-  const rawParts = absPath.split(/[/\\]+/).filter(Boolean);
-  const parts = rawParts.map(normalizeGitSegment);
-  for (let i = 0; i < parts.length; i += 1) {
-    if (parts[i] !== ".git") continue;
-    // Block NTFS ADS syntax anywhere under .git
-    for (let j = i + 1; j < rawParts.length; j += 1) {
-      if (rawParts[j]!.includes(":")) return true;
-    }
-    const next = parts[i + 1];
-    if (next === "config" || next?.startsWith("config.") || next === "hooks") {
-      return true;
-    }
-    if (next === "modules") {
-      for (let j = i + 2; j < parts.length; j += 1) {
-        const sub = parts[j];
-        if (sub === "config" || sub?.startsWith("config.") || sub === "hooks") {
-          return true;
-        }
-      }
-    }
+// Git accepts a directory as a repository when it holds HEAD with objects and refs, or HEAD
+// with commondir, and then reads that directory's config and hooks (setup.c
+// is_git_directory). Git only checks that these entries are accessible, and Git for Windows
+// accepts plain files for objects and refs, so an entry of any type counts, including a
+// dangling link. Every ancestor counts, up to and including the drive or filesystem root, as
+// does the entry this write creates under it: the platform's own basename at each step,
+// normalized like `.git` (streams, trailing dots and spaces) and compared without case.
+function landsInGitDirectory(target: string): boolean {
+  for (let child = target, dir = dirname(target); ; child = dir, dir = dirname(dir)) {
+    const created = normalizeGitSegment(basename(child));
+    const has = (entry: string) =>
+      created === entry.toLowerCase() || lstatSync(join(dir, entry), { throwIfNoEntry: false }) !== undefined;
+    if (has("HEAD") && ((has("objects") && has("refs")) || has("commondir"))) return true;
+    if (dir === dirname(dir)) return false;
   }
-  return false;
+}
+
+// Without a shell, a client must not plant anything Git would read as repository metadata:
+// files inside or named `.git` (including commondir and gitfile redirects, and the Windows
+// 8.3 alias such as `GIT~1`), and anything inside a directory that is or would become a Git
+// directory, such as a bare layout.
+export function isProtectedGitMetadataPath(absPath: string): boolean {
+  const parts = absPath.split(/[/\\]+/).filter(Boolean).map(normalizeGitSegment);
+  return parts.some((part) => part === ".git" || (process.platform === "win32" && /^git~\d+$/.test(part)))
+    || landsInGitDirectory(absPath);
 }
 
 const readOnlyAnn = {
@@ -282,6 +281,14 @@ async function runBoundedSubprocess(
   }
 }
 
+export function openWorkspaceGit(
+  cwd: string,
+  { config, configDir }: Pick<ToolContext, "config" | "configDir">,
+  timeoutMs: number,
+) {
+  return openApprovedGitRepository(cwd, { config, configDir, timeoutMs }, runBoundedSubprocess);
+}
+
 async function runSimpleShell(
   command: string,
   cwd: string,
@@ -422,11 +429,14 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
   async function runTool(
     toolName: string,
     summary: string,
-    fn: () => Promise<CallToolResult> | CallToolResult,
+    fn: (auditReceipt: (receipt: FileReceipt) => void) => Promise<CallToolResult> | CallToolResult,
   ): Promise<CallToolResult> {
     const started = Date.now();
+    let auditSummary = summary;
     try {
-      const rawRes = await fn();
+      const rawRes = await fn((receipt) => {
+        auditSummary = `receipt=${receipt.operationId.slice(0, 8)} changed=${receipt.changed} ${summary}`;
+      });
       const shielded = ctx.config.shieldSecrets
         ? shieldToolResult(rawRes)
         : { result: rawRes, masked: [] as string[] };
@@ -436,7 +446,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         clientId: ctx.authInfo?.clientId,
         ok: !shielded.result.isError,
         durationMs: Date.now() - started,
-        summary,
+        summary: auditSummary,
         maskedSecrets: uniqueMasked,
       });
       return shielded.result;
@@ -448,7 +458,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         clientId: ctx.authInfo?.clientId,
         ok: false,
         durationMs: Date.now() - started,
-        summary,
+        summary: auditSummary,
         error: msg,
       });
       return errorResult(msg);
@@ -620,29 +630,48 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
       annotations: writeAnn,
     },
     ({ path, content, append }) =>
-      runTool("write_file", `${append ? "append" : "write"} ${path}`, () => {
+      runTool("write_file", `${append ? "append" : "write"} ${path}`, (auditReceipt) => {
         if (!ctx.config.allowWrite) {
           throw new SecurityError("Filesystem writes are disabled (--read-only mode)");
         }
-        const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
-          allowMissingLeaf: true,
-          configDir: ctx.configDir,
-        });
-        if (!ctx.config.allowShell && isProtectedGitMetadataPath(target)) {
-          throw new SecurityError(
-            "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
-          );
-        }
-        mkdirSync(dirname(target), { recursive: true });
-        if (append && existsSync(target)) {
-          appendFileSync(target, content, "utf8");
-        } else {
-          writeFileSync(target, content, "utf8");
-        }
-        return jsonResult({
-          path: target,
-          bytesWritten: Buffer.byteLength(content, "utf8"),
-          append,
+        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt, findDuplicate) => {
+          const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+            allowMissingLeaf: true,
+            configDir: ctx.configDir,
+          });
+          if (!ctx.config.allowShell && isProtectedGitMetadataPath(target)) {
+            throw new SecurityError(
+              "Modifying Git repository metadata is blocked when shell execution is disabled (--no-shell)",
+            );
+          }
+          const payload = Buffer.from(content, "utf8");
+          const fingerprint = fingerprintFileWrite(target, payload, append);
+          const { beforeSha256 } = fingerprint;
+          const request = append
+            ? { kind: "append", contentSha256: fingerprint.contentSha256 } as const
+            : undefined;
+          const duplicate = request
+            ? findDuplicate({ path: target, afterSha256: beforeSha256, request })
+            : undefined;
+          const afterSha256 = duplicate?.receipt.afterSha256 ?? fingerprint.afterSha256;
+          const changed = beforeSha256 !== afterSha256;
+          const mutate = changed || (append && !duplicate)
+            ? () => {
+              mkdirSync(dirname(target), { recursive: true });
+              if (append) appendFileSync(target, payload);
+              else writeFileSync(target, payload);
+            }
+            : undefined;
+          const receipt = recordFileReceipt({
+            tool: "write_file",
+            path: target,
+            beforeSha256,
+            afterSha256,
+            bytes: duplicate ? fingerprint.bytes - payload.byteLength : fingerprint.bytes,
+            changed,
+          }, request, mutate, duplicate);
+          auditReceipt(receipt);
+          return jsonResult({ path: target, bytesWritten: changed ? payload.byteLength : 0, append, receipt });
         });
       }),
   );
@@ -660,42 +689,66 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
       annotations: writeAnn,
     },
     ({ path, target, replacement, replaceAll }) =>
-      runTool("edit_file", `edit ${path}`, () => {
+      runTool("edit_file", `edit ${path}`, (auditReceipt) => {
         if (!ctx.config.allowWrite) {
           throw new SecurityError("Filesystem writes are disabled (--read-only mode)");
         }
-        const safePath = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
-          configDir: ctx.configDir,
-        });
-        if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
-          throw new SecurityError(
-            "Modifying .git/config or .git/hooks is blocked when shell execution is disabled (--no-shell)",
-          );
-        }
-        const st = statSync(safePath);
-        if (!st.isFile()) {
-          return errorResult(`Not a regular file: ${safePath}`);
-        }
-        if (st.size > MAX_EDITABLE_FILE_BYTES) {
-          return errorResult(`File too large (${st.size} bytes; max ${MAX_EDITABLE_FILE_BYTES}): ${safePath}`);
-        }
-        const original = readFileSync(safePath, "utf8");
-        const occurrences = original.split(target).length - 1;
-        if (occurrences === 0) {
-          return errorResult(`Target snippet not found in ${safePath}`);
-        }
-        if (occurrences > 1 && !replaceAll) {
-          return errorResult(
-            `Target snippet matched ${occurrences} times in ${safePath}; pass replaceAll=true or provide more surrounding context`,
-          );
-        }
-        const updated = replaceAll
-          ? original.split(target).join(replacement)
-          : original.replace(target, () => replacement);
-        writeFileSync(safePath, updated, "utf8");
-        return jsonResult({
-          path: safePath,
-          replacements: replaceAll ? occurrences : 1,
+        return withFileReceiptWriter(ctx.configDir, (recordFileReceipt, findDuplicate) => {
+          const safePath = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+            configDir: ctx.configDir,
+          });
+          if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
+            throw new SecurityError(
+              "Modifying Git repository metadata is blocked when shell execution is disabled (--no-shell)",
+            );
+          }
+          const st = statSync(safePath);
+          if (!st.isFile()) {
+            return errorResult(`Not a regular file: ${safePath}`);
+          }
+          if (st.size > MAX_EDITABLE_FILE_BYTES) {
+            return errorResult(`File too large (${st.size} bytes; max ${MAX_EDITABLE_FILE_BYTES}): ${safePath}`);
+          }
+          const originalBytes = readFileSync(safePath);
+          const beforeSha256 = sha256(originalBytes);
+          // Edit targets and replacements use JavaScript string code units.
+          const request = {
+            kind: "edit",
+            targetSha256: sha256(Buffer.from(target, "utf16le")),
+            replacementSha256: sha256(Buffer.from(replacement, "utf16le")),
+            replaceAll,
+          } as const;
+          const duplicate = findDuplicate({ path: safePath, afterSha256: beforeSha256, request });
+          let occurrences = 0;
+          let bytes = originalBytes.byteLength;
+          let afterSha256 = beforeSha256;
+          let mutate: (() => void) | undefined;
+          if (!duplicate) {
+            const original = originalBytes.toString("utf8");
+            const fragments = original.split(target);
+            occurrences = fragments.length - 1;
+            if (occurrences === 0) return errorResult(`Target snippet not found in ${safePath}`);
+            if (occurrences > 1 && !replaceAll) {
+              return errorResult(
+                `Target snippet matched ${occurrences} times in ${safePath}; pass replaceAll=true or provide more surrounding context`,
+              );
+            }
+            const updated = replaceAll ? fragments.join(replacement) : original.replace(target, () => replacement);
+            const finalBytes = Buffer.from(updated, "utf8");
+            bytes = finalBytes.byteLength;
+            afterSha256 = sha256(finalBytes);
+            if (beforeSha256 !== afterSha256) mutate = () => writeFileSync(safePath, finalBytes);
+          }
+          const receipt = recordFileReceipt({
+            tool: "edit_file",
+            path: safePath,
+            beforeSha256,
+            afterSha256,
+            bytes,
+            changed: beforeSha256 !== afterSha256,
+          }, request, mutate, duplicate);
+          auditReceipt(receipt);
+          return jsonResult({ path: safePath, replacements: occurrences, receipt });
         });
       }),
   );
@@ -909,29 +962,13 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         const repoDir = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           configDir: ctx.configDir,
         });
-        const gitBin = Bun.which("git") ?? "git";
-        let argv: string[];
-        switch (action) {
-          case "status":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "status", "--short", "--branch"];
-            break;
-          case "diff":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "diff", "--no-ext-diff", "--no-textconv", ...(staged ? ["--cached"] : [])];
-            break;
-          case "log":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "log", "-n", String(limit), "--oneline", "--decorate"];
-            break;
-          case "branch":
-            argv = [gitBin, ...SAFE_GIT_ARGS, "branch", "-vv"];
-            break;
-        }
-        const res = await runArgv(argv, repoDir, 15_000, ctx.config.maxOutputBytes);
+        const git = await openWorkspaceGit(repoDir, ctx, 15_000);
+        if (!git) return errorResult("No Git working tree is available in the requested folder");
+        const result = await git.read({ action, limit, staged });
         return jsonResult({
           cwd: repoDir,
           action,
-          exitCode: res.exitCode,
-          stdout: res.stdout,
-          stderr: res.stderr,
+          ...result,
         });
       }),
   );

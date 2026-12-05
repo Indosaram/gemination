@@ -1,0 +1,207 @@
+import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, sep } from "node:path";
+import { GATEWAY_VERSION } from "../src/provider-release.ts";
+import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+
+beforeAll(prepareMockCli, 120_000);
+
+const repo = join(import.meta.dir, "..");
+const systemPath = [dirname(process.execPath), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter);
+const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
+const browserBinding = {
+  GEMINATION_ASIDE_PROFILE: "fixture-profile",
+  GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
+} as const;
+const providerKey = "local-test-key";
+
+let root: string;
+beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), "gemination-provider-cli-"))); });
+afterEach(() => removeMockCliDir(root));
+
+function run(args: readonly string[], key = "", env: Readonly<Record<string, string>> = {}) {
+  return Bun.spawnSync([process.execPath, "--no-env-file", "run", "provider", ...args, "--config-dir", root], {
+    cwd: repo,
+    env: {
+      PATH: systemPath,
+      HOME: root,
+      USERPROFILE: root,
+      SystemRoot: process.env.SystemRoot,
+      PATHEXT: process.platform === "win32" ? ".EXE" : undefined,
+      PI_CODING_AGENT_DIR: root,
+      API_KEY: "unrelated-application-key",
+      GEMINATION_PROVIDER_API_KEY: key,
+      ...env,
+    },
+    stdout: "pipe", stderr: "pipe",
+  });
+}
+
+function cacheDamagedStockRelease(): string {
+  const os = process.platform === "win32" ? "windows" : process.platform;
+  const arch = process.arch === "x64" ? "amd64" : process.arch;
+  const asset = `gemini-web2api-go_${GATEWAY_VERSION}_${os}_${arch}${os === "windows" ? ".exe" : ""}`;
+  const directory = join(root, "provider");
+  mkdirSync(directory);
+  writeFileSync(join(directory, asset), "damaged release");
+  return directory;
+}
+
+test.each([
+  "http://gateway.example/v1",
+  "https://user:private-value@gateway.example/v1",
+  "https://gateway.example/v1?key=private-value",
+  "http://127.0.0.1:8083/v1/chat/completions",
+])("rejects an unsafe or non-base URL before registering %s", (url) => {
+  const result = run(["omp", url]);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).not.toContain("private-value");
+  expect(existsSync(join(root, "models.yml"))).toBe(false);
+  expect(existsSync(join(root, "extensions"))).toBe(false);
+});
+
+test("requires the provider's own key before installing or starting the gateway", () => {
+  const result = run(["serve"]);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("GEMINATION_PROVIDER_API_KEY");
+  expect(existsSync(join(root, "provider"))).toBe(false);
+});
+
+test("refuses a modified cached release before spawning it", () => {
+  const directory = cacheDamagedStockRelease();
+
+  const result = run(["serve"], providerKey, { GEMINATION_ASIDE_BIN: root, GEMINATION_ASIDE_MODE_ID: "unused" });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("SHA-256 mismatch");
+  expect(existsSync(join(directory, "gateway.db"))).toBe(false);
+});
+
+test.each([
+  ["profile only", { GEMINATION_ASIDE_PROFILE: "fixture-profile" }, "Set both GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT"],
+  ["account only", { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" }, "Set both GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT"],
+  ["explicit empty", { GEMINATION_ASIDE_PROFILE: "" }, "Set both GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT"],
+  ["option-style profile", { ...browserBinding, GEMINATION_ASIDE_PROFILE: "--fixture-profile" }, "valid Aside profile ID"],
+  ["invalid account email", { ...browserBinding, GEMINATION_GOOGLE_ACCOUNT: "missing-at-sign" }, "account email address"],
+  ["invalid mode", { ...browserBinding, GEMINATION_ASIDE_MODE_ID: "not-a-menu-id" }, "Gemini menu mode ID"],
+] as const)("rejects %s browser binding before using the cached stock gateway", (_case, env, message) => {
+  cacheDamagedStockRelease();
+  const result = run(["serve"], providerKey, env);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain(message);
+});
+
+test("requires an executable Aside command for a browser binding", () => {
+  cacheDamagedStockRelease();
+  makeMockCli(root, "aside", "process.exit(77);");
+  const result = run(["serve"], providerKey, {
+    ...browserBinding, GEMINATION_ASIDE_BIN: root, PATH: [root, systemPath].join(delimiter),
+  });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("GEMINATION_ASIDE_BIN");
+});
+
+test("requires a local browser build even if the stock release is cached", () => {
+  const directory = cacheDamagedStockRelease();
+  mkdirSync(join(directory, browserFilename));
+  const aside = makeMockCli(root, "aside", "process.exit(77);");
+  const result = run(["serve"], providerKey, { ...browserBinding, GEMINATION_ASIDE_BIN: aside });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("bun run provider build-browser");
+});
+
+test("starts the browser gateway with its driver paths, account binding and scoped environment", () => {
+  const directory = cacheDamagedStockRelease();
+  const aside = makeMockCli(root, "aside", "process.exit(77);");
+  const report = join(root, "startup.json");
+  makeMockCli(directory, browserFilename, `
+    import { writeFileSync } from "node:fs";
+    writeFileSync(${JSON.stringify(report)}, JSON.stringify({
+      args: process.argv.slice(2), cwd: process.cwd(), env: process.env,
+    }));
+  `);
+
+  const result = run(["serve", "--port", "8194"], providerKey, {
+    ...browserBinding,
+    PATH: [root, systemPath].join(delimiter),
+    GEMINATION_ASIDE_MODE_ID: "2222222222222222",
+    TMPDIR: root,
+    XDG_CONFIG_HOME: root,
+    GEMINATION_PROVIDER_ADMIN_TOKEN: "unrelated-admin-token",
+    ASIDE_API_TOKEN: "unrelated-aside-token",
+    SQL_DSN: "unrelated-sql-credential",
+    GEMINATION_ERROR_REPLY_RETRY_DELAY: "20s",
+    GEMINATION_ERROR_REPLY_LIMIT: "3",
+    GEMINATION_ERROR_REPLY_COOLDOWN: "30m",
+    GEMINATION_GOOGLE_SORRY_COOLDOWN: "2h",
+    GEMINATION_MIN_SEND_INTERVAL: "45s",
+    GEMINATION_CONTEXT_WINDOW: "24576",
+    GEMINATION_MAX_OUTPUT_TOKENS: "6144",
+  });
+
+  expect(result.exitCode).toBe(0);
+  const invocation = JSON.parse(readFileSync(report, "utf8"));
+  expect(invocation).toMatchObject({
+    args: ["--port", "8194"],
+    cwd: directory,
+    env: {
+      ...browserBinding,
+      GEMINATION_ASIDE_MODE_ID: "2222222222222222",
+      API_KEY: providerKey,
+      GEMINATION_ASIDE_BIN: aside,
+      GEMINATION_DRIVER_BUN: process.execPath,
+      GEMINATION_DRIVER_PATH: join(repo, "src", "aside-driver.ts"),
+      HOME: root,
+      TMPDIR: root,
+      XDG_CONFIG_HOME: root,
+      GEMINATION_ERROR_REPLY_RETRY_DELAY: "20s",
+      GEMINATION_ERROR_REPLY_LIMIT: "3",
+      GEMINATION_ERROR_REPLY_COOLDOWN: "30m",
+      GEMINATION_GOOGLE_SORRY_COOLDOWN: "2h",
+      GEMINATION_MIN_SEND_INTERVAL: "45s",
+      GEMINATION_CONTEXT_WINDOW: "24576",
+      GEMINATION_MAX_OUTPUT_TOKENS: "6144",
+    },
+  });
+  expect(invocation.env.PATH.split(delimiter)).toContain(root);
+  for (const name of ["GEMINATION_PROVIDER_API_KEY", "ADMIN_TOKEN", "GEMINATION_PROVIDER_ADMIN_TOKEN", "ASIDE_API_TOKEN", "SQL_DSN"]) {
+    expect(invocation.env).not.toHaveProperty(name);
+  }
+});
+
+function fixtureGo(name: string, exit: number): string {
+  const moduleDir = realpathSync(join(repo, "providers", "gemini-web2api-go", "browser"));
+  return makeMockCli(root, name, `
+    import { resolve } from "node:path";
+    import { writeFileSync } from "node:fs";
+    const args = process.argv.slice(2);
+    const output = args[args.indexOf("-o") + 1];
+    if (process.cwd() !== ${JSON.stringify(moduleDir)} || args[0] !== "build" || args.at(-1) !== "."
+        || !output || !resolve(output).startsWith(${JSON.stringify(root + sep)})
+        || process.env.API_KEY || process.env.GEMINATION_PROVIDER_API_KEY) process.exit(75);
+    writeFileSync(output, "fixture gateway", { mode: 0o755 });
+    process.exit(${exit});
+  `);
+}
+
+test("builds the browser module with Go from PATH and publishes the executable in the config directory", () => {
+  fixtureGo("go", 0);
+  const result = run(["build-browser"], providerKey, { PATH: [root, systemPath].join(delimiter) });
+  expect(result.exitCode).toBe(0);
+  expect(readFileSync(join(root, "provider", browserFilename), "utf8")).toBe("fixture gateway");
+});
+
+test("retains the existing gateway and discards partial output when the selected Go executable fails", () => {
+  const go = fixtureGo("selected go", 17);
+  const directory = join(root, "provider");
+  const target = join(directory, browserFilename);
+  mkdirSync(directory);
+  writeFileSync(target, "previous gateway", { mode: 0o700 });
+
+  const result = run(["build-browser"], providerKey, { GEMINATION_GO_BINARY: go });
+
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("exit 17");
+  expect(readFileSync(target, "utf8")).toBe("previous gateway");
+  expect(readdirSync(directory)).toEqual([browserFilename]);
+});
