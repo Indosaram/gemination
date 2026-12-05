@@ -1054,6 +1054,9 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         }
 
         if (pathname === "/_local/browser/reset-profile") {
+          if (process.env.GEMINATION_BROWSER_PROFILE_DIR) {
+            return localJson({ error: "전용 폴더를 직접 지정한 경우 Studio에서 브라우저 프로필을 삭제하지 않습니다." }, 409);
+          }
           const removed = resetDedicatedBrowserProfile(options.configDir);
           return localJson({ ok: true, removed });
         }

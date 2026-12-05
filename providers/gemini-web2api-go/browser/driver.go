@@ -32,6 +32,8 @@ const (
 	// not check the requested web mode and sent nothing.
 	driverModelMismatchExit        = 65
 	driverConversationMismatchExit = 66
+	driverLaunchExit               = 69
+	driverLoginExit                = 77
 )
 
 var inheritedDriverEnv = [...]string{
@@ -52,29 +54,25 @@ type browserDriver struct {
 func driverFromEnv() (browserDriver, error) {
 	bunPath := strings.TrimSpace(os.Getenv("GEMINATION_DRIVER_BUN"))
 	scriptPath := strings.TrimSpace(os.Getenv("GEMINATION_DRIVER_PATH"))
-	asidePath := strings.TrimSpace(os.Getenv("GEMINATION_ASIDE_BIN"))
 	paths := [...]struct{ name, value string }{
 		{"GEMINATION_DRIVER_BUN", bunPath},
 		{"GEMINATION_DRIVER_PATH", scriptPath},
-		{"GEMINATION_ASIDE_BIN", asidePath},
 	}
 	for _, path := range paths {
 		if !filepath.IsAbs(path.value) {
 			return browserDriver{}, fmt.Errorf("%s must be an absolute path", path.name)
 		}
 	}
-	profile := strings.TrimSpace(os.Getenv("GEMINATION_ASIDE_PROFILE"))
+	binding, err := driverBindingEnv()
+	if err != nil {
+		return browserDriver{}, err
+	}
 	account := strings.TrimSpace(os.Getenv("GEMINATION_GOOGLE_ACCOUNT"))
-	if profile == "" || account == "" {
-		return browserDriver{}, errors.New("GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT are required")
+	if account == "" {
+		return browserDriver{}, errors.New("GEMINATION_GOOGLE_ACCOUNT is required")
 	}
 
-	env := []string{
-		"GEMINATION_ASIDE_BIN=" + asidePath,
-		"GEMINATION_ASIDE_PROFILE=" + profile,
-		"GEMINATION_GOOGLE_ACCOUNT=" + account,
-		"GEMINATION_DRIVER_CONTROL=stdin",
-	}
+	env := append(binding, "GEMINATION_GOOGLE_ACCOUNT="+account, "GEMINATION_DRIVER_CONTROL=stdin")
 	if mode := os.Getenv("GEMINATION_ASIDE_MODE_ID"); mode != "" {
 		if !webModeID.MatchString(mode) {
 			return browserDriver{}, errors.New("invalid GEMINATION_ASIDE_MODE_ID")
@@ -102,6 +100,8 @@ var (
 	errDriverModelMismatch        = errors.New("the browser could not check the requested web model")
 	errDriverConversationMismatch = errors.New("the saved browser conversation changed")
 	errDriverBusy                 = errors.New("the account is processing another request")
+	errDriverLaunch               = errors.New("unable to launch the dedicated browser")
+	errDriverLogin                = errors.New("the dedicated browser requires sign-in or verification")
 )
 
 // webMode is a Gemini web mode as the account's model picker lists it. Thinking
@@ -225,6 +225,10 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		return driverReply{}, errDriverModelMismatch
 	case errors.As(err, &exit) && exit.ExitCode() == driverConversationMismatchExit:
 		return driverReply{}, errDriverConversationMismatch
+	case errors.As(err, &exit) && exit.ExitCode() == driverLaunchExit:
+		return driverReply{}, errDriverLaunch
+	case errors.As(err, &exit) && exit.ExitCode() == driverLoginExit:
+		return driverReply{}, errDriverLogin
 	case err != nil:
 		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
 	case writeErr != nil:

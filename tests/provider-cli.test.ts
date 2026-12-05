@@ -169,6 +169,35 @@ test("starts the browser gateway with its driver paths, account binding and scop
   }
 });
 
+test("an explicit Chromium selection starts the CDP gateway with the CLI-selected dedicated profile, not Aside or the stock release", () => {
+  const directory = cacheDamagedStockRelease();
+  const report = join(root, "cdp.json");
+  const profileDir = join(root, "dedicated");
+  makeMockCli(directory, browserFilename, `
+    require('node:fs').writeFileSync(${JSON.stringify(report)}, JSON.stringify(process.env));
+  `);
+  const result = run(["serve", "--port", "8194", "--browser", "brave", "--browser-bin", process.execPath, "--headed", "--browser-profile-dir", profileDir], providerKey, {
+    GEMINATION_BROWSER: "edge", GEMINATION_CHROME_BIN: join(root, "missing"), GEMINATION_BROWSER_HEADLESS: "1",
+    GEMINATION_GOOGLE_ACCOUNT: "Fixture@example.test", GEMINATION_PROVIDER_ADMIN_TOKEN: "unrelated-token",
+  });
+  expect(result.exitCode).toBe(0);
+  const env = JSON.parse(readFileSync(report, "utf8"));
+  expect(env).toMatchObject({ GEMINATION_BROWSER: "brave", GEMINATION_CHROME_BIN: process.execPath, GEMINATION_BROWSER_HEADLESS: "0", GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
+    GEMINATION_BROWSER_PROFILE_DIR: profileDir, GEMINATION_DRIVER_PATH: join(repo, "src", "chromium-driver.ts") });
+  expect(env).not.toHaveProperty("GEMINATION_ASIDE_PROFILE");
+  expect(env).not.toHaveProperty("GEMINATION_PROVIDER_ADMIN_TOKEN");
+});
+
+test("a Chromium gateway refuses an existing unowned profile without changing it", () => {
+  const profileDir = join(root, "daily");
+  mkdirSync(profileDir);
+  writeFileSync(join(profileDir, "Local State"), "not inspected");
+  const result = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profileDir], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("existing browser profile");
+  expect(readdirSync(profileDir)).toEqual(["Local State"]);
+});
+
 function fixtureGo(name: string, exit: number): string {
   const moduleDir = realpathSync(join(repo, "providers", "gemini-web2api-go", "browser"));
   return makeMockCli(root, name, `

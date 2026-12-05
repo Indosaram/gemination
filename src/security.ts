@@ -43,6 +43,10 @@ export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
       case "GEMINATION_PROVIDER_API_KEY":
       case "GEMINATION_PROVIDER_ADMIN_TOKEN":
       case "GEMINATION_ASIDE_PROFILE":
+      case "GEMINATION_BROWSER":
+      case "GEMINATION_CHROME_BIN":
+      case "GEMINATION_BROWSER_PROFILE_DIR":
+      case "GEMINATION_BROWSER_HEADLESS":
       case "GEMINATION_GOOGLE_ACCOUNT":
       case "GEMINATION_ASIDE_MODE_ID":
         delete env[name];
@@ -109,6 +113,8 @@ export function getSensitiveDeniedPaths(
     configDir,
     getAccountsBaseDir(configDir),
   ];
+  const dedicatedProfile = process.env.GEMINATION_BROWSER_PROFILE_DIR;
+  if (dedicatedProfile && isAbsolute(dedicatedProfile)) candidates.push(dedicatedProfile);
 
   if (targetPlatform === "darwin") {
     candidates.push(

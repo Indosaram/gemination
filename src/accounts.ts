@@ -18,6 +18,8 @@ import {
   getBrowserDriver,
   type OpenResult,
 } from "./browser-driver.ts";
+import { openGeminiLoginWindow } from "./browser-launcher.ts";
+import type { BrowserOptions } from "./chromium-settings.ts";
 import { getRotationCore, type RotationCoreClient } from "./rotation-client.ts";
 
 /**
@@ -615,11 +617,17 @@ export function openAccountBrowser(
   baseDir: string,
   name: string,
   url: string,
-  options: { chromiumUserDataDir?: string } = {},
+  options: BrowserOptions & { chromiumUserDataDir?: string } = {},
 ): OpenResult {
   const names = getRotationRoster(baseDir);
   if (!names.includes(name)) {
     throw new Error(`Unknown account "${name}". Known accounts: ${names.join(", ")}`);
+  }
+  // Explicit gateway selection always opens a dedicated login, never the
+  // daily browser profile that may be attached for manual use.
+  if (options.browser || options.browserBin || options.browserProfileDir || process.env.GEMINATION_BROWSER || process.env.GEMINATION_BROWSER_PROFILE_DIR) {
+    const login = openGeminiLoginWindow(getAccountConfigDir(baseDir, name), { ...options, url });
+    return { opened: login.opened, mechanism: login.opened ? "chromium-user-data-dir" : "skipped", profilePath: login.profileDir };
   }
   const file = readAccountsFile(baseDir);
   const record = file.accounts[name];

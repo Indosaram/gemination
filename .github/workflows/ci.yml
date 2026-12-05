@@ -41,5 +41,6 @@ jobs:
 
       - name: Run test suite
         env:
+          GEMINATION_TEST_BROWSERS: ${{ runner.os == 'Windows' && 'chrome,edge' || 'chrome' }}
           GEMINATION_ROTATION_CORE: ${{ github.workspace }}/crates/rotation-core/target/release/rotation-core${{ runner.os == 'Windows' && '.exe' || '' }}
         run: bun test tests

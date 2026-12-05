@@ -1,0 +1,122 @@
+import { z } from "zod";
+import { CdpPipe } from "./cdp-pipe.ts";
+import { ChromiumLocator } from "./cdp-locator.ts";
+import { BrowserDriverError } from "./page-driver.ts";
+
+const frame = z.object({ id: z.string(), parentId: z.string().optional(), url: z.string(), urlFragment: z.string().optional() });
+const objectId = z.object({ objectId: z.string() });
+const evaluation = z.object({ result: z.object({ value: z.unknown() }), exceptionDetails: z.unknown().optional() });
+const accessibilityNodes = z.object({ nodes: z.array(z.object({ ignored: z.boolean(), name: z.object({ value: z.string() }).optional(), backendDOMNodeId: z.number().optional() })) });
+export type Role = { readonly role: string; readonly name: RegExp };
+// A signed-out Gemini landing page need not redirect to accounts.google.com.
+// Never click the sign-in control or attempt to answer a verification prompt.
+function needsLogin() {
+  const visible = (node: Element) => !node.closest('[inert], [aria-hidden="true"]') && getComputedStyle(node).visibility === "visible" && [...node.getClientRects()].some(r => r.width > 0 && r.height > 0);
+  if ([...document.querySelectorAll('iframe[src^="https://accounts.google.com/"][src*="challenge"]')].some(visible)) return true;
+  return !document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]') &&
+    [...document.querySelectorAll('a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://accounts.google.com/v3/signin/"]')].some(visible);
+}
+// Terminal across all owned tabs, including while another tab is cleaning up.
+export type Refusal = { reason?: "google_sorry" | "browser_login_required" };
+type BrowserAccount = { readonly email: string; readonly refusal: Refusal };
+
+export class ChromiumTab {
+  private address = "about:blank";
+  private frameId = "";
+  private context?: Promise<number>;
+  private listeners: (() => void)[] = [];
+  private closed = false;
+  private constructor(private readonly pipe: CdpPipe, private readonly id: string, private readonly session: string, readonly account: BrowserAccount) {}
+  static async create(pipe: CdpPipe, account: BrowserAccount): Promise<ChromiumTab> {
+    const { targetId } = z.object({ targetId: z.string() }).parse(await pipe.send("Target.createTarget", { url: "about:blank" }));
+    const { sessionId } = z.object({ sessionId: z.string() }).parse(await pipe.send("Target.attachToTarget", { targetId, flatten: true }));
+    const tab = new ChromiumTab(pipe, targetId, sessionId, account);
+    tab.listeners.push(tab.on("Page.frameNavigated", data => {
+      const { frame: current } = z.object({ frame }).parse(data);
+      if (!current.parentId) {
+        tab.frameId = current.id;
+        tab.context = undefined;
+        tab.observe(current.url + (current.urlFragment ?? ""));
+      }
+    }), tab.on("Page.navigatedWithinDocument", data => {
+      const { frameId, url } = z.object({ frameId: z.string(), url: z.string() }).parse(data);
+      if (frameId === tab.frameId) tab.observe(url);
+    }));
+    await tab.send("Page.enable");
+    const { frameTree } = z.object({ frameTree: z.object({ frame }) }).parse(await tab.send("Page.getFrameTree"));
+    tab.frameId = frameTree.frame.id;
+    return tab;
+  }
+  private observe(href: string) {
+    this.address = href;
+    const url = URL.parse(href);
+    if (!url) return;
+    if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) this.account.refusal.reason = "google_sorry";
+    else if (url.hostname === "accounts.google.com") this.account.refusal.reason ??= "browser_login_required";
+  }
+  private available() {
+    if (this.closed) throw new BrowserDriverError("browser_session_failed");
+    const { reason } = this.account.refusal;
+    if (reason) throw new BrowserDriverError(reason, reason === "google_sorry" ? 75 : 77);
+  }
+  send(method: string, params: object = {}) { return this.pipe.send(method, params, this.session); }
+  on(method: string, listener: (params: unknown) => void) { return this.pipe.on(this.session, method, listener); }
+  url() { return this.address; }
+  locator(css: string) { return new ChromiumLocator(this, [css]); }
+  getByRole(role: string, options: { readonly name: RegExp }) { return new ChromiumLocator(this, [], { role, name: options.name }); }
+  async navigate(url: string) {
+    this.available();
+    const { errorText } = z.object({ errorText: z.string().optional() }).parse(await this.send("Page.navigate", { url }));
+    if (errorText) throw new BrowserDriverError("browser_session_failed");
+    // Page.navigate acknowledges commit. Read the committed main frame, never
+    // report the requested URL in its place (which could hide a redirect).
+    const { frameTree } = z.object({ frameTree: z.object({ frame }) }).parse(await this.send("Page.getFrameTree"));
+    this.observe(frameTree.frame.url + (frameTree.frame.urlFragment ?? ""));
+    this.available();
+  }
+  async snapshot() {
+    this.available();
+    return this.send("Accessibility.getFullAXTree", { depth: 2 });
+  }
+  evaluate<A, R>(fn: (arg: A) => R, arg: A) { return this.call(fn.toString(), arg); }
+  async call(source: string, arg: unknown, role?: Role): Promise<unknown> {
+    this.available();
+    const contextId = await (this.context ??= this.send("Page.createIsolatedWorld", { frameId: this.frameId, worldName: "Gemination" }).then(data =>
+      z.object({ executionContextId: z.number() }).parse(data).executionContextId));
+    let element: string | undefined;
+    try {
+      if (role) {
+        const { root } = z.object({ root: z.object({ nodeId: z.number() }) }).parse(await this.send("DOM.getDocument", { depth: 0 }));
+        const { nodes } = accessibilityNodes.parse(await this.send("Accessibility.queryAXTree", { nodeId: root.nodeId, role: role.role }));
+        const matches = nodes.filter(node => !node.ignored && node.name && role.name.test(node.name.value));
+        if (matches.length > 1) throw new BrowserDriverError("ambiguous_browser_control");
+        if (matches.length) {
+          const result = await this.send("DOM.resolveNode", { backendNodeId: matches[0].backendDOMNodeId, executionContextId: contextId });
+          element = z.object({ object: objectId }).parse(result).object.objectId;
+        }
+      }
+      this.available();
+      const result = evaluation.parse(await this.send("Runtime.callFunctionOn", {
+        executionContextId: contextId, functionDeclaration: `async function(arg, node) {
+          if (location.origin !== "https://gemini.google.com") return { mismatch: true };
+          if ((${needsLogin})()) return { loginRequired: true };
+          return { value: await (${source})(arg, node) };
+        }`,
+        arguments: [{ value: arg }, element ? { objectId: element } : { value: null }], awaitPromise: true, returnByValue: true, userGesture: true,
+      }));
+      if (result.exceptionDetails) throw new BrowserDriverError("browser_session_failed");
+      const read = z.object({ value: z.unknown().optional(), loginRequired: z.literal(true).optional(), mismatch: z.literal(true).optional() }).parse(result.result.value);
+      if (read.mismatch) throw new BrowserDriverError("account_mismatch");
+      if (read.loginRequired) { this.account.refusal.reason = "browser_login_required"; this.available(); }
+      return read.value;
+    } finally {
+      if (element && !this.closed) await this.send("Runtime.releaseObject", { objectId: element });
+    }
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const remove of this.listeners) remove();
+    await this.pipe.send("Target.closeTarget", { targetId: this.id });
+  }
+}

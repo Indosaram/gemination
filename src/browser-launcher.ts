@@ -2,41 +2,11 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ensureDirSecure } from "./config.ts";
 import { openInBrowser } from "./setup-wizard.ts";
+import { browserKind, chromiumOptions, dedicatedDirectory, findChromium, type BrowserOptions } from "./chromium-settings.ts";
+import { browserEnvironment } from "./aside-environment.ts";
 
 export const GEMINI_WEB_URL = "https://gemini.google.com/app";
 
-const MACOS_CHROME_CANDIDATES = [
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-  "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-];
-
-function getWindowsBrowserCandidates(env: NodeJS.ProcessEnv): string[] {
-  const pf = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || "C:\\Program Files";
-  const pf86 = env["ProgramFiles(x86)"]?.trim() || env["PROGRAMFILES(X86)"]?.trim() || "C:\\Program Files (x86)";
-  const localAppData = env.LOCALAPPDATA?.trim() || "";
-  return [
-    join(pf, "Google", "Chrome", "Application", "chrome.exe"),
-    join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
-    ...(localAppData ? [join(localAppData, "Google", "Chrome", "Application", "chrome.exe")] : []),
-    join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-    join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-    join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-    ...(localAppData ? [join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")] : []),
-  ];
-}
-
-const LINUX_CHROME_CANDIDATES = [
-  "/usr/bin/google-chrome",
-  "/usr/bin/google-chrome-stable",
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-  "/snap/bin/chromium",
-  "/usr/bin/brave-browser",
-  "/usr/bin/microsoft-edge",
-];
 
 export interface BrowserProfileStatus {
   profileDir: string;
@@ -49,49 +19,7 @@ export function findChromeBinary(
   env: NodeJS.ProcessEnv = process.env,
   platform: string = process.platform,
 ): string | null {
-  const override = env.GEMINATION_CHROME_BIN?.trim();
-  if (override) {
-    if (existsSync(override)) return override;
-    const fromPath = Bun.which(override);
-    if (fromPath) return fromPath;
-  }
-
-  if (platform === "darwin") {
-    for (const candidate of MACOS_CHROME_CANDIDATES) {
-      if (existsSync(candidate)) return candidate;
-    }
-  } else if (platform === "win32") {
-    for (const candidate of getWindowsBrowserCandidates(env)) {
-      if (existsSync(candidate)) return candidate;
-    }
-    for (const binName of ["chrome", "msedge", "brave", "chromium"]) {
-      const resolved = Bun.which(binName);
-      if (resolved) return resolved;
-    }
-    return null;
-  } else {
-    for (const binName of [
-      "google-chrome",
-      "google-chrome-stable",
-      "chromium",
-      "chromium-browser",
-      "brave-browser",
-      "microsoft-edge",
-    ]) {
-      const resolved = Bun.which(binName);
-      if (resolved) return resolved;
-    }
-    for (const candidate of LINUX_CHROME_CANDIDATES) {
-      if (existsSync(candidate)) return candidate;
-    }
-  }
-
-  for (const binName of ["google-chrome", "chromium", "chromium-browser"]) {
-    const resolved = Bun.which(binName);
-    if (resolved) return resolved;
-  }
-
-  return null;
+  return findChromium({ kind: env.GEMINATION_BROWSER ? browserKind({ browser: env.GEMINATION_BROWSER }) : undefined, override: env.GEMINATION_CHROME_BIN }, env, platform);
 }
 
 export function getDedicatedBrowserProfileDir(configDir: string): string {
@@ -106,7 +34,7 @@ export function getBrowserProfileStatus(
   configDir: string,
   env: NodeJS.ProcessEnv = process.env,
 ): BrowserProfileStatus {
-  const profileDir = getDedicatedBrowserProfileDir(configDir);
+  const profileDir = env.GEMINATION_BROWSER_PROFILE_DIR ?? getDedicatedBrowserProfileDir(configDir);
   const chromePath = findChromeBinary(env);
   const initialized =
     existsSync(join(profileDir, "Default")) || existsSync(join(profileDir, "Local State"));
@@ -171,37 +99,34 @@ export function openDesktopAppWindow(url: string, configDir: string): {
 
 export function openGeminiLoginWindow(
   configDir: string,
-  options: { mode?: "dedicated" | "default"; url?: string } = {},
+  options: BrowserOptions & { mode?: "dedicated" | "default"; url?: string } = {},
 ): {
   opened: boolean;
   usedMode: "dedicated-chrome" | "system-browser" | "skipped";
   profileDir: string;
 } {
   const targetUrl = options.url ?? GEMINI_WEB_URL;
-  const profileDir = getDedicatedBrowserProfileDir(configDir);
+  const profileDir = options.browserProfileDir ?? process.env.GEMINATION_BROWSER_PROFILE_DIR ?? getDedicatedBrowserProfileDir(configDir);
 
   if (isHeadlessOrDisabled()) {
     return { opened: false, usedMode: "skipped", profileDir };
   }
 
   const requestedMode = options.mode ?? "dedicated";
-  const chrome = requestedMode === "dedicated" ? findChromeBinary() : null;
-
-  if (requestedMode === "dedicated" && chrome) {
-    ensureDirSecure(configDir);
-    if (!existsSync(profileDir)) {
-      mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    }
+  if (requestedMode === "dedicated") {
+    const browser = chromiumOptions(configDir, options);
+    const dedicated = dedicatedDirectory(browser.profileDir, browser.executable, configDir);
     try {
       const proc = Bun.spawn(
         [
-          chrome,
-          `--user-data-dir=${profileDir}`,
+          browser.executable,
+          `--user-data-dir=${dedicated}`,
           "--no-first-run",
           "--no-default-browser-check",
           targetUrl,
         ],
         {
+          env: browserEnvironment(),
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",
@@ -209,9 +134,9 @@ export function openGeminiLoginWindow(
         },
       );
       proc.unref();
-      return { opened: true, usedMode: "dedicated-chrome", profileDir };
+      return { opened: true, usedMode: "dedicated-chrome", profileDir: dedicated };
     } catch {
-      // Fall back to default browser.
+      return { opened: false, usedMode: "skipped", profileDir: dedicated };
     }
   }
 

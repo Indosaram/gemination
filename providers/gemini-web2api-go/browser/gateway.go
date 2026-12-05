@@ -310,6 +310,10 @@ func browserError(err error) *apiError {
 	switch {
 	case errors.Is(err, errDriverBusy):
 		return browserBusy
+	case errors.Is(err, errDriverLaunch):
+		return &apiError{http.StatusServiceUnavailable, "upstream_error", "browser_launch_failed", "Cannot launch the dedicated browser. Check its executable, then quit its dedicated login window and try again."}
+	case errors.Is(err, errDriverLogin):
+		return &apiError{http.StatusForbidden, "upstream_error", "browser_login_required", "Google requires sign-in or verification. Open the dedicated profile in a window and sign in manually; do not retry in headless mode."}
 	case errors.Is(err, errDriverConversationMismatch):
 		return &apiError{http.StatusConflict, "upstream_error", "conversation_mismatch", "The browser could not verify the previous conversation turn."}
 	case errors.Is(err, errDriverModelMismatch):

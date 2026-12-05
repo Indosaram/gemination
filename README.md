@@ -258,6 +258,36 @@ CLI에서 `profiles failure <계정> --work-key <작업 키>`로 인계한 뒤 �
 
 Gemination 모델 게이트웨이는 로컬 `http://127.0.0.1:8083/v1`에서 OpenAI 호환 API를 제공합니다. 아래 명령은 Gemination 릴리스 소스를 내려받고 위 설치 절차를 마친 폴더에서 실행하세요.
 
+### Aside 없이 Chrome·Edge·Brave·Chromium으로 실행
+
+macOS·Windows·Linux에서 이미 설치한 브라우저를 씁니다. 브라우저나 WebDriver를 추가로 받지 않습니다. **평소 프로필을 연결하지 말고**, 다음과 같이 Gemination 전용 프로필에서 지정할 Google 계정 **하나만** 직접 로그인하세요. 로그인할 때는 디버깅을 켜지 않습니다.
+
+```sh
+export GEMINATION_BROWSER=chrome                 # edge, brave, chromium도 가능
+export GEMINATION_GOOGLE_ACCOUNT='you@example.com'
+export GEMINATION_PROVIDER_API_KEY="$(bun -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')"
+bun run provider build-browser                   # Go 1.23 이상, 이 버전의 게이트웨이로 다시 빌드
+bun run provider login                           # 직접 로그인한 뒤 이 전용 브라우저만 완전히 종료
+bun run provider serve                           # 기본: 창 방식
+```
+
+두 번째 터미널에서 같은 API 키로 `bun run provider omp`를 실행하세요. PowerShell에서는 `export` 대신 `$env:GEMINATION_BROWSER = 'edge'`처럼 설정합니다. 기존 Aside 설정과 함께 쓰지 마세요. Aside 서비스는 그대로 두고 **새 프로세스의 환경에서만** `GEMINATION_ASIDE_PROFILE`을 빼면 됩니다.
+
+| 설정 | CLI | 용도 |
+|---|---|---|
+| `GEMINATION_BROWSER` | `--browser chrome\|edge\|brave\|chromium` | 선택한 제품의 표준 설치 경로에서 실행 파일을 찾습니다. |
+| `GEMINATION_CHROME_BIN` | `--browser-bin <경로>` | 자동 탐색 대신 설치한 실행 파일을 직접 지정합니다. 로그인과 실행에 같은 파일을 쓰세요. |
+| `GEMINATION_BROWSER_PROFILE_DIR` | `--browser-profile-dir <절대경로>` | 기본은 Gemination 설정 폴더의 `browser-profile`. 별도 위치를 쓰려면 비어 있는 새 디렉터리를 선택하세요. |
+| `GEMINATION_BROWSER_HEADLESS=0` 또는 `1` | `--headed` 또는 `--headless` | 기본은 `0`(창); 로그인은 이 설정과 관계없이 창에서 합니다. |
+
+CLI가 환경 변수보다 우선합니다. 이름 있는 Gemination 프로필은 `bun run src/cli.ts profiles open <이름> --browser chrome`에서 로그인한 뒤 `bun run provider serve --profile <이름> --browser chrome`으로 사용합니다. Studio의 **전용 Chrome으로 Gemini 로그인 / 열기**도 같은 브라우저 설정을 사용합니다. 로그인 창을 남겨 두면 전용 프로필을 동시에 열 수 없습니다. [Chrome 136부터 기본 프로필에는 원격 디버깅이 적용되지 않습니다.](https://developer.chrome.com/blog/remote-debugging-port)
+
+별도 전용 디렉터리는 MCP 도구에 승인한 작업 폴더 **밖에** 두세요. 기존 Gemination `browser-profile`을 처음 연결할 때는 `provider login`으로 열고 종료하세요. 임의의 기존 프로필이나 다른 실행 파일로 준비한 디렉터리는 게이트웨이가 인수하지 않습니다.
+
+게이트웨이는 요청 동안에만 전용 브라우저를 CDP(Chrome DevTools Protocol) 파이프로 조작합니다. 디버깅 TCP 포트는 열지 않고, 로그인 쿠키나 자격 증명 파일을 가져오지 않습니다. `/u/0/app`은 시작 주소일 뿐입니다. 계정 표시·대화·모드·작성 내용은 실제 전송 문서에서 확인하며, 응답 확인과 모드 복원은 아래 Aside 경로와 같은 페이지 프로그램이 담당합니다.
+
+**헤드리스는 Google이 허용할 때만 동작합니다.** 창에서 로그인한 뒤 `bun run provider serve --headless`로 시도할 수 있습니다. `/sorry/`·CAPTCHA는 `429 google_sorry_cooldown`으로 중단합니다. 로그인·추가 인증 화면은 `403 browser_login_required`로 중단합니다. 재시도하지 말고, 쿨다운 중에는 기다린 뒤 전용 창에서 상태를 확인하세요. UA 위장, 보안 문자 풀이, 다른 계정 전환, 창 방식으로의 자동 재전송은 없습니다. 창에서 정상 동작해도 헤드리스 로그인이 보장되지는 않습니다.
+
 ### Aside에서 로그인한 Gemini Web 계정 사용
 
 Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.
@@ -303,7 +333,7 @@ Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 
 
 ### 기본 Gemini 게이트웨이 사용
 
-Aside 프로필과 Google 계정 환경 변수를 설정하지 않고 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
+브라우저 바인딩(`GEMINATION_BROWSER`, `GEMINATION_ASIDE_PROFILE`, `GEMINATION_GOOGLE_ACCOUNT`) 없이 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
 
 ### 클라이언트 연결
 

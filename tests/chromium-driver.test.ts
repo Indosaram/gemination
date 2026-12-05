@@ -1,0 +1,94 @@
+import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { ChromiumSession } from "../src/chromium-driver.ts";
+import { ChromiumTab } from "../src/cdp-tab.ts";
+import { family, findChromium } from "../src/chromium-settings.ts";
+import { runDriver } from "../src/page-driver.ts";
+import { removeMockCliDir } from "./helpers/mock-cli.ts";
+
+const html = await Bun.file(join(import.meta.dir, "fixtures/chromium-chat.html")).text();
+const second = { id: "2222222222222222", label: "Second" };
+const first = { id: "1111111111111111", label: "First" };
+const email = "fixture@example.test";
+type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out";
+
+function fixtureLaunch(binary: string, dir: string, headless: boolean) {
+  let executable = binary;
+  if (process.platform === "darwin") {
+    // A disposable offline profile must not prompt for the user's macOS
+    // keychain. This flag is never used by the real login or gateway process.
+    executable = join(dir, "fixture-browser");
+    writeFileSync(executable, `#!/bin/sh\nexec '${binary.replaceAll("'", "'\\''")}' --use-mock-keychain '--host-resolver-rules=MAP * ~NOTFOUND' "$@"\n`, { mode: 0o700 });
+  }
+  return { executable, profileDir: join(dir, "profile"), headless };
+}
+
+// Fulfill *every* page request locally before DNS/TLS, including redirects
+// and subresources. No test origin/extra flags can be selected by a gateway.
+function interceptLocalPages(screen: Screen = "chat") {
+  const events: string[] = [];
+  const navigate = ChromiumTab.prototype.navigate;
+  const intercept = spyOn(ChromiumTab.prototype, "navigate").mockImplementation(async function(this: ChromiumTab, url) {
+    const tab = this;
+    const body = screen === "other account" ? html.replace(email, "wrong@example.test")
+      : screen === "captcha" ? html.replace('<div id="turns">', '<form id="captcha-form">Verify</form><div id="turns">')
+      : screen === "signed out" ? '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>' : html;
+    tab.on("Fetch.requestPaused", raw => {
+      const { requestId, resourceType } = z.object({ requestId: z.string(), resourceType: z.string() }).parse(raw);
+      void tab.send("Fetch.fulfillRequest", { requestId, responseCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+        body: Buffer.from(resourceType === "Document" ? body : "").toString("base64"),
+      }).catch(() => {}); // a closed target may cancel the fixture favicon
+    });
+    tab.on("Runtime.consoleAPICalled", raw => {
+      const event = z.object({ args: z.array(z.object({ value: z.unknown().optional() })) }).parse(raw);
+      const line = event.args[0]?.value;
+      if (typeof line === "string" && line.startsWith("fixture ")) events.push(line);
+    });
+    await tab.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    await tab.send("Runtime.enable");
+    await navigate.call(tab, screen === "sorry" ? "https://www.google.com/sorry/index" : screen === "verification" ? "https://accounts.google.com/signin/challenge" : url);
+  });
+  return { events, [Symbol.dispose]: () => intercept.mockRestore() };
+}
+
+const required = process.env.GEMINATION_TEST_BROWSERS;
+const kinds = required ? required.split(",").map(value => family.parse(value)) : family.options.filter(kind => findChromium({ kind }));
+for (const kind of kinds) {
+  const executable = findChromium({ kind });
+  if (!executable) throw new Error(`CI requires an installed ${kind}; not downloading a browser.`);
+  const headless = process.env.GEMINATION_TEST_HEADED !== "1";
+  test(`${kind}: a dedicated profile sends one multiline turn, restores the mode and resumes the verified chat`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-turn-"));
+    const launch = fixtureLaunch(executable, dir, headless);
+    const request = { prompt: "first line\nnext line", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown"), includeConversation: true, webModel: second };
+    using fixture = interceptLocalPages();
+    const session = new ChromiumSession(launch, email);
+    try {
+      const reply = await runDriver(request, AbortSignal.timeout(20_000), session);
+      expect(reply).toMatchObject({ text: "Read: first line next line", sends: 1, models: [first, { ...second, thinking: [] }], conversation: { id: "fixture-chat", turns: 1 } });
+      expect(fixture.events.splice(0)).toEqual(["fixture mode " + second.id, "fixture send " + second.id, "fixture mode " + first.id]);
+      const followup = new ChromiumSession(launch, email);
+      const continuation = { id: "fixture-chat", turns: 1, replyHash: createHash("sha256").update(reply.text).digest("hex") };
+      const final = await runDriver({ ...request, prompt: "tool result", continuation }, AbortSignal.timeout(20_000), followup);
+      expect(final).toMatchObject({ text: "Read: tool result", sends: 1, conversation: { id: "fixture-chat", turns: 2 } });
+      expect(fixture.events).toEqual(["fixture mode " + second.id, "fixture send " + second.id, "fixture mode " + first.id]);
+    } finally { await removeMockCliDir(dir); }
+  }, 45_000);
+  test.each([
+    ["other account", "account_mismatch"], ["sorry", "google_sorry"], ["captcha", "google_sorry"],
+    ["verification", "browser_login_required"], ["signed out", "browser_login_required"],
+  ] as const)(`${kind}: %s stops the local page without sending or changing its picker`, async (screen, reason) => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-refusal-"));
+    using fixture = interceptLocalPages(screen);
+    const session = new ChromiumSession(fixtureLaunch(executable, dir, headless), email);
+    try {
+      await expect(runDriver({ prompt: "must not send", allowResend: true, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") }, AbortSignal.timeout(16_000), session)).rejects.toThrow(reason);
+      expect(fixture.events).toEqual([]);
+    } finally { await removeMockCliDir(dir); }
+  }, 20_000);
+}

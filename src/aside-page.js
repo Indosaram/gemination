@@ -1,4 +1,4 @@
-// Runs in a local Aside REPL session that the driver owns. The driver supplies
+// Runs in the driver's Aside or Chromium session. The driver supplies
 // request as JSON data with this program, which checks the account and defines
 // gemination.prepare, gemination.submit and gemination.finish. Submit checks
 // composer readiness and the requested picker before the driver rereads the
@@ -72,16 +72,20 @@ const candidateReadBudget = 2_000;
 // A response shows its toolbar once Gemini has finished writing it.
 const replyToolbar = "message-actions copy-button button";
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
-const matches = (await googleAccounts.list()).filter(
-  account => account.email.trim().toLowerCase() === request.email,
-);
-if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || matches[0].accountId < 0) {
-  throw new Error("account_unavailable");
+// A dedicated Chromium profile has one login, at /u/0. The slot is only
+// a route: the visible account and the document that clicks Send prove identity.
+async function asideAccountId() {
+  const matches = (await googleAccounts.list()).filter(account => account.email.trim().toLowerCase() === request.email);
+  if (matches.length !== 1 || !Number.isSafeInteger(matches[0].accountId) || matches[0].accountId < 0) {
+    throw new Error("account_unavailable");
+  }
+  return matches[0].accountId;
 }
-const accountPath = "/u/" + matches[0].accountId + "/app";
+const accountId = request.dedicatedProfile ? 0 : await asideAccountId();
+const accountPath = "/u/" + accountId + "/app";
 const chatRoot = "https://gemini.google.com" + accountPath;
 const continuation = request.continuation;
-const bindEditor = Boolean(continuation || request.includeConversation || request.defaultModeId);
+const bindEditor = Boolean(request.dedicatedProfile || continuation || request.includeConversation || request.defaultModeId);
 if (continuation && (!/^[A-Za-z0-9_-]{1,128}$/.test(continuation.id) ||
     typeof continuation.id !== "string" || !Number.isInteger(continuation.turns) ||
     continuation.turns < 1 || continuation.turns > 128 || !/^[a-f0-9]{64}$/.test(continuation.replyHash))) {
@@ -159,7 +163,7 @@ function checkGooglePage(href) {
 function checkAddress(href, freshChat, expectedLocation = savedHref) {
   checkGooglePage(href);
   const url = new URL(href);
-  const chatRoot = matches[0].accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
+  const chatRoot = accountId === 0 && /^\/app(?:\/|$)/.test(url.pathname) ? "/app" : accountPath;
   const correctPath = url.pathname === chatRoot || ((!freshChat || expectedLocation) && url.pathname.startsWith(chatRoot + "/"));
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
   if (!expectedLocation) return;
@@ -175,7 +179,7 @@ function checkBoundDocument(read, location) {
 }
 
 function chatIdFromPath(url) {
-  const root = matches[0].accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
+  const root = accountId === 0 && url.pathname.startsWith("/app/") ? "/app" : accountPath;
   const suffix = url.pathname.slice(root.length + 1);
   return url.pathname.startsWith(root + "/") && /^[A-Za-z0-9_-]{1,128}$/.test(suffix) ? suffix : undefined;
 }
@@ -861,7 +865,7 @@ async function openRootTab() {
   // read below, which checks the document it binds.
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
-  const roots = matches[0].accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
+  const roots = accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
   const bound = await evaluateBeforeDeadline(() => tab.evaluate(({ email, roots, selector }) => {
     const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
     const label = link?.getAttribute("aria-label");

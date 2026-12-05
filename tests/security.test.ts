@@ -29,6 +29,10 @@ test("keeps model gateway credentials and account settings out of workspace proc
     GEMINATION_PROVIDER_API_KEY: "gateway-test-key",
     GEMINATION_PROVIDER_ADMIN_TOKEN: "gateway-test-admin",
     GEMINATION_ASIDE_PROFILE: "fixture-profile",
+    GEMINATION_BROWSER: "edge",
+    GEMINATION_CHROME_BIN: join(outsideDir, "browser"),
+    GEMINATION_BROWSER_PROFILE_DIR: join(workspaceDir, "private-browser"),
+    GEMINATION_BROWSER_HEADLESS: "1",
     GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
     GEMINATION_ASIDE_MODE_ID: "1111111111111111",
   } as const;
@@ -41,6 +45,7 @@ test("keeps model gateway credentials and account settings out of workspace proc
       expect(child[name]).toBeUndefined();
       expect(process.env[name]).toBe(value);
     }
+    expect(() => resolveSafePath(settings.GEMINATION_BROWSER_PROFILE_DIR, [workspaceDir], workspaceDir, { configDir, allowMissingLeaf: true })).toThrow();
     // Windows names the variable Path; look it up the way the platform does.
     const path = (env: Record<string, string | undefined>) =>
       env[Object.keys(env).find(name => name.toUpperCase() === "PATH")!];
