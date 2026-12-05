@@ -312,6 +312,8 @@ func browserError(err error) *apiError {
 		return browserBusy
 	case errors.Is(err, errDriverConversationMismatch):
 		return &apiError{http.StatusConflict, "upstream_error", "conversation_mismatch", "The browser could not verify the previous conversation turn."}
+	case errors.Is(err, errDriverScriptsBlocked):
+		return &apiError{http.StatusBadGateway, "upstream_error", "aside_scripts_blocked", "Aside blocked page scripts. The browser could not verify this turn; do not automatically resend the request."}
 	case errors.Is(err, errDriverModelMismatch):
 		return &apiError{http.StatusUnprocessableEntity, "upstream_error", "web_model_mismatch", "The selected Gemini web model does not match the requested model."}
 	case errors.Is(err, context.DeadlineExceeded):

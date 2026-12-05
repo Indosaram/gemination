@@ -3435,6 +3435,44 @@ test.each([
   expect(page.trace.frames).toEqual([]);
 });
 
+const vaultScriptRefusal = "Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.";
+
+test.each([
+  { challenge: false, reason: "aside_scripts_blocked" },
+  { challenge: true, reason: "google_sorry" },
+])("closes an unverifiable new turn without filling or repeating the denied script: $reason", async ({ challenge, reason }) => {
+  let denials = 0;
+  let fills = 0;
+  let closed = 0;
+  const deny = () => { denials++; throw new Error(vaultScriptRefusal); };
+  const state: PageState = {
+    URL, request: { email, prompt: "fixture", includeConversation: true, allowResend: true },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => ({
+      url: () => url, evaluate: deny,
+      getByRole: () => ({ waitFor() {}, evaluate: deny, fill() { fills++; } }),
+      locator: (selector: string) => ({
+        waitFor() {}, getAttribute: () => `Google Account: Example (${email})`,
+        count: () => Number(challenge && selector.includes("#captcha-form")),
+        nth: () => ({ isVisible: () => challenge }),
+      }),
+    }),
+    closeTab: () => { closed++; },
+  };
+  await expect(runPage(state)).rejects.toThrow(new RegExp(`^${reason}$`));
+  expect({ denials, fills, closed }).toEqual({ denials: 1, fills: 0, closed: 1 });
+});
+
+test("reports an Aside script refusal without sending an unverified tool reply or retrying", async () => {
+  const page = historyPage({ fresh: true });
+  page.duringReply(() => { throw new Error(vaultScriptRefusal); });
+  await expect(runPage(page.state)).rejects.toThrow(/^aside_scripts_blocked$/);
+  expect(page.trace.sends).toHaveLength(1);
+  expect(page.trace.frames).toEqual([]);
+  expect(page.trace.closed).toHaveLength(1);
+});
+
 // Equal text is not identity: the reply must follow the user turn this Send mounted.
 test("fails closed when the submitted user turn is mounted again, as a re-rendered conversation would be", async () => {
   const page = historyPage({ fresh: true });
@@ -5394,14 +5432,17 @@ test("asks the page for one resend at most", async () => {
   }
 });
 
-test("exits 124 when the browser reply times out", async () => {
+test.each([
+  { reason: "browser_timeout", code: 124 },
+  { reason: "aside_scripts_blocked", code: 67 },
+])("returns exit $code and no reply for $reason at finish", async ({ reason, code }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
     // Aside reports the page's error as the first text of an error result.
     const aside = await makeMockAside(dir, `(code, profile, call) => call < 2
       ? { content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1" }] }
-      : { content: [{ type: "text", text: "Error: Error: browser_timeout\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
-    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\nbrowser_timeout", code: 124 });
+      : { content: [{ type: "text", text: "Error: Error: ${reason}\\n    at <eval> (repl.js:1:1)" }, { type: "text", text: "opened" }], isError: true }`);
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: `navigations=1\n${reason}`, code });
   } finally {
     await removeMockCliDir(dir);
   }

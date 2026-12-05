@@ -92,6 +92,7 @@ let prepared = false;
 let wanted = request.webModel;
 let cancelled = false;
 let googleSorry = false;
+let pageScriptsBlocked = false;
 let readyTab;
 let reselections = 0;
 let modelSelected = false;
@@ -132,6 +133,7 @@ let sharedCooldown = false;
 
 function active() {
   if (googleSorry) throw new Error("google_sorry");
+  if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
   if (cancelled) throw new Error("browser_cancelled");
 }
 
@@ -287,6 +289,20 @@ async function beforeDeadline(run, deadline = actionDeadline, chat = tab) {
 // Aside does not take an evaluation timeout. Bound the wait so cleanup can
 // still run. An action also checks its deadline inside the document.
 async function evaluateBeforeDeadline(run, deadline = actionDeadline) {
+  if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
+  try {
+    return await withinDeadline(run, deadline);
+  } catch (error) {
+    if (error?.message !== "Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.") throw error;
+    // These operations verify the turn in its own document. An accessibility
+    // ref identifies a control, not the new turn or its original Markdown.
+    pageScriptsBlocked = true;
+    canResend = false;
+    throw new Error("aside_scripts_blocked");
+  }
+}
+
+async function withinDeadline(run, deadline) {
   let timer;
   try {
     const timeout = remainingTime(deadline);
@@ -312,6 +328,7 @@ function pickerTimeout(deadline = actionDeadline) {
 // Even a mounted element can change accounts without navigating.
 async function pickerInput(locator, location, deadline, input = "click") {
   if (googleSorry) throw new Error("google_sorry");
+  if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
   const timeout = pickerTimeout(deadline);
   if (typeof location?.root !== "string") {
     if (input === "Escape") await locator.press(input, { timeout });
@@ -484,7 +501,7 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation }
       try {
         ({ levels, observed } = await openLevels(deadline, location));
       } catch (error) {
-        if (isIdentityFailure(error)) throw error;
+        if (isVerificationFailure(error)) throw error;
         // An unreadable submenu leaves its levels unknown.
       }
       if (observed) {
@@ -617,7 +634,7 @@ async function chooseMode(id, { restoring, deadline, location } = {}) {
       return;
     }
   } catch (error) {
-    if (restoring && !isIdentityFailure(error)) await closePicker(deadline, location);
+    if (restoring && !isVerificationFailure(error)) await closePicker(deadline, location);
     throw error;
   }
   await closePicker(deadline, location);
@@ -634,7 +651,7 @@ async function chooseLevel(label, { restoring, deadline, location } = {}) {
     if (index < 0) throw new Error("web_model_mismatch");
     clicked = await clickPickerOption(items.nth(index), { level: label }, { restoring, deadline, location });
   } catch (error) {
-    if (!isIdentityFailure(error)) await closePicker(deadline, location);
+    if (!isVerificationFailure(error)) await closePicker(deadline, location);
     throw error;
   }
   if (clicked) {
@@ -670,7 +687,7 @@ async function readWebModel(deadline = actionDeadline) {
 
 function pickerFailure(error, deadline) {
   checkGooglePage(tab.url());
-  if (isIdentityFailure(error) || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
+  if (isVerificationFailure(error) || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
   remainingTime(deadline);
   throw new Error("web_model_mismatch");
 }
@@ -778,7 +795,7 @@ async function restorePreferences() {
   const atRoot = !continuation && (sentAt !== undefined || sendStarted);
   if (!cancelled) actionDeadline = Math.min(Date.now() + (atRoot ? rootRestorationBudget : restorationBudget), restorationDeadline);
   if (![restore, savedPreference].some(pending => pending?.mode || pending?.level)) return;
-  if (googleSorry || (atRoot && sharedCooldown)) return;
+  if (googleSorry || pageScriptsBlocked || (atRoot && sharedCooldown)) return;
   // Set once a restoring click was attempted.
   let restored = false;
   try {
@@ -1413,6 +1430,7 @@ async function originalEligible(original) {
     return state.sent === true;
   } catch {
     if (googleSorry) throw new Error("google_sorry");
+    if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
     return false;
   }
 }
@@ -1477,6 +1495,18 @@ async function checkForRefusal(chat, deadline) {
     // reports Google's refusal page, so that address is checked too.
     try {
       checkGooglePage(chat.url());
+      if (pageScriptsBlocked && !googleSorry) {
+        // Cleanup may still observe a visible challenge through Aside's
+        // supported locators. It never repeats the denied page script.
+        const warnings = chat.locator(challengeSelector);
+        const visible = await withinDeadline(async () => {
+          for (let i = 0, count = await warnings.count(); i < count; i++) {
+            if (await warnings.nth(i).isVisible()) return true;
+          }
+          return false;
+        }, deadline);
+        if (visible) googleSorry = true;
+      }
     } catch {
       // A refusal is latched; any other failure leaves the request's outcome.
     }
@@ -1505,8 +1535,9 @@ async function closeAll(chats) {
   clearTimeout(timer);
 }
 
-function isIdentityFailure(error) {
-  return error instanceof Error && (error.message === "account_mismatch" || error.message === "conversation_mismatch" || error.message === "google_sorry");
+function isVerificationFailure(error) {
+  return error instanceof Error && (error.message === "account_mismatch" || error.message === "conversation_mismatch" ||
+    error.message === "google_sorry" || error.message === "aside_scripts_blocked");
 }
 
 async function failSubmit(error, recoverFirst = false) {
@@ -1530,11 +1561,11 @@ async function failSubmit(error, recoverFirst = false) {
   }
   // A failure before the replacement can click leaves the first reply eligible
   // for recovery after checking both tabs again.
-  if (!cancelled && !continuation && recoverFirst && sentAt !== undefined && !isIdentityFailure(failure)) {
+  if (!cancelled && !continuation && recoverFirst && sentAt !== undefined && !isVerificationFailure(failure)) {
     try {
       if (await resumeFirstChat()) return false;
     } catch (recoveryError) {
-      if (isIdentityFailure(recoveryError)) failure = recoveryError;
+      if (isVerificationFailure(recoveryError)) failure = recoveryError;
     }
   }
   tab = stalled?.tab ?? tab;
@@ -1732,7 +1763,7 @@ globalThis.gemination = {
         try {
           await closePicker(Math.min(Date.now() + pickerDismissalGrace, replyDeadline));
         } catch (error) {
-          if (isIdentityFailure(error)) throw error;
+          if (isVerificationFailure(error)) throw error;
           // The picker may close while the reply starts.
         }
       }
@@ -1760,7 +1791,7 @@ globalThis.gemination = {
               : undefined);
             break;
           } catch (error) {
-            if (candidates.length < 2 || Date.now() >= replyDeadline || googleSorry || cancelled ||
+            if (candidates.length < 2 || Date.now() >= replyDeadline || googleSorry || cancelled || pageScriptsBlocked ||
                 error?.message === "account_mismatch") throw error;
             candidates = candidates.filter(chat => chat.tab !== tab);
           }
