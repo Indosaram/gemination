@@ -956,6 +956,26 @@ function inspectTurn(root, spec) {
     const text = Array.from(node.childNodes, child => shownText(child, style.visibility === "visible")).join("");
     return /^(?:inline|contents)/.test(style.display) && !node.matches(".query-text-line") ? text : "\n" + text + "\n";
   }
+
+  // Each flat paragraph in the composer is one draft line. Chromium adds
+  // paragraph spacing to the whole editor's innerText. A lone br fills an
+  // empty line, including an intentional trailing blank line.
+  function draftText(editor) {
+    if (!editor.isContentEditable || !editor.childElementCount) return editor.value ?? editor.innerText;
+    const lines = [];
+    for (const node of editor.childNodes) {
+      if (!lines.length && node.nodeType === Node.TEXT_NODE) {
+        lines.push(node.textContent);
+      } else if ((node.nodeName === "P" || node.nodeName === "DIV") && !node.querySelector("p, div")) {
+        const emptyLine = node.childNodes.length === 1 && node.childNodes[0].nodeName === "BR";
+        lines.push(emptyLine ? "" : node.innerText);
+      } else {
+        return editor.innerText;
+      }
+    }
+    return lines.join("\n");
+  }
+
   const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   const identity = { href: location.href, label: account?.getAttribute("aria-label") };
   const visible = node => node.isConnected && node.ownerDocument === document &&
@@ -1042,7 +1062,7 @@ function inspectTurn(root, spec) {
   }
   if (spec.action === "send" || spec.action === "ready") {
     if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root ||
-        (root.value ?? root.innerText).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
+        draftText(root).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
       return { ...identity, error: "conversation_mismatch" };
     }
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);

@@ -2559,7 +2559,22 @@ function historyPage(options: HistoryFixture = {}) {
     // see the binding the page stores there; a reloaded document has none.
     tab.useDocument(() => doc);
     shownIn.set(transcript, () => doc);
-    const makeEditor = () => ({ ownerDocument: doc, get isConnected() { return view.attached; }, get innerText() { return view.prompt; } });
+    // Quill stores one paragraph per line. Chromium renders two breaks between
+    // paragraphs in the editor's innerText, plus a break for an empty paragraph.
+    const makeEditor = () => ({
+      ownerDocument: doc,
+      isContentEditable: true,
+      get isConnected() { return view.attached; },
+      get childNodes() {
+        return view.prompt.split("\n").map(line => ({
+          nodeName: "P", nodeType: 1, innerText: line || "\n",
+          childNodes: [line ? { nodeName: "#text", textContent: line } : { nodeName: "BR" }],
+          querySelector: () => null,
+        }));
+      },
+      get childElementCount() { return this.childNodes.length; },
+      get innerText() { return this.childNodes.map(line => line.innerText).join("\n\n"); },
+    });
     let editor = makeEditor();
     reloads.set(tab.id, () => { doc = makeDocument(); editor = makeEditor(); navigation = fakeNavigation(); });
     const evaluate = (read: (node: object, spec: object) => unknown, spec: object) => new Script(`(${read.toString()})(root, spec)`).runInNewContext({
@@ -2621,8 +2636,8 @@ function historyPage(options: HistoryFixture = {}) {
   };
 }
 
-test.each([true, false])("emits only the new turn with its verified chat id (fresh %p)", async fresh => {
-  const page = historyPage({ fresh });
+test.each([true, false])("sends a multiline draft and emits only its new turn with the verified chat id (fresh %p)", async fresh => {
+  const page = historyPage({ fresh, prompt: "First line\n\n  indented line\nLast line" });
   await runPage(page.state);
   const replies = page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "));
   expect(replies.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)))).toEqual([
@@ -2649,12 +2664,16 @@ test.each([
   expect(page.trace.opened).toEqual(["tab-1"]);
 });
 
-test("refuses a replaced draft in the prepared fresh editor", async () => {
-  const page = historyPage({ fresh: true });
+test.each([
+  { when: "before the readiness check", ready: false, edited: "First line\n  indented line" },
+  { when: "after the readiness check", ready: true, edited: "First line\n\n indented line" },
+])("refuses whitespace edited in the prepared draft $when", async ({ ready, edited }) => {
+  const page = historyPage({ fresh: true, prompt: "First line\n\n  indented line" });
   await pageScript.runInNewContext(page.state);
   const api = page.state.gemination!;
   await api.prepare();
-  page.view.prompt = "different prompt";
+  if (ready) await expect(api.submit(false)).resolves.toBe(false);
+  page.view.prompt = edited;
   await expect(api.submit(false)).rejects.toThrow("conversation_mismatch");
   expect(page.trace.sends).toEqual([]);
 });
