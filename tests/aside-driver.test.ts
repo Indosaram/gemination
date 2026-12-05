@@ -2378,6 +2378,9 @@ type HistoryView = {
   href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean;
   sendVisible: boolean; challenge: boolean; onNavigate?: (next: string, commit: () => void) => void;
   pickerCovered?: boolean;
+  editorHidden?: boolean;
+  foreignSendButton?: boolean;
+  draftLineTags?: readonly string[];
 };
 
 type HistoryState = {
@@ -2524,6 +2527,8 @@ function historyPage(options: HistoryFixture = {}) {
     }
     const location = { get href() { return view.href; }, get pathname() { return new URL(view.href).pathname; } };
     const getComputedStyle = (node: { computedStyle?: () => object }) => node?.computedStyle?.() ?? { display: "block", visibility: "visible" };
+    const composer = {};
+    const otherComposer = {};
     const makeDocument = () => ({
       get defaultView(): { document: object; getComputedStyle: typeof getComputedStyle } { return { document: doc, getComputedStyle }; },
       readyState: "complete",
@@ -2546,7 +2551,8 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector === "user-query, model-response") return transcript.map(turnNode);
         if (selector.includes("send-button-container")) {
           if (!view.sendEnabled && selector.includes(":enabled")) return [];
-          return [{ ownerDocument: doc, isConnected: true, closest: () => null,
+          return [{ ownerDocument: doc, isConnected: true,
+            closest: (selector: string) => selector.includes("input-area-v2") ? (view.foreignSendButton ? otherComposer : composer) : null,
             getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send }];
         }
         return tab.pickerDocument.querySelectorAll(selector);
@@ -2564,10 +2570,16 @@ function historyPage(options: HistoryFixture = {}) {
     const makeEditor = () => ({
       ownerDocument: doc,
       isContentEditable: true,
+      classList: { contains: (name: string) => name === "ql-editor" },
+      closest(selector: string) {
+        if (selector.includes("input-area-v2")) return composer;
+        return view.editorHidden && selector.includes("aria-hidden") ? composer : null;
+      },
+      getClientRects: () => [{ width: 200, height: 40 }],
       get isConnected() { return view.attached; },
       get childNodes() {
-        return view.prompt.split("\n").map(line => ({
-          nodeName: "P", nodeType: 1, innerText: line || "\n",
+        return view.prompt.split("\n").map((line, i) => ({
+          nodeName: view.draftLineTags?.[i] ?? "P", nodeType: 1, textContent: line, innerText: line || "\n",
           childNodes: [line ? { nodeName: "#text", textContent: line } : { nodeName: "BR" }],
           querySelector: () => null,
         }));
@@ -2674,6 +2686,22 @@ test.each([
   await api.prepare();
   if (ready) await expect(api.submit(false)).resolves.toBe(false);
   page.view.prompt = edited;
+  await expect(api.submit(false)).rejects.toThrow("conversation_mismatch");
+  expect(page.trace.sends).toEqual([]);
+});
+
+test.each([
+  { scenario: "the prepared editor is hidden", change: { editorHidden: true } },
+  { scenario: "the only Send button belongs to another composer", change: { foreignSendButton: true } },
+  { scenario: "a quote visually replaces a blank line", change: { prompt: "A\nB", draftLineTags: ["P", "BLOCKQUOTE"] } },
+  { scenario: "an unknown block visually replaces a blank line", change: { prompt: "A\nB", draftLineTags: ["P", "OL"] } },
+])("refuses the final click when $scenario", async ({ change }) => {
+  const page = historyPage({ fresh: true, prompt: "A\n\nB" });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await api.prepare();
+  expect(await api.submit(false)).toBe(false);
+  Object.assign(page.view, change);
   await expect(api.submit(false)).rejects.toThrow("conversation_mismatch");
   expect(page.trace.sends).toEqual([]);
 });

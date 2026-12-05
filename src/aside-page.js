@@ -961,16 +961,28 @@ function inspectTurn(root, spec) {
   // paragraph spacing to the whole editor's innerText. A lone br fills an
   // empty line, including an intentional trailing blank line.
   function draftText(editor) {
-    if (!editor.isContentEditable || !editor.childElementCount) return editor.value ?? editor.innerText;
+    if (!editor.isContentEditable) return editor.value ?? editor.innerText;
+    const quill = editor.classList.contains("ql-editor");
+    if (!quill && !editor.childElementCount) return editor.innerText;
     const lines = [];
     for (const node of editor.childNodes) {
-      if (!lines.length && node.nodeType === Node.TEXT_NODE) {
+      if (!quill && !lines.length && node.nodeType === Node.TEXT_NODE) {
         lines.push(node.textContent);
-      } else if ((node.nodeName === "P" || node.nodeName === "DIV") && !node.querySelector("p, div")) {
-        const emptyLine = node.childNodes.length === 1 && node.childNodes[0].nodeName === "BR";
-        lines.push(emptyLine ? "" : node.innerText);
+        continue;
+      }
+      if (!/^(?:P|DIV|BLOCKQUOTE|H[1-6])$/.test(node.nodeName) || node.querySelector("p, div, blockquote")) {
+        // Quill's logical line breaks cannot be recovered from layout spacing.
+        return quill ? undefined : editor.innerText;
+      }
+      if (node.childNodes.length === 1 && node.childNodes[0].nodeName === "BR") {
+        lines.push("");
+      } else if (quill) {
+        // Inline text formatting preserves the line. Embeds and other structures
+        // need their own interpretation before they can prove a plain-text draft.
+        if (node.querySelector(':not(a,b,code,em,i,s,span,strong,sub,sup,u), .ql-cursor, [contenteditable="false"]')) return undefined;
+        lines.push(node.textContent);
       } else {
-        return editor.innerText;
+        lines.push(node.innerText);
       }
     }
     return lines.join("\n");
@@ -1061,11 +1073,15 @@ function inspectTurn(root, spec) {
     return { ...identity, error: "conversation_mismatch" };
   }
   if (spec.action === "send" || spec.action === "ready") {
-    if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root ||
-        draftText(root).replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
+    if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root || !visible(root) ||
+        draftText(root)?.replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
       return { ...identity, error: "conversation_mismatch" };
     }
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
+    if (!spec.legacy && buttons.length === 1) {
+      const composerOf = node => node.closest("input-area-v2") ?? node.form ?? node.closest("form");
+      if (composerOf(root) !== composerOf(buttons[0])) return { ...identity, error: "conversation_mismatch" };
+    }
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     const model = spec.model;
     if (model && buttons.length === 1) {
