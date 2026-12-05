@@ -2380,6 +2380,8 @@ type HistoryView = {
   pickerCovered?: boolean;
   editorHidden?: boolean;
   foreignSendButton?: boolean;
+  withoutComposerOwner?: boolean;
+  editorReadOnly?: boolean;
   draftLineTags?: readonly string[];
 };
 
@@ -2529,6 +2531,19 @@ function historyPage(options: HistoryFixture = {}) {
     const getComputedStyle = (node: { computedStyle?: () => object }) => node?.computedStyle?.() ?? { display: "block", visibility: "visible" };
     const composer = {};
     const otherComposer = {};
+    const makeSendButton = (owner: object) => ({
+      get ownerDocument(): object { return doc; },
+      isConnected: true,
+      closest: (selector: string) => !view.withoutComposerOwner && selector.includes("input-area-v2") ? owner : null,
+      getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }],
+      click: send,
+    });
+    const sendButton = makeSendButton(composer);
+    const foreignButton = makeSendButton(otherComposer);
+    const editorContainer = {
+      contains: (node: object) => node === sendButton,
+      querySelectorAll: (): object[] => [editor],
+    };
     const makeDocument = () => ({
       get defaultView(): { document: object; getComputedStyle: typeof getComputedStyle } { return { document: doc, getComputedStyle }; },
       readyState: "complete",
@@ -2551,9 +2566,7 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector === "user-query, model-response") return transcript.map(turnNode);
         if (selector.includes("send-button-container")) {
           if (!view.sendEnabled && selector.includes(":enabled")) return [];
-          return [{ ownerDocument: doc, isConnected: true,
-            closest: (selector: string) => selector.includes("input-area-v2") ? (view.foreignSendButton ? otherComposer : composer) : null,
-            getClientRects: () => [{ width: view.sendVisible ? 24 : 0, height: 24 }], click: send }];
+          return [view.foreignSendButton ? foreignButton : sendButton];
         }
         return tab.pickerDocument.querySelectorAll(selector);
       },
@@ -2569,10 +2582,11 @@ function historyPage(options: HistoryFixture = {}) {
     // paragraphs in the editor's innerText, plus a break for an empty paragraph.
     const makeEditor = () => ({
       ownerDocument: doc,
-      isContentEditable: true,
+      get isContentEditable() { return !view.editorReadOnly; },
+      parentElement: editorContainer,
       classList: { contains: (name: string) => name === "ql-editor" },
       closest(selector: string) {
-        if (selector.includes("input-area-v2")) return composer;
+        if (!view.withoutComposerOwner && selector.includes("input-area-v2")) return composer;
         return view.editorHidden && selector.includes("aria-hidden") ? composer : null;
       },
       getClientRects: () => [{ width: 200, height: 40 }],
@@ -2650,6 +2664,7 @@ function historyPage(options: HistoryFixture = {}) {
 
 test.each([true, false])("sends a multiline draft and emits only its new turn with the verified chat id (fresh %p)", async fresh => {
   const page = historyPage({ fresh, prompt: "First line\n\n  indented line\nLast line" });
+  page.view.withoutComposerOwner = fresh;
   await runPage(page.state);
   const replies = page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "));
   expect(replies.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)))).toEqual([
@@ -2693,10 +2708,13 @@ test.each([
 test.each([
   { scenario: "the prepared editor is hidden", change: { editorHidden: true } },
   { scenario: "the only Send button belongs to another composer", change: { foreignSendButton: true } },
+  { scenario: "the only ungrouped Send moves to another editor", change: { withoutComposerOwner: true, foreignSendButton: true } },
   { scenario: "a quote visually replaces a blank line", change: { prompt: "A\nB", draftLineTags: ["P", "BLOCKQUOTE"] } },
+  { scenario: "a read-only quote visually replaces a blank line", change: { prompt: "A\nB", draftLineTags: ["P", "BLOCKQUOTE"], editorReadOnly: true } },
   { scenario: "an unknown block visually replaces a blank line", change: { prompt: "A\nB", draftLineTags: ["P", "OL"] } },
 ])("refuses the final click when $scenario", async ({ change }) => {
   const page = historyPage({ fresh: true, prompt: "A\n\nB" });
+  page.view.withoutComposerOwner = "withoutComposerOwner" in change;
   await pageScript.runInNewContext(page.state);
   const api = page.state.gemination!;
   await api.prepare();

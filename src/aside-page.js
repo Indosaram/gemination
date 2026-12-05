@@ -961,9 +961,8 @@ function inspectTurn(root, spec) {
   // paragraph spacing to the whole editor's innerText. A lone br fills an
   // empty line, including an intentional trailing blank line.
   function draftText(editor) {
-    if (!editor.isContentEditable) return editor.value ?? editor.innerText;
     const quill = editor.classList.contains("ql-editor");
-    if (!quill && !editor.childElementCount) return editor.innerText;
+    if (!quill && (!editor.isContentEditable || !editor.childElementCount)) return editor.value ?? editor.innerText;
     const lines = [];
     for (const node of editor.childNodes) {
       if (!quill && !lines.length && node.nodeType === Node.TEXT_NODE) {
@@ -1080,7 +1079,22 @@ function inspectTurn(root, spec) {
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
     if (!spec.legacy && buttons.length === 1) {
       const composerOf = node => node.closest("input-area-v2") ?? node.form ?? node.closest("form");
-      if (composerOf(root) !== composerOf(buttons[0])) return { ...identity, error: "conversation_mismatch" };
+      const button = buttons[0];
+      const owner = composerOf(root);
+      if (owner !== composerOf(button)) return { ...identity, error: "conversation_mismatch" };
+      if (!owner) {
+        // Without a declared owner, verify the editor container has one textbox
+        // and contains the same Send control that was present at readiness.
+        const host = root.closest("rich-textarea") ?? root.closest(".ql-container") ?? root;
+        const container = host.parentElement;
+        const editors = container?.querySelectorAll(
+          '.ql-editor, [role="textbox"], [contenteditable="true"], [contenteditable="plaintext-only"], textarea, ' +
+          'input:not([type]), input:is([type="text"], [type="search"], [type="email"], [type="url"], [type="tel"])',
+        );
+        if (!container?.contains(button) || editors.length !== 1 || editors[0] !== root ||
+            (spec.action === "send" && bound.readyButton !== button)) return { ...identity, error: "conversation_mismatch" };
+        if (spec.action === "ready") bound.readyButton = button;
+      }
     }
     if (Date.now() >= spec.deadline) return { ...identity, error: "browser_timeout" };
     const model = spec.model;
