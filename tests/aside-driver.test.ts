@@ -1811,10 +1811,10 @@ function pickerPage({
     hidden = false;
     documentOf: () => object = () => ({});
     onClick: (() => void) | undefined;
-    readonly attributes: Record<string, string>;
-    constructor(readonly tag: string, attributes: Readonly<Record<string, string>>,
+    onEscape: (() => void) | undefined;
+    left = 0;
+    constructor(readonly tag: string, readonly attributes: Readonly<Record<string, string>>,
       content: readonly (PickerNode | string)[] = [], readonly target?: PickerTarget) {
-      this.attributes = { ...attributes };
       let text = "";
       for (const child of content) {
         if (typeof child === "string") {
@@ -1842,8 +1842,7 @@ function pickerPage({
     // The element and its descendants in document order.
     get subtree(): PickerNode[] { return [this, ...this.children.flatMap(child => child.subtree)]; }
     getAttribute(name: string): string | null { return this.attributes[name] ?? null; }
-    setAttribute(name: string, value: string): void { this.attributes[name] = value; }
-    removeAttribute(name: string): void { delete this.attributes[name]; }
+    getBoundingClientRect() { return { left: this.left, top: 0, width: 24, height: 24 }; }
     getClientRects(): { width: number; height: number }[] { return this.visible ? [{ width: 24, height: 24 }] : []; }
     matches(selector: string): boolean { return parseSelectorList(selector).some(complex => complexMatches(this, complex)); }
     querySelectorAll(selector: string): PickerNode[] { return this.subtree.slice(1).filter(node => node.matches(selector)); }
@@ -1857,6 +1856,9 @@ function pickerPage({
       return false;
     }
     click(): void { this.onClick?.(); }
+    dispatchEvent(event: KeyboardEvent): void {
+      if (event.type === "keydown" && event.key === "Escape" && event.bubbles) this.onEscape?.();
+    }
   }
 
   let now = elapsedBeforePage;
@@ -2067,6 +2069,15 @@ function pickerPage({
           if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
         }
       };
+      const buttonClick = () => {
+        trace.menuClicks++;
+        if (open) return closeMenu();
+        open = true;
+        if (restoring() && ++restoreOpens === 2) changePicker("mode reopen");
+        if (!sent && trace.menuClicks === 2 && accountChangesBeforeChoice) visibleAccount = "other@example.org";
+        onPickerOpen?.(id);
+      };
+      const rowClick = () => { thinking.opens++; submenuOpen = submenu; levelListRead = false; };
       const geometry = { isConnected: true, closest: () => null, getClientRects: () => [{ width: 24, height: 24 }] };
       // The picker's elements belong to this tab's current document.
       let documentOf = (): object => pickerDocument;
@@ -2078,9 +2089,13 @@ function pickerPage({
         const document = documentOf();
         if (rendering?.document === document && rendering.key === key) return rendering.nodes;
         const nodes = pickerTree({ shown: checked, menu: open, submenu: submenuOpen, button: picker });
-        for (const node of nodes) {
+        for (const [index, node] of nodes.entries()) {
+          node.left = index * 24;
           node.documentOf = () => document;
           const target = node.target;
+          if (target?.kind === "button") node.onClick = buttonClick;
+          if (target?.kind === "row") node.onClick = rowClick;
+          if (target?.kind === "mode" && target.id === checked) node.onEscape = () => { onPickerEscape?.(); closeMenu(); };
           if (target?.kind === "mode") node.onClick = () => modeClick(target.id);
           if (target?.kind === "level") node.onClick = () => levelClick(target.label);
         }
@@ -2110,45 +2125,33 @@ function pickerPage({
           }
           return rendered().filter(node => node.matches(selector));
         },
+        elementFromPoint(x: number, y: number): PickerNode | null {
+          return y >= 0 && y < 24 ? rendered().find(node => node.visible && x >= node.left && x < node.left + 24) ?? null : null;
+        },
         getElementById(elementId: string): PickerNode | null {
           return rendered().find(node => node.id === elementId) ?? null;
         },
       };
       const locator = (selector: string) => {
         const found = () => rendered().filter(node => node.matches(selector));
-        // The page marks the element it delivers cleanup-tab menu input to and
-        // locates it by that mark alone. A mark the document no longer holds
-        // finds nothing, so the input times out.
-        const marked = selector.startsWith("[data-gemination-input=");
-        const markedKind = marked ? found()[0]?.target?.kind : undefined;
-        const target: LocatorTarget | undefined = !marked ? locatorTarget(selector)
-          : markedKind === "mode" ? "checked" : markedKind === "button" || markedKind === "row" ? markedKind : undefined;
-        if (marked && target === undefined) {
-          return {
-            click: ({ timeout }: { timeout: number }) => { now += timeout; return timedOut("click"); },
-            press: (_key: string, { timeout }: { timeout: number }) => { now += timeout; return timedOut("press"); },
-          };
-        }
+        const target = locatorTarget(selector);
         const evaluateFound = <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
+          if (argument && typeof argument === "object" && "input" in argument) {
+            if (target === "checked") beforeMenuInput?.(id, "Escape");
+            else if (target === "button" || target === "row") beforeMenuInput?.(id, target);
+          }
           const node = found()[0];
           if (!node) return timedOut("evaluate");
           // Aside serializes these callbacks into the locator's browser world.
-          return new Script(`(${read.toString()})(node, argument)`).runInNewContext({ node, argument, crypto, Date: { now: () => now } }) as T;
+          class KeyEvent { constructor(readonly type: string, init: KeyboardEventInit) { Object.assign(this, init); } }
+          return new Script(`(${read.toString()})(node, argument)`).runInNewContext({ node, argument, KeyboardEvent: KeyEvent, Date: { now: () => now } }) as T;
         };
         if (target === "button") {
           return {
             evaluate: evaluateFound,
             click: () => {
               beforeMenuInput?.(id, "button");
-              if (!found().length) timedOut("click");
-              trace.menuClicks++;
-              if (open) closeMenu();
-              else {
-                open = true;
-                if (restoring() && ++restoreOpens === 2) changePicker("mode reopen");
-                if (!sent && trace.menuClicks === 2 && accountChangesBeforeChoice) visibleAccount = "other@example.org";
-                onPickerOpen?.(id);
-              }
+              (found()[0] ?? timedOut("click")).click();
             },
           };
         }
@@ -2210,10 +2213,7 @@ function pickerPage({
             getAttribute: (name: string) => found()[0]?.getAttribute(name) ?? timedOut("getAttribute"),
             click: () => {
               beforeMenuInput?.(id, "row");
-              if (!found().length) timedOut("click");
-              thinking.opens++;
-              submenuOpen = submenu;
-              levelListRead = false;
+              (found()[0] ?? timedOut("click")).click();
             },
           };
         }
@@ -2377,6 +2377,7 @@ type HistoryFixture = {
 type HistoryView = {
   href: string; email: string; prompt: string; attached: boolean; replaced: boolean; answered: boolean; sendEnabled: boolean;
   sendVisible: boolean; challenge: boolean; onNavigate?: (next: string, commit: () => void) => void;
+  pickerCovered?: boolean;
 };
 
 type HistoryState = {
@@ -2551,6 +2552,7 @@ function historyPage(options: HistoryFixture = {}) {
         return tab.pickerDocument.querySelectorAll(selector);
       },
       getElementById: (elementId: string) => tab.pickerDocument.getElementById(elementId),
+      elementFromPoint: (x: number, y: number) => view.pickerCovered ? null : tab.pickerDocument.elementFromPoint(x, y),
     });
     let doc = makeDocument();
     // The picker's elements belong to the same document as the turns, so they
@@ -3153,6 +3155,10 @@ test.each([
   { action: "button", change: "reload" },
   { action: "row", change: "navigate" },
   { action: "Escape", change: "reload" },
+  { action: "button", change: "switch of account" },
+  { action: "row", change: "switch of account" },
+  { action: "Escape", change: "switch of account" },
+  { action: "button", change: "covering overlay" },
 ] as const)("delivers no $action input after a $change of the cleanup document", async ({ action, change }) => {
   let escapes = 0;
   let before: number[] | undefined;
@@ -3163,6 +3169,8 @@ test.each([
       if (tab !== "tab-2" || input !== action || before) return;
       before = [page.trace.menuClicks, page.thinking.opens, escapes];
       if (change === "reload") page.reloadDocument(tab);
+      else if (change === "switch of account") page.tabs.get(tab)!.view.email = "second@example.org";
+      else if (change === "covering overlay") page.tabs.get(tab)!.view.pickerCovered = true;
       else page.tabs.get(tab)!.view.href += "#changed";
     },
   });
@@ -3756,6 +3764,25 @@ test("reports Google's challenge in the cleanup tab without a restoring click", 
   await expect(page.state.gemination!.finish()).rejects.toThrow("google_sorry");
   expect({ frames: page.trace.frames.map(frame => frame.split(" ", 1)[0]), clickedIn: page.clickedIn, opened: page.trace.opened, closed: page.trace.closed })
     .toEqual({ frames: ["GEMINATION_REPLY/1"], clickedIn: ["tab-1"], opened: ["tab-1", "tab-2"], closed: ["tab-2 " + quick.id, "tab-1 " + quick.id] });
+});
+
+test("stops cleanup after observing a transient challenge while opening thinking levels", async () => {
+  let observed = false;
+  let escapesAfterChallenge = 0;
+  const page = historyPage({ fresh: true, webModel: { ...quick, thinking: "High" },
+    onPickerOpen(tab) {
+      if (tab !== "tab-2" || observed) return;
+      // The challenge appears for the next document read and then disappears.
+      Object.defineProperty(page.tabs.get(tab)!.view, "challenge", { configurable: true, get() {
+        if (observed) return false;
+        observed = true;
+        return true;
+      } });
+    },
+    onPickerEscape() { if (observed) escapesAfterChallenge++; },
+  });
+  await expect(runPage(page.state)).rejects.toThrow("google_sorry");
+  expect({ observed, escapesAfterChallenge, clicks: page.clickedIn }).toEqual({ observed: true, escapesAfterChallenge: 0, clicks: ["tab-1", "tab-1"] });
 });
 
 // The click that puts a preference back checks its document for Google's
