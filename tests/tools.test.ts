@@ -16,9 +16,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { dedicatedDirectory } from "../src/chromium-settings.ts";
 import { defaultConfig } from "../src/config.ts";
 import { readRecentFileReceipts, withFileReceiptWriter } from "../src/file-receipts.ts";
 import { ProcessManager } from "../src/process-manager.ts";
@@ -1259,6 +1260,48 @@ console.log("written");`;
       await close();
     }
   });
+
+  test("file tools refuse a dedicated browser profile that another process chose inside a workspace", async () => {
+    const workspace = realpathSync(workspaceDir);
+    // Claimed as `provider login --browser-profile-dir` does; this process's environment never names it.
+    const profile = dedicatedDirectory(join(workspace, "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    const session = join(profile, "Default", "Preferences");
+    const control = join(workspace, "notes", "Preferences.txt");
+    writeFileSync(session, "fixture-session-needle\n");
+    mkdirSync(dirname(control));
+    writeFileSync(control, "fixture-session-needle\n");
+    const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+    const refused = async (name: string, args: Record<string, unknown>) => (await call(name, args)).isError === true;
+    const paths = (result: Record<string, unknown>, key: string) => (result[key] as Array<{ path: string }>).map(({ path }) => path);
+    try {
+      // Names a volume opens as the marker: case variants (ſ for s on APFS), NTFS trailing dots and stream suffixes.
+      const markers: boolean[] = [];
+      for (const name of [".gemination-browser-v1", ".GEMINATION-BROWſER-V1", ".gemination-browser-v1. ", ".gemination-browser-v1::$DATA"]) {
+        markers.push(await refused("write_file", { path: join("planted", name), content: "fixture\n" }));
+      }
+      const listed = paths(parseToolJson(await call("list_directory", { recursive: true, includeHidden: true, maxDepth: 5 })), "items");
+      expect({
+        read: await refused("read_file", { path: session }),
+        write: await refused("write_file", { path: join(profile, "Default", "Planted"), content: "fixture\n" }),
+        edit: await refused("edit_file", { path: session, target: "needle", replacement: "changed" }),
+        list: await refused("list_directory", { path: profile }),
+        markers,
+        listed,
+        content: paths(parseToolJson(await call("search_files", { pattern: "fixture-session-needle", mode: "content" })), "results"),
+        files: paths(parseToolJson(await call("search_files", { pattern: "Preferences", mode: "files" })), "results"),
+      }).toEqual({
+        read: true, write: true, edit: true, list: true, markers: [true, true, true, true],
+        listed: [dirname(control), control], content: [control], files: [control],
+      });
+      expect(readdirSync(join(profile, "Default"))).toEqual(["Preferences"]);
+      expect(readFileSync(session, "utf8")).toBe("fixture-session-needle\n");
+      expect(existsSync(join(workspace, "planted"))).toBe(false);
+    } finally {
+      await close();
+    }
+  }, 30_000);
 
   test("prevents rg flag injection, preserves $-replacements in edit_file, and blocks .git/config edits when --no-shell", async () => {
     const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });

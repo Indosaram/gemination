@@ -11,7 +11,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { getAccountsBaseDir } from "./accounts.ts";
-import { egoUserDataDir } from "./chromium-settings.ts";
+import { dedicatedProfileCheck, egoUserDataDir } from "./chromium-settings.ts";
 import { ensureDirSecure, expandTilde } from "./config.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import type { AuditEntry } from "./types.ts";
@@ -150,6 +150,16 @@ export function getSensitiveDeniedPaths(
   return [...new Set([...absolutePaths, ...absolutePaths.map(canonicalizeIfPossible)])];
 }
 
+// One check per tool call or directory walk: sensitive paths, and dedicated
+// gateway browser profiles wherever the process that claimed them put them.
+export function protectedPathCheck(configDir: string): (path: string) => boolean {
+  const deniedPaths = getSensitiveDeniedPaths(configDir);
+  const inBrowserProfile = dedicatedProfileCheck();
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  return (path) => deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitive))
+    || inBrowserProfile(path);
+}
+
 export interface ResolveSafePathOptions {
   allowMissingLeaf?: boolean;
   configDir?: string;
@@ -240,6 +250,9 @@ export function assertApprovedPath(
     if (isPathInside(canonicalTarget, denied, process.platform, caseInsensitive)) {
       throw new SecurityError(`Access denied: "${inputPath}" points to a protected path (${denied})`);
     }
+  }
+  if (dedicatedProfileCheck()(canonicalTarget)) {
+    throw new SecurityError(`Access denied: "${inputPath}" points to a dedicated browser profile`);
   }
 }
 

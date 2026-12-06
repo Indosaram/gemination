@@ -28,8 +28,7 @@ import {
 import {
   buildSanitizedChildEnv,
   checkCommandSafety,
-  getSensitiveDeniedPaths,
-  isPathInside,
+  protectedPathCheck,
   resolveSafePath,
   SecurityError,
 } from "./security.ts";
@@ -44,12 +43,6 @@ import {
 import type { ToolContext } from "./types.ts";
 
 export const MAX_EDITABLE_FILE_BYTES = 10 * 1024 * 1024;
-
-const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
-
-function isDeniedPath(candidate: string, deniedPaths: string[]): boolean {
-  return deniedPaths.some((denied) => isPathInside(candidate, denied, process.platform, CASE_INSENSITIVE_FS));
-}
 
 function normalizeGitSegment(seg: string): string {
   // Strip Win32 NTFS ADS suffixes (`:stream:$DATA`) and trailing dots/spaces.
@@ -349,7 +342,7 @@ function fallbackSearch(
   mode: "content" | "files",
   glob: string | undefined,
   maxResults: number,
-  deniedPaths: string[],
+  isProtected: (path: string) => boolean,
 ): Array<Record<string, unknown>> {
   const results: Array<Record<string, unknown>> = [];
   const globRegex = glob ? globToRegex(glob) : null;
@@ -362,7 +355,7 @@ function fallbackSearch(
 
   function walk(dir: string): void {
     if (results.length >= maxResults) return;
-    if (isDeniedPath(dir, deniedPaths)) return;
+    if (isProtected(dir)) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -373,7 +366,7 @@ function fallbackSearch(
       if (results.length >= maxResults) return;
       if (entry.name === ".git" || entry.name === "node_modules") continue;
       const full = join(dir, entry.name);
-      if (isDeniedPath(full, deniedPaths)) continue;
+      if (isProtected(full)) continue;
       const rel = relative(rootDir, full) || entry.name;
       const relPosix = rel.replaceAll("\\", "/");
       if (entry.isDirectory()) {
@@ -519,14 +512,14 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
 
         const items: Array<{ path: string; relativePath: string; type: string; size?: number }> = [];
         let truncated = false;
-        const deniedPaths = getSensitiveDeniedPaths(ctx.configDir);
+        const isProtected = protectedPathCheck(ctx.configDir);
 
         function walk(current: string, depth: number): void {
           if (items.length >= limit) {
             truncated = true;
             return;
           }
-          if (isDeniedPath(current, deniedPaths)) {
+          if (isProtected(current)) {
             return;
           }
           const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
@@ -540,7 +533,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
               return;
             }
             const full = join(current, entry.name);
-            if (isDeniedPath(full, deniedPaths)) continue;
+            if (isProtected(full)) continue;
             const rel = relative(targetDir, full) || entry.name;
             const kind = entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "file";
             let size: number | undefined;
@@ -774,8 +767,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         const searchRoot = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           configDir: ctx.configDir,
         });
-        const deniedPaths = getSensitiveDeniedPaths(ctx.configDir);
-        const isAllowedPath = (candidate: string): boolean => !isDeniedPath(candidate, deniedPaths);
+        const isProtected = protectedPathCheck(ctx.configDir);
 
         const rgBin = Bun.which("rg");
         if (rgBin) {
@@ -804,7 +796,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             const lines = res.stdout
               .split(/\r?\n/)
               .filter(Boolean)
-              .filter((line) => isAllowedPath(line) && filterRegex.test(line))
+              .filter((line) => filterRegex.test(line) && !isProtected(line))
               .slice(0, maxResults)
               .map((full) => ({ path: full, relativePath: relative(searchRoot, full) || full }));
             return jsonResult({ root: searchRoot, mode, count: lines.length, results: lines });
@@ -825,7 +817,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
                 };
                 if (event.type === "match" && event.data?.path?.text) {
                   const fullPath = event.data.path.text;
-                  if (!isAllowedPath(fullPath)) continue;
+                  if (isProtected(fullPath)) continue;
                   matches.push({
                     path: fullPath,
                     relativePath: relative(searchRoot, fullPath) || fullPath,
@@ -842,7 +834,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           }
         }
 
-        const results = fallbackSearch(searchRoot, pattern, mode, glob, maxResults, deniedPaths);
+        const results = fallbackSearch(searchRoot, pattern, mode, glob, maxResults, isProtected);
         return jsonResult({ root: searchRoot, mode, count: results.length, results });
       }),
   );

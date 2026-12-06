@@ -47,8 +47,8 @@ import type { ProcessManager } from "./process-manager.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import {
   AuditLogger,
-  getSensitiveDeniedPaths,
   isPathInside,
+  protectedPathCheck,
   resolveSafePath,
   SecurityError,
 } from "./security.ts";
@@ -190,13 +190,12 @@ export interface GeminationHttpServerHandle {
 
 function collectWorkspaceTree(
   rootDir: string,
-  deniedPaths: string[],
+  isProtected: (path: string) => boolean,
   maxDepth = 2,
   maxEntries = 120,
 ): string[] {
   const lines: string[] = [];
   const skipNames = new Set([".git", "node_modules", ".DS_Store", "dist", "build"]);
-  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
 
   const walk = (dir: string, relPrefix: string, depth: number): void => {
     if (lines.length >= maxEntries || depth > maxDepth) return;
@@ -212,9 +211,7 @@ function collectWorkspaceTree(
       if (skipNames.has(d.name)) continue;
       const fullPath = join(dir, d.name);
       if (d.isSymbolicLink()) continue;
-      if (deniedPaths.some((denied) => isPathInside(fullPath, denied, process.platform, caseInsensitive))) {
-        continue;
-      }
+      if (isProtected(fullPath)) continue;
       const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
       if (d.isDirectory()) {
         lines.push(`${rel}/`);
@@ -537,12 +534,10 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         }
         let fileReceipts = null;
         try {
-          const deniedPaths = getSensitiveDeniedPaths(options.configDir);
-          const caseInsensitiveDenied = process.platform === "win32" || process.platform === "darwin";
+          const isProtected = protectedPathCheck(options.configDir);
           // The panel shows the folder Studio has selected, as the dashboard does.
           fileReceipts = selectedRoot === undefined ? [] : readRecentFileReceipts(options.configDir, 20, ({ path }) =>
-            isPathInside(path, selectedRoot)
-              && !deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitiveDenied)))
+            isPathInside(path, selectedRoot) && !isProtected(path))
             .map((receipt) => options.config.shieldSecrets ? { ...receipt, path: maskSecrets(receipt.path).text } : receipt);
         } catch {
           // Let the dashboard display a receipt read error without losing other status.
@@ -975,8 +970,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           }
 
           const userPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-          const denied = getSensitiveDeniedPaths(options.configDir);
-          const tree = collectWorkspaceTree(safeRoot, denied, 2, 120);
+          const tree = collectWorkspaceTree(safeRoot, protectedPathCheck(options.configDir), 2, 120);
 
           let gitStatusText = "";
           let gitDiffText = "";

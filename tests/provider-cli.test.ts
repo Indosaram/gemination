@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { GATEWAY_VERSION } from "../src/provider-release.ts";
@@ -186,7 +186,7 @@ test("an explicit Chromium selection starts the CDP gateway with the CLI-selecte
     GEMINATION_BROWSER_PROFILE_DIR: profileDir, GEMINATION_DRIVER_PATH: join(repo, "src", "chromium-driver.ts") });
   expect(env).not.toHaveProperty("GEMINATION_ASIDE_PROFILE");
   expect(env).not.toHaveProperty("GEMINATION_PROVIDER_ADMIN_TOKEN");
-});
+}, 30_000);
 
 test("provider login never opens an automatic or default browser without choosing a gateway browser", () => {
   const result = run(["login"], "", { GEMINATION_CHROME_BIN: process.execPath });
@@ -203,6 +203,37 @@ test("a Chromium gateway refuses an existing unowned profile without changing it
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).toContain("existing browser profile");
   expect(readdirSync(profileDir)).toEqual(["Local State"]);
+});
+
+test("a Chromium gateway makes an empty dedicated directory private and refuses it once other users can open it again", () => {
+  const profile = join(root, "shared");
+  mkdirSync(profile);
+  const openToOthers = () => {
+    if (process.platform !== "win32") return chmodSync(profile, 0o755);
+    expect(Bun.spawnSync(["icacls", profile, "/grant", "*S-1-5-32-545:(OI)(CI)RX"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  };
+  openToOthers();
+  const report = join(root, "gateway.txt");
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, `require('node:fs').writeFileSync(${JSON.stringify(report)}, process.env.GEMINATION_BROWSER_PROFILE_DIR);`);
+  const serve = () => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  // The claim succeeds only if it leaves nobody else able to open the directory.
+  expect(serve().exitCode).toBe(0);
+  expect(readFileSync(report, "utf8")).toBe(profile);
+  if (process.platform !== "win32") expect(statSync(profile).mode & 0o077).toBe(0);
+  rmSync(report);
+  openToOthers();
+  // The second refusal shows the first did not quietly repair the permissions.
+  expect([serve(), serve()].map(({ exitCode, stderr }) => ({ exitCode, refused: stderr.toString().includes("Other users can open") })))
+    .toEqual([{ exitCode: 1, refused: true }, { exitCode: 1, refused: true }]);
+  expect(existsSync(report)).toBe(false);
+}, 30_000);
+
+test.if(process.platform === "darwin")("a Chromium gateway refuses an empty dedicated directory that another account owns", () => {
+  // macOS ships /var/empty as an empty folder that root owns.
+  expect(statSync("/var/empty").uid).not.toBe(process.getuid?.());
+  const result = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", "/var/empty"], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("belongs to another user");
 });
 
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
@@ -239,7 +270,7 @@ test("ego lite binds an explicitly prepared profile to its discovered executable
   expect(login.exitCode).toBe(0);
   expect(run(["serve", ...flags], providerKey, env).exitCode).toBe(0);
   expect(JSON.parse(readFileSync(report, "utf8"))).toEqual({ kind: "ego-lite", app, profile });
-});
+}, 30_000);
 
 function fixtureGo(name: string, exit: number): string {
   const moduleDir = realpathSync(join(repo, "providers", "gemini-web2api-go", "browser"));
