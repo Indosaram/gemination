@@ -15,12 +15,25 @@ describe("platform abstraction", () => {
     expect(winCmd[0]!.toLowerCase()).toMatch(/(pwsh|powershell|cmd)/);
 
     const macCmd = resolveShellCommand("echo ok", "darwin");
-    expect(macCmd[macCmd.length - 2]).toBe("-lc");
+    expect(macCmd[macCmd.length - 2]).toBe("-c");
     expect(macCmd[macCmd.length - 1]).toBe("echo ok");
 
     const linCmd = resolveShellCommand("echo ok", "linux");
-    expect(linCmd[linCmd.length - 2]).toBe("-lc");
+    expect(linCmd[linCmd.length - 2]).toBe("-c");
     expect(linCmd[linCmd.length - 1]).toBe("echo ok");
+  });
+
+  test("resolveShellCommand never requests a login shell", () => {
+    // A login shell sources the user's profile chain on every invocation. One
+    // profile entry that shells out (e.g. `brew shellenv`) hangs indefinitely
+    // when the cwd is a FileProvider/iCloud tree, which stalled every
+    // run_command that omitted its own cwd. PATH arrives via the inherited env.
+    for (const platform of ["darwin", "linux"] as const) {
+      const argv = resolveShellCommand("echo ok", platform);
+      expect(argv).not.toContain("-l");
+      expect(argv).not.toContain("-lc");
+      expect(argv).not.toContain("--login");
+    }
   });
 
   test("returns OS-appropriate git null hooks path and install hints", () => {

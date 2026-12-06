@@ -1,13 +1,28 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, posix, win32 } from "node:path";
 import { addApprovedRoot, defaultConfig, getConfigDir, loadConfig, removeApprovedRoot, saveConfig } from "../src/config.ts";
-import { AuditLogger, buildSanitizedChildEnv, checkCommandSafety, isPathInside, resolveSafePath, SecurityError } from "../src/security.ts";
+import { AuditLogger, buildSanitizedChildEnv, canonicalizePath, checkCommandSafety, isPathInside, resolveSafePath, SecurityError, splitAbsolutePath } from "../src/security.ts";
 
 let workspaceDir: string;
 let outsideDir: string;
 let configDir: string;
+
+function supportsCaseCollisions(parent: string): boolean {
+  const probe = mkdtempSync(join(parent, "gemination-case-probe-"));
+  try {
+    writeFileSync(join(probe, "a"), "");
+    writeFileSync(join(probe, "A"), "");
+    return readdirSync(probe).length === 2;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
+
+function ignoresCase(parent: string): boolean {
+  return !supportsCaseCollisions(parent);
+}
 
 beforeEach(() => {
   workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), "gemination-sec-ws-")));
@@ -148,6 +163,87 @@ describe("resolveSafePath", () => {
         configDir: named,
       })).toThrow(SecurityError);
     }
+  });
+});
+
+describe("canonicalizePath", () => {
+  test("agrees with realpath for a symlinked mid-path component", () => {
+    const linkPath = join(workspaceDir, "alias");
+    symlinkSync(join(workspaceDir, "sub"), linkPath);
+    const expected = join(realpathSync(workspaceDir), "sub", "hello.txt");
+    expect(canonicalizePath(join(linkPath, "hello.txt"))).toBe(expected);
+  });
+
+  test("canonicalizes the existing prefix and appends a missing tail lexically", () => {
+    const missing = join(workspaceDir, "no-such-dir", "file.txt");
+    expect(canonicalizePath(missing)).toBe(join(realpathSync(workspaceDir), "no-such-dir", "file.txt"));
+  });
+
+  test("keeps a Windows drive root intact instead of probing a drive-relative path", () => {
+    const winPath = ["C:", "Users", "indo", "Documents"].join(win32.sep);
+    const { root, segments } = splitAbsolutePath(winPath, win32);
+    expect(root).toBe(`C:${win32.sep}`);
+    expect(segments).toEqual(["Users", "indo", "Documents"]);
+    expect(win32.join(root, segments[0]!)).toBe(["C:", "Users"].join(win32.sep));
+  });
+
+  test("reports the on-disk casing so a case-variant of an existing path still resolves", () => {
+    if (process.platform !== "darwin" || !ignoresCase(tmpdir())) return;
+    const actual = join(workspaceDir, "sub", "hello.txt");
+    const variant = join(workspaceDir, "SUB", "hello.txt");
+    expect(canonicalizePath(variant)).toBe(canonicalizePath(actual));
+    expect(() =>
+      resolveSafePath(variant, [workspaceDir], workspaceDir, { configDir }),
+    ).not.toThrow();
+  });
+
+  test("prefers the exact directory entry over a case-folded match", () => {
+    if (process.platform !== "darwin" || !supportsCaseCollisions(tmpdir())) return;
+    const root = mkdtempSync(join(tmpdir(), "gemination-sec-case-"));
+    try {
+      mkdirSync(join(root, "sub"));
+      writeFileSync(join(root, "sub", "hello.txt"), "inside\n");
+      writeFileSync(join(outsideDir, "hello.txt"), "outside\n");
+      symlinkSync(outsideDir, join(root, "SUB"));
+      expect(canonicalizePath(join(root, "sub", "hello.txt"))).toBe(
+        join(realpathSync(root), "sub", "hello.txt"),
+      );
+      expect(() =>
+        resolveSafePath(join(root, "SUB", "hello.txt"), [root], root, { configDir }),
+      ).toThrow(SecurityError);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("normalizes Unicode so a protected directory cannot be reached by its other form", () => {
+    if (process.platform !== "darwin") return;
+    const root = mkdtempSync(join(tmpdir(), "gemination-sec-norm-"));
+    const protectedNfc = "\uACF5\uAC1C\uC124\uC815";
+    const protectedNfd = protectedNfc.normalize("NFD");
+    try {
+      mkdirSync(join(root, protectedNfd));
+      writeFileSync(join(root, protectedNfd, "secret.txt"), "secret\n");
+      const protectedDir = join(root, protectedNfd);
+      expect(canonicalizePath(join(root, protectedNfc, "secret.txt"))).toBe(
+        join(realpathSync(root), protectedNfd, "secret.txt"),
+      );
+      for (const spelling of [protectedNfd, protectedNfc]) {
+        expect(() =>
+          resolveSafePath(join(root, spelling, "secret.txt"), [root], root, {
+            configDir: protectedDir,
+          }),
+        ).toThrow(SecurityError);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("splits a POSIX path from the root", () => {
+    const { root, segments } = splitAbsolutePath("/Users/indo/Documents", posix);
+    expect(root).toBe("/");
+    expect(segments).toEqual(["Users", "indo", "Documents"]);
   });
 });
 

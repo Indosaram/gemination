@@ -4,8 +4,8 @@ import {
   existsSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
-  realpathSync,
   type Stats,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -16,6 +16,8 @@ import { maskSecrets } from "./secrets-shield.ts";
 import type { AuditEntry } from "./types.ts";
 
 const MAX_SYMLINK_HOPS = 16;
+/** Guards the segment-walk canonicalizer against symlink cycles independently of depth limits. */
+const MAX_CANONICALIZE_HOPS = 32;
 
 export class SecurityError extends Error {
   constructor(message: string) {
@@ -51,9 +53,136 @@ export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * Split an absolute path into the volume/root prefix and its remaining segments.
+ *
+ * Keeping the parsed root matters on Windows: splitting `C:\Users\x` on the raw
+ * separator yields a leading `C:` segment that reconstructs as a drive-relative
+ * path (`\C:`), so every `lstat` misses and canonicalization silently degrades
+ * to the lexical path.
+ */
+export function splitAbsolutePath(
+  absolute: string,
+  pathImpl: typeof posix | typeof win32,
+): { root: string; segments: string[] } {
+  const { root } = pathImpl.parse(absolute);
+  return { root, segments: absolute.slice(root.length).split(pathImpl.sep).filter(Boolean) };
+}
+
+/**
+ * Look up the on-disk spelling of one path segment.
+ *
+ * `realpath(2)` reports the form stored in the directory entry; `lstat` echoes
+ * back whatever the caller typed. APFS is both case-insensitive and
+ * normalization-insensitive, so "Users"/"users" and NFC/NFD spellings of the
+ * same name all open. Containment compares paths strictly on darwin, so echoing
+ * the caller's bytes would reject a path that opens fine - and, worse, would
+ * let an NFC spelling of a protected directory skip the denied-path check.
+ * Caching per directory keeps this to one readdir per level.
+ *
+ * An exact match always wins over a folded one. On a case-sensitive volume
+ * "sub" and "SUB" can be different entries, and a folded map would return
+ * whichever `readdir` yielded last - handing back a path the caller never
+ * asked for, which containment then judges instead of the real target.
+ */
+function resolveOnDiskName(
+  directory: string,
+  name: string,
+  cache: Map<string, { exact: Set<string>; folded: Map<string, string> }>,
+): string {
+  if (cache.size > 4096) cache.clear();
+  let entries = cache.get(directory);
+  if (!entries) {
+    entries = { exact: new Set(), folded: new Map() };
+    try {
+      for (const entry of readdirSync(directory)) {
+        entries.exact.add(entry);
+        const key = foldForComparison(entry);
+        if (!entries.folded.has(key)) entries.folded.set(key, entry);
+      }
+    } catch {
+      // Unreadable directory: keep the caller's casing and let lstat decide.
+    }
+    cache.set(directory, entries);
+  }
+  if (entries.exact.has(name)) return name;
+  return entries.folded.get(foldForComparison(name)) ?? name;
+}
+
+/**
+ * Fold one path segment for case/normalization-insensitive comparison.
+ *
+ * APFS ignores both, so `toLowerCase()` alone is not enough: an NFC spelling of
+ * a name stored as NFD survives `toLowerCase()` unchanged and stops prefix
+ * matching against the denied list, letting a protected directory through.
+ */
+function foldForComparison(name: string): string {
+  return name.normalize("NFC").toLowerCase();
+}
+
+/**
+ * Canonicalize a path without `fs.realpathSync`.
+ *
+ * `realpathSync` issues a single `realpath(2)` syscall, which macOS can stall for
+ * several seconds on FileProvider-managed trees (a Chrome profile directory watched
+ * by CloudDocs measured ~6s, and intermittently returned EINTR). Every path-taking
+ * tool re-canonicalizes the fixed denied-path list, and the HTTP server shares one
+ * event loop, so a single stalled syscall delayed every concurrent request past the
+ * 20s MCP deadline. Resolving segment by segment with `lstat`/`readlink` reaches the
+ * same physical target (symlinks followed, `..` applied to the resolved path) while
+ * staying off the pathological syscall; directory listing restores the on-disk
+ * casing and Unicode normalization form that `realpath` reports and `lstat` does
+ * not.
+ *
+ * Returns the lexically resolved path when any component is missing, matching the
+ * previous catch-and-fall-back behavior.
+ */
+export function canonicalizePath(
+  target: string,
+  hops = 0,
+  caseCache: Map<string, { exact: Set<string>; folded: Map<string, string> }> = new Map(),
+): string {
+  const absolute = resolve(target);
+  if (hops > MAX_CANONICALIZE_HOPS) {
+    throw new SecurityError(`Too many symbolic links while resolving path: ${target}`);
+  }
+
+  const { root, segments } = splitAbsolutePath(absolute, process.platform === "win32" ? win32 : posix);
+  let current = root;
+  for (let i = 0; i < segments.length; i += 1) {
+    const name = process.platform === "darwin"
+      ? resolveOnDiskName(current, segments[i]!, caseCache)
+      : segments[i]!;
+    const next = join(current, name);
+    let stats: Stats;
+    try {
+      stats = lstatSync(next);
+    } catch {
+      return absolute;
+    }
+    if (stats.isSymbolicLink()) {
+      let linkTarget: string;
+      try {
+        linkTarget = readlinkSync(next);
+      } catch {
+        return absolute;
+      }
+      const resolvedLink = resolve(dirname(next), linkTarget);
+      const remainder = segments.slice(i + 1);
+      return canonicalizePath(
+        remainder.length > 0 ? join(resolvedLink, ...remainder) : resolvedLink,
+        hops + 1,
+        caseCache,
+      );
+    }
+    current = next;
+  }
+  return current;
+}
+
 function canonicalizeIfPossible(target: string): string {
   try {
-    return realpathSync(target);
+    return canonicalizePath(target);
   } catch {
     return target;
   }
@@ -81,8 +210,8 @@ export function isPathInside(
   let normCandidate = pathImpl.resolve(candidate);
   let normParent = pathImpl.resolve(parent);
   if (caseInsensitive) {
-    normCandidate = normCandidate.toLowerCase();
-    normParent = normParent.toLowerCase();
+    normCandidate = foldForComparison(normCandidate);
+    normParent = foldForComparison(normParent);
   }
   if (normCandidate === normParent) return true;
   const prefix = normParent.endsWith(pathImpl.sep) ? normParent : `${normParent}${pathImpl.sep}`;
@@ -163,7 +292,7 @@ function resolveTargetPath(
       const nextTarget = resolve(dirname(absoluteTarget), linkTarget);
       return resolveTargetPath(nextTarget, originalInput, allowMissingLeaf, depth + 1);
     }
-    return realpathSync(absoluteTarget);
+    return canonicalizePath(absoluteTarget);
   }
 
   if (!allowMissingLeaf) {
@@ -183,7 +312,7 @@ function resolveTargetPath(
           : resolvedAncestor;
         return resolveTargetPath(rejoined, originalInput, allowMissingLeaf, depth + 1);
       }
-      const canonicalAncestor = realpathSync(cursor);
+      const canonicalAncestor = canonicalizePath(cursor);
       return trailingSegments.length > 0
         ? join(canonicalAncestor, ...trailingSegments)
         : canonicalAncestor;
@@ -214,7 +343,7 @@ export function assertApprovedPath(
   const insideRoot = roots.some((root) => {
     if (!isAbsolute(root) || !isPathInside(canonicalTarget, root)) return false;
     try {
-      return realpathSync(root) === root && lstatSync(root).isDirectory();
+      return canonicalizePath(root) === root && lstatSync(root).isDirectory();
     } catch (err) {
       if (err instanceof Error && "code" in err) return false;
       throw err;
