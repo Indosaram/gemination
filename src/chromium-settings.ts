@@ -5,7 +5,8 @@ import { z } from "zod";
 import { asideBinding } from "./aside-environment.ts";
 import { ProviderError } from "./provider-release.ts";
 
-export const family = z.enum(["chrome", "edge", "brave", "chromium"]);
+const standardFamilies = ["chrome", "edge", "brave", "chromium"] as const;
+export const family = z.enum([...standardFamilies, "ego-lite"]);
 export type ChromiumFamily = z.infer<typeof family>;
 export interface BrowserOptions {
   readonly browser?: string;
@@ -25,16 +26,21 @@ const browsers = {
   edge: { app: ["Microsoft Edge"], exe: "Microsoft/Edge/Application/msedge.exe", path: ["microsoft-edge", "microsoft-edge-stable"] },
   brave: { app: ["Brave Browser"], exe: "BraveSoftware/Brave-Browser/Application/brave.exe", path: ["brave-browser", "brave-browser-stable"] },
   chromium: { app: ["Chromium"], exe: "Chromium/Application/chrome.exe", path: ["chromium", "chromium-browser"] },
+  "ego-lite": { app: ["ego lite"], exe: "Citro Labs/ego lite/Application/ego.exe", path: [] },
 } as const;
 
 export function findChromium(binary: { readonly kind?: ChromiumFamily; readonly override?: string }, env = process.env, platform: string = process.platform) {
+  // Never auto-open an agent browser (and its first-run onboarding) as the ordinary Studio shell.
+  if (binary.kind === "ego-lite" && platform !== "darwin" && platform !== "win32") return null;
   if (binary.override !== undefined) return Bun.which(binary.override) ?? null;
-  const kinds = binary.kind ? [binary.kind] : family.options;
+  const kinds = binary.kind ? [binary.kind] : standardFamilies;
   for (const kind of kinds) {
     const candidate = browsers[kind];
     let paths: string[];
     if (platform === "darwin") {
-      paths = ["/Applications", join(homedir(), "Applications")].flatMap(root => candidate.app.map(app => join(root, `${app}.app`, "Contents/MacOS", app)));
+      const userApps = join(env.HOME ?? homedir(), "Applications");
+      const roots = kind === "ego-lite" ? [userApps, "/Applications"] : ["/Applications", userApps];
+      paths = roots.flatMap(root => candidate.app.map(app => join(root, `${app}.app`, "Contents/MacOS", app)));
     } else if (platform === "win32") {
       paths = [env.PROGRAMFILES ?? "C:\\Program Files", env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", env.LOCALAPPDATA]
         .filter((root): root is string => Boolean(root)).map(root => join(root, candidate.exe));
@@ -79,12 +85,21 @@ export function chromiumUserDataRoots(): string[] {
   ];
 }
 
+export function egoUserDataDir(platform: string = process.platform): string | undefined {
+  if (platform === "darwin") return join(homedir(), "Library", "Application Support", "Citro Labs", "ego lite");
+  if (platform === "win32") return join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "Citro Labs", "ego lite", "User Data");
+  return undefined;
+}
+
 
 export function browserKind(options: BrowserOptions) {
   const value = options.browser ?? process.env.GEMINATION_BROWSER;
   if (value === undefined) return undefined;
   const parsed = family.safeParse(value);
-  if (!parsed.success) throw new ProviderError("--browser / GEMINATION_BROWSER: choose chrome, edge, brave or chromium.");
+  if (!parsed.success) throw new ProviderError(`--browser / GEMINATION_BROWSER: choose ${family.options.join(", ")}.`);
+  if (parsed.data === "ego-lite" && process.platform !== "darwin" && process.platform !== "win32") {
+    throw new ProviderError("ego lite is available only on macOS and Windows.");
+  }
   return parsed.data;
 }
 
@@ -111,14 +126,18 @@ export function chromiumOptions(configDir: string, options: BrowserOptions) {
 // Claim only a new directory, or the fixed legacy Gemination browser-profile
 // during an explicit visible login. CDP itself never adopts an existing profile.
 const marker = ".gemination-browser-v1";
-export function dedicatedDirectory(path: string, executable: string, loginConfigDir?: string): string {
+export function dedicatedDirectory(path: string, executable: string, access: { readonly legacyLoginDir?: string; readonly requireOwned?: boolean } = {}): string {
   if (!isAbsolute(path) || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new ProviderError("A dedicated, non-linked browser profile directory is required.");
   const canonical = (dir: string): string => existsSync(dir) ? realpathSync(dir) : join(canonical(dirname(dir)), basename(dir));
   const dir = canonical(resolve(path));
   // Never create or claim a directory *inside* a daily browser profile,
   // including nonstandard roots and their numbered profiles. Names only.
   if (dir === canonical(homedir()) || dirname(dir) === dir) throw new ProviderError("Choose a new dedicated directory, not a home or volume root.");
-  for (const normal of chromiumUserDataRoots()) {
+  // Reject ego lite's daily root without listing its profiles in Studio.
+  const normalRoots = chromiumUserDataRoots();
+  const egoRoot = egoUserDataDir();
+  if (egoRoot) normalRoots.push(egoRoot);
+  for (const normal of normalRoots) {
     const rel = relative(canonical(normal), dir);
     if (rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep))) {
       throw new ProviderError("Refusing the browser's normal user-data directory. Choose a separate dedicated directory.");
@@ -137,7 +156,8 @@ export function dedicatedDirectory(path: string, executable: string, loginConfig
     if (!stat.isFile() || stat.size !== Buffer.byteLength(proof) || readFileSync(file, "utf8") !== proof) throw new ProviderError("The dedicated profile belongs to another directory or browser executable.");
     return dir;
   }
-  const legacy = loginConfigDir && dir === join(canonical(resolve(loginConfigDir)), "browser-profile");
+  if (access.requireOwned) throw new ProviderError("Open a new ego lite profile with 'provider login --browser ego-lite' before starting the gateway.");
+  const legacy = access.legacyLoginDir && dir === join(canonical(resolve(access.legacyLoginDir)), "browser-profile");
   if (existsSync(dir) && (!lstatSync(dir).isDirectory() || readdirSync(dir).length && !legacy)) {
     throw new ProviderError("Refusing to attach to an existing browser profile. Use a new directory and log in there once.");
   }

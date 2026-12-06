@@ -8,7 +8,7 @@ import { ensureDirSecure, resolveConfigDir } from "./config.ts";
 import { ensureGatewayBinary, ProviderError } from "./provider-release.ts";
 
 const defaultPort = 8083;
-const usage = "Usage: gemination provider serve [--browser chrome|edge|brave|chromium] [--port <port>] | login [--browser <kind>] | build-browser [--config-dir <dir>] | omp [<base-url>]";
+const usage = "Usage: gemination provider serve [--browser chrome|edge|brave|chromium|ego-lite] [--port <port>] | login --browser <kind> | build-browser [--config-dir <dir>] | omp [<base-url>]";
 const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-go");
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
@@ -60,7 +60,7 @@ function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBindin
       GEMINATION_BROWSER_PROFILE_DIR: browser.profileDir, GEMINATION_BROWSER_HEADLESS: browser.headless,
       GEMINATION_GOOGLE_ACCOUNT: account, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID });
     if (!binding.success) throw new ProviderError("Invalid Chromium binding. Check GEMINATION_ASIDE_MODE_ID and the dedicated browser settings.");
-    return { ...binding.data, GEMINATION_BROWSER_PROFILE_DIR: dedicatedDirectory(browser.profileDir, browser.executable) };
+    return { ...binding.data, GEMINATION_BROWSER_PROFILE_DIR: dedicatedDirectory(browser.profileDir, browser.executable, { requireOwned: kind === "ego-lite" }) };
   }
   if (options.browserBin !== undefined || options.browserProfileDir !== undefined || options.browserHeadless !== undefined ||
       process.env.GEMINATION_BROWSER_HEADLESS !== undefined || process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined) {

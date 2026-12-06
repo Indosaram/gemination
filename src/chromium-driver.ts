@@ -56,6 +56,6 @@ export class ChromiumSession implements BrowserSession {
 
 if (import.meta.main) await driverMain(() => {
   const env = chromiumBinding.parse(process.env);
-  const profileDir = dedicatedDirectory(env.GEMINATION_BROWSER_PROFILE_DIR, env.GEMINATION_CHROME_BIN);
+  const profileDir = dedicatedDirectory(env.GEMINATION_BROWSER_PROFILE_DIR, env.GEMINATION_CHROME_BIN, { requireOwned: env.GEMINATION_BROWSER === "ego-lite" });
   return new ChromiumSession({ executable: env.GEMINATION_CHROME_BIN, profileDir, headless: env.GEMINATION_BROWSER_HEADLESS === "1" }, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID);
 });

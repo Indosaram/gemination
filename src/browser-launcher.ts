@@ -23,7 +23,7 @@ function loginBrowser(configDir: string, options: BrowserOptions) {
     return chromiumOptions(configDir, options);
   }
   const executable = findChromium({});
-  return executable ? { executable, profileDir: getDedicatedBrowserProfileDir(configDir) } : null;
+  return executable ? { kind: undefined, executable, profileDir: getDedicatedBrowserProfileDir(configDir) } : null;
 }
 
 export function getDedicatedBrowserProfileDir(configDir: string): string {
@@ -123,13 +123,14 @@ export function openGeminiLoginWindow(
 
   const browser = options.mode === "default" ? null : loginBrowser(configDir, options);
   if (browser) {
-    const dedicated = dedicatedDirectory(browser.profileDir, browser.executable, configDir);
+    const ego = browser.kind === "ego-lite";
+    const dedicated = dedicatedDirectory(browser.profileDir, browser.executable, { legacyLoginDir: ego ? undefined : configDir });
     try {
       const proc = Bun.spawn(
         [
           browser.executable,
           `--user-data-dir=${dedicated}`,
-          "--no-first-run",
+          ...(ego ? [] : ["--no-first-run"]),
           "--no-default-browser-check",
           targetUrl,
         ],

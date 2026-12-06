@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { getAccountsBaseDir } from "./accounts.ts";
+import { egoUserDataDir } from "./chromium-settings.ts";
 import { ensureDirSecure, expandTilde } from "./config.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import type { AuditEntry } from "./types.ts";
@@ -115,6 +116,8 @@ export function getSensitiveDeniedPaths(
   ];
   const dedicatedProfile = process.env.GEMINATION_BROWSER_PROFILE_DIR;
   if (dedicatedProfile && isAbsolute(dedicatedProfile)) candidates.push(dedicatedProfile);
+  const egoRoot = egoUserDataDir(targetPlatform);
+  if (egoRoot) candidates.push(egoRoot);
 
   if (targetPlatform === "darwin") {
     candidates.push(

@@ -142,7 +142,7 @@ export function createChromiumDriver(options: { userDataDir?: string } = {}): Br
       if (!binary) return { opened: false, mechanism: "skipped", note: "Chromium 계열 브라우저를 찾을 수 없습니다." };
       const args: string[] = [];
       if (dedicatedDir) {
-        const dir = dedicatedDirectory(dedicatedDir, binary, dirname(dedicatedDir));
+        const dir = dedicatedDirectory(dedicatedDir, binary, { legacyLoginDir: dirname(dedicatedDir) });
         args.push(`--user-data-dir=${dir}`);
       } else if (ref) {
         const discovered = this.discover().find((profile) => profile.ref === ref);

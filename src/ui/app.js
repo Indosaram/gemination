@@ -1335,7 +1335,7 @@
   });
 
   document.getElementById("btnResetBrowserProfile").addEventListener("click", async (e) => {
-    if (!window.confirm("전용 Chrome 프로필(Google 로그인 세션 포함)을 초기화할까요?")) return;
+    if (!window.confirm("전용 브라우저 프로필(Google 로그인 세션 포함)을 초기화할까요?")) return;
     const btn = e.currentTarget;
     setBusy(btn, true, "초기화 중...");
     try {

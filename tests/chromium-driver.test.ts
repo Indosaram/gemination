@@ -57,9 +57,11 @@ function interceptLocalPages(screen: Screen = "chat") {
 }
 
 const required = process.env.GEMINATION_TEST_BROWSERS;
-const kinds = required ? required.split(",").map(value => family.parse(value)) : family.options.filter(kind => findChromium({ kind }));
+const kinds = required ? required.split(",").map(value => family.parse(value)) : family.options.filter(kind => kind !== "ego-lite" && findChromium({ kind }));
+const override = process.env.GEMINATION_TEST_BROWSER_BIN;
+if (override && (!required || kinds.length !== 1)) throw new Error("Select exactly one GEMINATION_TEST_BROWSERS product for GEMINATION_TEST_BROWSER_BIN.");
 for (const kind of kinds) {
-  const executable = findChromium({ kind });
+  const executable = findChromium({ kind, override });
   if (!executable) throw new Error(`CI requires an installed ${kind}; not downloading a browser.`);
   const headless = process.env.GEMINATION_TEST_HEADED !== "1";
   test(`${kind}: a dedicated profile sends one multiline turn, restores the mode and resumes the verified chat`, async () => {

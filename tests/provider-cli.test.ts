@@ -205,6 +205,42 @@ test("a Chromium gateway refuses an existing unowned profile without changing it
   expect(readdirSync(profileDir)).toEqual(["Local State"]);
 });
 
+test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
+  const platform = process.platform;
+  const installDir = platform === "win32" ? join(root, "Citro Labs", "ego lite", "Application") : join(root, "Applications", "ego lite.app", "Contents", "MacOS");
+  mkdirSync(installDir, { recursive: true });
+  const app = makeMockCli(installDir, platform === "win32" ? "ego.exe" : "ego lite", "process.exit(0)");
+  const profile = join(root, "ego-dedicated");
+  const flags = ["--browser", "ego-lite", "--browser-profile-dir", profile];
+  const env = { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", PROGRAMFILES: root, LOCALAPPDATA: root };
+  if (platform !== "darwin" && platform !== "win32") {
+    const refused = run(["login", ...flags, "--browser-bin", app], "", env);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr.toString()).toContain("only on macOS and Windows");
+    expect(existsSync(profile)).toBe(false);
+    return;
+  }
+  const noLogin = run(["serve", ...flags], providerKey, env);
+  expect(noLogin.exitCode).toBe(1);
+  expect(noLogin.stderr.toString()).toContain("provider login");
+  expect(existsSync(profile)).toBe(false);
+  const daily = platform === "win32" ? join(root, "Citro Labs", "ego lite", "User Data") : join(root, "Library", "Application Support", "Citro Labs", "ego lite");
+  const nested = join(daily, "unowned");
+  expect(run(["login", "--browser", "ego-lite", "--browser-bin", app, "--browser-profile-dir", nested], "", env).stderr.toString()).toContain("normal user-data directory");
+  expect(existsSync(nested)).toBe(false);
+  const old = join(root, "browser-profile");
+  mkdirSync(old);
+  writeFileSync(join(old, "Local State"), "unowned");
+  expect(run(["login", "--browser", "ego-lite", "--browser-bin", app], "", env).exitCode).toBe(1);
+  expect(readdirSync(old)).toEqual(["Local State"]);
+  const report = join(root, "gateway.json");
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, `require('node:fs').writeFileSync(${JSON.stringify(report)}, JSON.stringify({ kind: process.env.GEMINATION_BROWSER, app: process.env.GEMINATION_CHROME_BIN, profile: process.env.GEMINATION_BROWSER_PROFILE_DIR }));`);
+  const login = run(["login", ...flags, "--browser-bin", app], "", env);
+  expect(login.exitCode).toBe(0);
+  expect(run(["serve", ...flags], providerKey, env).exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(report, "utf8"))).toEqual({ kind: "ego-lite", app, profile });
+});
+
 function fixtureGo(name: string, exit: number): string {
   const moduleDir = realpathSync(join(repo, "providers", "gemini-web2api-go", "browser"));
   return makeMockCli(root, name, `

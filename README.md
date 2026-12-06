@@ -62,7 +62,7 @@ bun run gui
 ```
 
 - **처음 실행 시 자동 준비**: 런처 스크립트는 Bun 미설치 시 OS에 맞는 설치(`brew`/공식 스크립트/PowerShell `irm bun.sh/install.ps1 | iex`)를 안내·실행하고, 최초 실행 시 `bun install`과 기본 작업 폴더 설정·PIN 발급을 자동으로 처리합니다. (이전에 Tailscale Funnel 또는 고정 URL을 저장해 둔 경우 GUI를 다시 열면 자동으로 재연결됩니다.)
-- **전용 Chrome/Edge 프로필 로그인**: UI의 `연결 및 로그인` 화면에서 **전용 Chrome으로 Gemini 로그인 / 열기**를 누르면 Google 로그인 세션이 전용 프로필에 안전하게 저장·유지됩니다. (Windows에서는 Chrome/Edge/Brave 자동 탐색, Linux에서는 Chrome/Chromium/Brave/Edge 자동 탐색)
+- **전용 브라우저 프로필 로그인**: Studio의 `연결 및 로그인` 화면에서 **전용 브라우저로 Gemini 열기**를 누르면 선택한 Chromium 계열 브라우저에서 로그인할 수 있습니다. 게이트웨이에는 평소 브라우저가 아닌 전용 프로필을 사용하세요.
 - **UI 내 터널 원클릭 제어**: Tailscale Funnel / Quick Tunnel(재등록 주의 안내 포함) / 직접 URL을 UI 안에서 바로 선택해 켜고 끌 수 있습니다.
 - **워크스페이스 탐색기 & 보안 제어**: OS 네이티브 폴더 선택기(macOS Finder / Windows 탐색기 / Linux zenity·kdialog), 파일/Git diff 조회(Secret Shield 적용), 실시간 도구 감사 로그, 비상 토큰 차단까지 한 화면에서 조작할 수 있습니다.
 
@@ -275,12 +275,12 @@ bun run provider serve                           # 기본: 창 방식
 
 | 설정 | CLI | 용도 |
 |---|---|---|
-| `GEMINATION_BROWSER` | `--browser chrome\|edge\|brave\|chromium` | 선택한 제품의 표준 설치 경로에서 실행 파일을 찾습니다. |
+| `GEMINATION_BROWSER` | `--browser chrome\|edge\|brave\|chromium\|ego-lite` | 선택한 제품의 표준 설치 경로에서 실행 파일을 찾습니다. `ego-lite`는 macOS·Windows 전용입니다. |
 | `GEMINATION_CHROME_BIN` | `--browser-bin <경로>` | 자동 탐색 대신 설치한 실행 파일을 직접 지정합니다. 로그인과 실행에 같은 파일을 쓰세요. |
 | `GEMINATION_BROWSER_PROFILE_DIR` | `--browser-profile-dir <절대경로>` | 기본은 Gemination 설정 폴더의 `browser-profile`. 별도 위치를 쓰려면 비어 있는 새 디렉터리를 선택하세요. |
 | `GEMINATION_BROWSER_HEADLESS=0` 또는 `1` | `--headed` 또는 `--headless` | 기본은 `0`(창); 로그인은 이 설정과 관계없이 창에서 합니다. |
 
-CLI가 환경 변수보다 우선합니다. 이름 있는 Gemination 프로필은 `bun run src/cli.ts profiles open <이름> --browser chrome`에서 로그인한 뒤 `bun run provider serve --profile <이름> --browser chrome`으로 사용합니다. Studio의 **전용 Chrome으로 Gemini 로그인 / 열기**도 같은 브라우저 설정을 사용합니다. 로그인 창을 남겨 두면 전용 프로필을 동시에 열 수 없습니다. [Chrome 136부터 기본 프로필에는 원격 디버깅이 적용되지 않습니다.](https://developer.chrome.com/blog/remote-debugging-port)
+CLI가 환경 변수보다 우선합니다. 이름 있는 Gemination 프로필은 `bun run src/cli.ts profiles open <이름> --browser chrome`에서 로그인한 뒤 `bun run provider serve --profile <이름> --browser chrome`으로 사용합니다. Studio의 **전용 브라우저로 Gemini 열기**도 같은 브라우저 설정을 사용합니다. 로그인 창을 남겨 두면 전용 프로필을 동시에 열 수 없습니다. [Chrome 136부터 기본 프로필에는 원격 디버깅이 적용되지 않습니다.](https://developer.chrome.com/blog/remote-debugging-port)
 
 별도 전용 디렉터리는 MCP 도구에 승인한 작업 폴더 **밖에** 두세요. 기존 Gemination `browser-profile`을 처음 연결할 때는 `provider login`으로 열고 종료하세요. 임의의 기존 프로필이나 다른 실행 파일로 준비한 디렉터리는 게이트웨이가 인수하지 않습니다.
 
@@ -288,7 +288,9 @@ CLI가 환경 변수보다 우선합니다. 이름 있는 Gemination 프로필�
 
 **헤드리스는 Google이 허용할 때만 동작합니다.** 창에서 로그인한 뒤 `bun run provider serve --headless`로 시도할 수 있습니다. `/sorry/`·CAPTCHA는 `429 google_sorry_cooldown`으로 중단합니다. 로그인·추가 인증 화면은 `403 browser_login_required`로 중단합니다. 재시도하지 말고, 쿨다운 중에는 기다린 뒤 전용 창에서 상태를 확인하세요. UA 위장, 보안 문자 풀이, 다른 계정 전환, 창 방식으로의 자동 재전송은 없습니다. 창에서 정상 동작해도 헤드리스 로그인이 보장되지는 않습니다.
 
-**ego lite를 준비할 때:** [공식 다운로드](https://github.com/citrolabs/ego-lite#quick-start)에서 macOS용 앱이나 Windows용 설치 파일을 선택하세요. Linux용 앱은 아직 없습니다. `ego-browser` 스킬만 설치해도 브라우저가 생기지는 않습니다. 처음 앱을 열 때 Chrome 데이터 가져오기는 **건너뛰세요**. 위 표는 현재 Gemination에서 선택할 수 있는 제품 목록입니다. ego lite의 전용 프로필 연결이 검증되기 전에는 다른 브라우저 이름으로 대체하지 마세요.
+**ego lite (macOS·Windows):** [공식 앱](https://github.com/citrolabs/ego-lite#quick-start)을 설치하고 다음 두 설정을 위 예제의 `provider login` **전에** 지정하세요. `GEMINATION_BROWSER=ego-lite`로 제품을 고르고, `GEMINATION_BROWSER_PROFILE_DIR`에는 Chrome용 폴더와 다른 새 절대 경로를 넣습니다. 처음 창이 열리면 **Chrome 데이터 가져오기를 건너뛴 뒤** 지정 계정 하나로 로그인하고 전용 앱을 종료하세요. 로그인과 `serve`에는 같은 설정을 씁니다.
+
+기본 설치라면 실행 파일을 자동으로 찾습니다. 외장 디스크나 사용자 지정 경로에 설치했다면 `GEMINATION_CHROME_BIN`에 macOS 앱 본체 `ego lite.app/Contents/MacOS/ego lite` 또는 Windows의 `Citro Labs\ego lite\Application\ego.exe` 전체 경로를 넣으세요. `ego-browser`는 앱 본체가 아니라 별도 명령이므로 지정하지 마세요. Linux용 ego lite 앱은 없습니다. [릴리스 노트에서 실제 앱 검증 범위](docs/release-notes-chromium.md)를 확인할 수 있습니다.
 
 ### Aside에서 로그인한 Gemini Web 계정 사용
 

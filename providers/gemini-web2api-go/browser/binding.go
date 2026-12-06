@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -19,7 +20,10 @@ func driverBindingEnv() ([]string, error) {
 			return nil, errors.New("an absolute GEMINATION_ASIDE_BIN and GEMINATION_ASIDE_PROFILE are required")
 		}
 		return []string{"GEMINATION_ASIDE_BIN=" + bin, "GEMINATION_ASIDE_PROFILE=" + profile}, nil
-	case "chrome", "edge", "brave", "chromium":
+	case "chrome", "edge", "brave", "chromium", "ego-lite":
+		if kind == "ego-lite" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+			return nil, errors.New("ego lite is available only on macOS and Windows")
+		}
 		bin, dir := os.Getenv("GEMINATION_CHROME_BIN"), os.Getenv("GEMINATION_BROWSER_PROFILE_DIR")
 		headless := os.Getenv("GEMINATION_BROWSER_HEADLESS")
 		if !filepath.IsAbs(bin) || !filepath.IsAbs(dir) || (headless != "0" && headless != "1") || os.Getenv("GEMINATION_ASIDE_PROFILE") != "" {

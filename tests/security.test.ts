@@ -60,6 +60,24 @@ test("keeps model gateway credentials and account settings out of workspace proc
 });
 
 describe("resolveSafePath", () => {
+  test.if(process.platform === "darwin" || process.platform === "win32")("protects ego lite's daily profile even inside an approved workspace", () => {
+    const platform = process.platform;
+    const daily = platform === "win32" ? join(workspaceDir, "Citro Labs", "ego lite", "User Data") : join(workspaceDir, "Library", "Application Support", "Citro Labs", "ego lite");
+    // Bun caches os.homedir() at startup; launch with a disposable home rather than touching a real profile.
+    const child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", `
+      import { resolveSafePath } from './src/security.ts';
+      const [root, configDir, daily] = process.argv.slice(1);
+      const check = path => resolveSafePath(path, [root], root, { configDir, allowMissingLeaf: true });
+      console.log(check('sub/hello.txt'));
+      console.log(check(daily));`, workspaceDir, configDir, join(daily, "Default", "example")], {
+      cwd: join(import.meta.dir, ".."), env: { ...process.env, HOME: workspaceDir, USERPROFILE: workspaceDir, LOCALAPPDATA: workspaceDir },
+      stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.stdout.toString().trim()).toBe(join(workspaceDir, "sub", "hello.txt"));
+    expect(child.exitCode).toBe(1);
+    expect(child.stderr.toString()).toContain("protected path");
+  });
+
   test("allows files inside workspace root", () => {
     const resolved = resolveSafePath("sub/hello.txt", [workspaceDir], workspaceDir, { configDir });
     expect(resolved.endsWith(join("sub", "hello.txt"))).toBe(true);

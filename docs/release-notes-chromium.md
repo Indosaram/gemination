@@ -6,9 +6,11 @@ Aside 외에 설치된 Chrome, Edge, Brave, Chromium을 OpenAI 호환 게이트�
 2. `GEMINATION_GOOGLE_ACCOUNT`와 `GEMINATION_PROVIDER_API_KEY`를 설정하고 `bun run provider serve --browser chrome`을 실행합니다. 기존 Aside와 기본 외부 게이트웨이 선택 방법은 그대로입니다. 계정 및 전송 직전 확인, 응답과 대화 연결, 모드 복원은 같은 페이지 프로그램을 사용합니다.
 3. 헤드리스는 직접 로그인한 뒤에만 시도하세요. `/sorry/`·CAPTCHA는 네트워크 쿨다운(`google_sorry_cooldown`)이며, 로그인·추가 확인은 `browser_login_required`입니다. 차단 화면을 조작하거나 UA를 바꾸지 않고 멈춥니다. 같은 요청을 다른 계정이나 창 모드로 자동 재전송하지 않습니다.
 
-## ego lite 설치 시 주의
+## ego lite (macOS·Windows)
 
-ego lite는 [macOS·Windows용 별도 브라우저](https://github.com/citrolabs/ego-lite#quick-start)입니다. Linux용 앱은 없습니다. 전용 프로필은 Chrome 데이터를 이전하지 않고 시작해야 합니다. [공식 `ego-browser` 문서](https://github.com/citrolabs/ego-lite/blob/main/docs/native-bindings-api.md)의 CDP 지원은 실행 중인 앱의 작업 공간을 대상으로 합니다. 이것만으로 Gemination이 새 전용 프로필로 실행한 프로세스의 비공개 CDP 파이프가 동작한다고 볼 수는 없습니다.
+`--browser ego-lite`는 `ego-browser` 도우미가 아닌 설치된 앱 본체를 같은 전용 CDP 드라이버로 실행합니다. [Windows 앱 본체의 CDP 응답 기록](https://github.com/citrolabs/ego-lite/issues/826#issuecomment-7404643812)은 제품 선택의 근거입니다. Gemination은 해당 사례처럼 TCP 포트를 열거나 일상용 프로필에 연결하지 않습니다. 첫 창에서 Chrome 데이터 이전을 거절하고 전용 프로필에 한 번 로그인하세요. 준비하지 않은 폴더로 `serve`를 시작하면 앱을 열지 않고 중단합니다. [공식 배포 대상](https://github.com/citrolabs/ego-lite#quick-start)에 Linux는 없습니다.
+
+실제 설치한 제품으로 Google에 보내지 않는 로컬 회귀 시험을 실행하려면 `GEMINATION_TEST_BROWSERS=ego-lite bun test tests/chromium-driver.test.ts`를 사용하세요. Windows PowerShell에서는 `$env:GEMINATION_TEST_BROWSERS = 'ego-lite'`로 지정합니다. 외장 설치는 `GEMINATION_TEST_BROWSER_BIN`에 앱 본체의 절대 경로를 추가하고, 창 방식은 `GEMINATION_TEST_HEADED=1`을 추가합니다. 제품을 찾지 못하면 시험은 실패합니다. 설정·프로필 보호 시험이나 일반 Chrome의 통과는 ego lite 실기 통과를 뜻하지 않습니다. 이 초안에서 macOS·Windows ego lite의 실기 결과는 아직 확인되지 않았습니다.
 
 ## Firefox·Safari 조사 결과 (지원 대상 아님)
 
