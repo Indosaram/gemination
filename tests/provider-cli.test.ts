@@ -188,6 +188,13 @@ test("an explicit Chromium selection starts the CDP gateway with the CLI-selecte
   expect(env).not.toHaveProperty("GEMINATION_PROVIDER_ADMIN_TOKEN");
 });
 
+test("provider login never opens an automatic or default browser without choosing a gateway browser", () => {
+  const result = run(["login"], "", { GEMINATION_CHROME_BIN: process.execPath });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain("--browser");
+  expect(existsSync(join(root, "browser-profile"))).toBe(false);
+});
+
 test("a Chromium gateway refuses an existing unowned profile without changing it", () => {
   const profileDir = join(root, "daily");
   mkdirSync(profileDir);

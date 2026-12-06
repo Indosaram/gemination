@@ -22,6 +22,7 @@ import {
   type AccountsSnapshot,
 } from "./accounts.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
+import { ProviderError } from "./provider-release.ts";
 import { addApprovedRoot, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
 import {
   getDashboardCss,
@@ -870,7 +871,8 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
               const url = savedChat || new URL(accountPath || "/app", GEMINI_WEB_URL).href;
               const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), profile, url);
               return localJson({ ok: true, ...opened, account: profile, url, resumedChat: Boolean(savedChat) });
-            } catch {
+            } catch (error) {
+              if (error instanceof ProviderError) return localJson({ error: error.message }, 409);
               return localJson({ error: "Gemini 채팅을 열지 못했습니다. 작업 폴더와 프로필 설정을 확인하세요." }, 500);
             }
           }
@@ -879,14 +881,17 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           // Open the account the rotation policy would use, so the browser window and the
           // account registry cannot disagree about which Google account is active.
           const account = snapshot.selected ?? snapshot.active;
-          if (account) {
-            const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);
-            if (opened.opened) {
-              return localJson({ ok: true, ...opened, account });
+          try {
+            if (account) {
+              const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);
+              if (opened.opened) return localJson({ ok: true, ...opened, account });
             }
+            const launched = openGeminiLoginWindow(options.configDir, { mode, url: urlParam });
+            return localJson({ ok: true, ...launched, account });
+          } catch (error) {
+            if (error instanceof ProviderError) return localJson({ error: error.message }, 409);
+            throw error;
           }
-          const launched = openGeminiLoginWindow(options.configDir, { mode, url: urlParam });
-          return localJson({ ok: true, ...launched, account });
         }
 
         if (pathname === "/_local/clients/register") {
@@ -1049,8 +1054,13 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           if (!snapshot.accounts.some((account) => account.name === name)) {
             return localJson({ error: `알 수 없는 계정입니다: ${name}` }, 404);
           }
-          const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), name, GEMINI_WEB_URL);
-          return localJson({ ok: true, ...opened, account: name });
+          try {
+            const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), name, GEMINI_WEB_URL);
+            return localJson({ ok: true, ...opened, account: name });
+          } catch (error) {
+            if (error instanceof ProviderError) return localJson({ error: error.message }, 409);
+            throw error;
+          }
         }
 
         if (pathname === "/_local/browser/reset-profile") {

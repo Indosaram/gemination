@@ -193,6 +193,7 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
       break;
     case "login": {
       if (address || options.port !== undefined) throw new ProviderError(usage);
+      if (!browserKind(options)) throw new ProviderError("Choose --browser / GEMINATION_BROWSER for a dedicated gateway login.");
       const dir = resolveConfigDir(options);
       const login = openGeminiLoginWindow(dir, options);
       if (!login.opened) throw new ProviderError("Cannot open the dedicated login window. Check the selected browser and desktop session.");

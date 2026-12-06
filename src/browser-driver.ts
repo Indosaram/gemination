@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { browserEnvironment } from "./aside-environment.ts";
-import { browserKind, chromiumUserDataRoots, dedicatedDirectory, findChromium } from "./chromium-settings.ts";
+import { chromiumUserDataRoots, dedicatedDirectory, findChromium } from "./chromium-settings.ts";
 
 /**
  * Browser-agnostic account surfaces.
@@ -106,7 +106,7 @@ function chromiumSignedInHint(profileDir: string): { signedIn: boolean; hint: st
 }
 
 export function createChromiumDriver(options: { userDataDir?: string } = {}): BrowserDriver {
-  const binary = findChromium({ kind: browserKind({}), override: process.env.GEMINATION_CHROME_BIN });
+  const binary = findChromium({ override: process.env.GEMINATION_CHROME_BIN });
 
   return {
     kind: "chromium",

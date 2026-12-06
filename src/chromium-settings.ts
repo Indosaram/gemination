@@ -88,6 +88,13 @@ export function browserKind(options: BrowserOptions) {
   return parsed.data;
 }
 
+// The gateway browser, executable or dedicated directory was chosen. A bare
+// GEMINATION_CHROME_BIN keeps its earlier meaning: the Studio window's browser.
+export function browserSelected(options: BrowserOptions): boolean {
+  return options.browser !== undefined || options.browserBin !== undefined || options.browserProfileDir !== undefined
+    || process.env.GEMINATION_BROWSER !== undefined || process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined;
+}
+
 export function chromiumOptions(configDir: string, options: BrowserOptions) {
   const kind = browserKind(options);
   const executable = findChromium({ kind, override: options.browserBin ?? process.env.GEMINATION_CHROME_BIN });

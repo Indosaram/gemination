@@ -2,8 +2,9 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ensureDirSecure } from "./config.ts";
 import { openInBrowser } from "./setup-wizard.ts";
-import { browserKind, chromiumOptions, dedicatedDirectory, findChromium, type BrowserOptions } from "./chromium-settings.ts";
 import { browserEnvironment } from "./aside-environment.ts";
+import { browserSelected, chromiumOptions, dedicatedDirectory, findChromium, type BrowserOptions } from "./chromium-settings.ts";
+import { ProviderError } from "./provider-release.ts";
 
 export const GEMINI_WEB_URL = "https://gemini.google.com/app";
 
@@ -13,13 +14,16 @@ export interface BrowserProfileStatus {
   initialized: boolean;
   chromePath: string | null;
   chromeAvailable: boolean;
+  /** The configured browser selection is invalid; the dedicated login cannot open. */
+  error?: string;
 }
 
-export function findChromeBinary(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: string = process.platform,
-): string | null {
-  return findChromium({ kind: env.GEMINATION_BROWSER ? browserKind({ browser: env.GEMINATION_BROWSER }) : undefined, override: env.GEMINATION_CHROME_BIN }, env, platform);
+function loginBrowser(configDir: string, options: BrowserOptions) {
+  if (browserSelected(options) || process.env.GEMINATION_CHROME_BIN !== undefined) {
+    return chromiumOptions(configDir, options);
+  }
+  const executable = findChromium({});
+  return executable ? { executable, profileDir: getDedicatedBrowserProfileDir(configDir) } : null;
 }
 
 export function getDedicatedBrowserProfileDir(configDir: string): string {
@@ -30,12 +34,16 @@ export function getUiWindowProfileDir(configDir: string): string {
   return join(configDir, "ui-window-profile");
 }
 
-export function getBrowserProfileStatus(
-  configDir: string,
-  env: NodeJS.ProcessEnv = process.env,
-): BrowserProfileStatus {
-  const profileDir = env.GEMINATION_BROWSER_PROFILE_DIR ?? getDedicatedBrowserProfileDir(configDir);
-  const chromePath = findChromeBinary(env);
+export function getBrowserProfileStatus(configDir: string): BrowserProfileStatus {
+  const profileDir = process.env.GEMINATION_BROWSER_PROFILE_DIR ?? getDedicatedBrowserProfileDir(configDir);
+  let chromePath: string | null = null;
+  let error: string | undefined;
+  try {
+    chromePath = loginBrowser(configDir, {})?.executable ?? null;
+  } catch (err) {
+    if (!(err instanceof ProviderError)) throw err;
+    error = err.message;
+  }
   const initialized =
     existsSync(join(profileDir, "Default")) || existsSync(join(profileDir, "Local State"));
   return {
@@ -43,6 +51,7 @@ export function getBrowserProfileStatus(
     initialized,
     chromePath,
     chromeAvailable: Boolean(chromePath),
+    ...(error === undefined ? {} : { error }),
   };
 }
 
@@ -62,7 +71,7 @@ export function openDesktopAppWindow(url: string, configDir: string): {
     return { opened: false, mode: "skipped" };
   }
 
-  const chrome = findChromeBinary();
+  const chrome = findChromium({ override: process.env.GEMINATION_CHROME_BIN });
   if (chrome) {
     const uiProfileDir = getUiWindowProfileDir(configDir);
     ensureDirSecure(configDir);
@@ -112,9 +121,8 @@ export function openGeminiLoginWindow(
     return { opened: false, usedMode: "skipped", profileDir };
   }
 
-  const requestedMode = options.mode ?? "dedicated";
-  if (requestedMode === "dedicated") {
-    const browser = chromiumOptions(configDir, options);
+  const browser = options.mode === "default" ? null : loginBrowser(configDir, options);
+  if (browser) {
     const dedicated = dedicatedDirectory(browser.profileDir, browser.executable, configDir);
     try {
       const proc = Bun.spawn(
@@ -135,8 +143,12 @@ export function openGeminiLoginWindow(
       );
       proc.unref();
       return { opened: true, usedMode: "dedicated-chrome", profileDir: dedicated };
-    } catch {
-      return { opened: false, usedMode: "skipped", profileDir: dedicated };
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      if (browserSelected(options) || process.env.GEMINATION_CHROME_BIN !== undefined) {
+        throw new ProviderError("Could not open the selected dedicated browser. Check its executable and desktop session.");
+      }
+      // Legacy Studio login without a browser selection can use the system browser.
     }
   }
 
