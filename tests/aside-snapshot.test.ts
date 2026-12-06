@@ -135,6 +135,37 @@ test("protected Send fails after a same-tab chat change during the click, even w
   expect(replies(frames)).toEqual([]);
 });
 
+for (const [shape, change] of [
+  ["a screen-reader label after the question lines", (content: Element, label: Element) => content.append(label)],
+  ["a second screen-reader label", (content: Element, label: Element) => content.prepend(label.cloneNode(true))],
+  ["an empty element beside the labelled question lines", (content: Element) => content.append(content.ownerDocument.createElement("span"))],
+] as const) {
+  test(`protected Send refuses ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.afterClick = tab => {
+      const content = tab.locator(".query-text").one();
+      change(content, tab.locator(".query-text > .cdk-visually-hidden").one());
+    };
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    expect(await api.submit(false)).toBe(false);
+    await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([prompt]);
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+test("protected Send accepts a question without Gemini's screen-reader label", async () => {
+  const browser = new FixtureBrowser();
+  browser.afterClick = tab => tab.locator(".query-text > .cdk-visually-hidden").one().remove();
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(browser.sends).toEqual([prompt]);
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+});
+
 test("protected reply does not promote a nested Markdown root inside a quotation", async () => {
   const browser = new FixtureBrowser();
   browser.body = '<blockquote><div class="markdown"><pre><code>quoted text</code></pre></div></blockquote>';

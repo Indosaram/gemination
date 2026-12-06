@@ -58,7 +58,7 @@ function createSnapshotTurn() {
     const folded = query.locator('[aria-expanded="false"], .collapsed, [data-state="collapsed"], button[aria-label*="Expand" i], button[aria-label*="펼치"]');
     snapshotRequire(!await visibleMatch(folded));
     const content = query.locator(".query-text");
-    snapshotRequire(await snapshotTextMatches(content, ".query-text-line", request.prompt, deadline));
+    snapshotRequire(await snapshotTextMatches(content, ".query-text-line", request.prompt, deadline, ".cdk-visually-hidden"));
     const match = owners(chat).filter({ has: marked });
     snapshotRequire(await match.count() === 1 && await match.locator("user-query").count() === 1);
     const responses = match.locator("user-query ~ model-response");

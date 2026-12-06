@@ -44,9 +44,11 @@ class Locator {
   evaluate(): never { return this.page.evaluate(); }
 }
 
+// A user turn as Gemini renders it: the question's lines after its screen-reader label.
 export function exchange(query: string, body: string): string {
   const rows = query.split("\n").map(s => `<p class="query-text-line">${escapeText(s)}</p>`).join("");
-  return `<div class="conversation-container"><user-query><div class="query-text">${rows}</div></user-query>` +
+  const label = '<span class="cdk-visually-hidden screen-reader-user-query-label">You said </span>';
+  return `<div class="conversation-container"><user-query><div class="query-text">${label}${rows}</div></user-query>` +
     `<model-response><message-content><div class="markdown">${body}</div></message-content>` +
     `<message-actions><copy-button><button>Copy</button></copy-button></message-actions></model-response></div>`;
 }

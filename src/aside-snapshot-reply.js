@@ -92,18 +92,27 @@ async function snapshotReply(response, deadline) {
 
 // Quill and Gemini display one paragraph per line. Compare actual lines, not
 // whitespace-collapsed text. In particular a preview is not a full question.
-async function snapshotTextMatches(content, lineSelector, expected, deadline) {
+// Gemini opens a submitted question with a screen-reader label, which the
+// label selector matches. One such label is allowed. The whole text must then
+// start with its text, which is not part of the question. Any other element
+// or text still fails the match.
+async function snapshotTextMatches(content, lineSelector, expected, deadline, label) {
   if (await content.count() !== 1 || !await content.isVisible()) return false;
   const lines = expected.replace(/\r\n/g, "\n").split("\n");
   const rows = content.locator(lineSelector);
   const n = await rows.count();
   if (!n) return (await content.innerText({ timeout: remainingTime(deadline) })) === lines.join("\n");
   if (n !== lines.length) return false;
-  if (await content.locator(":scope > *").count() !== n) return false;
-  const whole = (await content.innerText({ timeout: remainingTime(deadline) })).replace(/\r\n/g, "\n");
+  const labels = label ? await content.locator(":scope > " + label).count() : 0;
+  if (labels > 1) return false;
+  if (await content.locator(":scope > *").count() !== n + labels) return false;
+  const withoutBreaks = async loc => (await loc.innerText({ timeout: remainingTime(deadline) })).replace(/\r\n/g, "\n").replaceAll("\n", "");
+  const prefix = labels ? await withoutBreaks(content.locator(":scope > " + label)) : "";
+  const whole = await withoutBreaks(content);
   // Paragraph layout can insert extra line separators, but not text. The
   // row-by-row checks below verify the original locations of its line breaks.
-  if (whole.replaceAll("\n", "") !== lines.join("")) return false;
+  // Layout may drop the spaces around the label's text.
+  if (whole !== prefix + lines.join("") && whole !== prefix.trim() + lines.join("")) return false;
   // Read in small groups so long prompts don't start thousands of operations
   // at once. Every row must represent a visible, complete line of this text.
   for (let start = 0; start < n; start += 16) {
