@@ -168,6 +168,7 @@ type driverReply struct {
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
 	Prompt              string               `json:"prompt"`
+	TurnNonce           string               `json:"turnNonce,omitempty"`
 	AllowResend         bool                 `json:"allowResend"`
 	MinSendIntervalMS   int64                `json:"minSendIntervalMs"`
 	CooldownPath        string               `json:"cooldownPath"`

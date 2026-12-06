@@ -1,12 +1,13 @@
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { version } from "../package.json";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
+import { readAsideProgram } from "./aside-program.ts";
 
 // A Gemini web mode as the account's model picker lists it. A request may name
 // one of its thinking levels; a reply lists the levels of the mode it checked.
@@ -17,6 +18,7 @@ const conversation = z.strictObject({
 });
 const requestSchema = z.object({
   prompt: z.string().min(1),
+  turnNonce: z.string().regex(/^gm-[a-f0-9]{32}$/).optional(),
   allowResend: z.boolean(),
   minSendIntervalMs: z.number().int().nonnegative(),
   cooldownPath: z.string().min(1),
@@ -36,6 +38,7 @@ const replResult = z.object({
   isError: z.boolean().optional(),
 });
 const replyPrefix = "GEMINATION_REPLY/1 ";
+const historyPrefix = "GEMINATION_HISTORY/1 ";
 const resendFrame = "GEMINATION_RESEND/1";
 const continueFrame = "GEMINATION_CONTINUE/1";
 const waitForSendFrame = "GEMINATION_WAIT_FOR_SEND/1";
@@ -116,7 +119,7 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
   const { prompt, minSendIntervalMs, cooldownPath, webModel, listModels, continuation, includeConversation } = request;
   const allowResend = request.allowResend && !continuation;
   const defaultModeId = webModel ? undefined : target.GEMINATION_ASIDE_MODE_ID;
-  const pageProgram = await Bun.file(join(import.meta.dir, "aside-page.js")).text();
+  const pageProgram = readAsideProgram();
   upstream.throwIfAborted();
 
   const stop = new AbortController();
@@ -151,12 +154,24 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
   }
   let navigations = 0;
-  async function submitStep(step: string, program = ""): Promise<"done" | "resume" | "waiting" | "recheck"> {
+  let protectedSession = false;
+  async function submitStep(step: string, program = ""): Promise<"done" | "resume" | "waiting" | "recheck" | "history"> {
     const lines = await repl(program + submitCode(step));
     const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
     if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
     navigations = Number(status[1]);
     if (status[2]) throw pageFailure(status[2]);
+    if (lines.includes("GEMINATION_SNAPSHOT/1")) protectedSession = true;
+    const previous = lines.filter(line => line.startsWith(historyPrefix));
+    if (previous.length) {
+      if (!protectedSession || !continuation || !program || previous.length !== 1 || !lines.includes(continueFrame) ||
+          lines.includes(waitForSendFrame) || lines.includes(recheckCooldownFrame)) throw pageFailure("conversation_mismatch");
+      let text: unknown;
+      try { text = JSON.parse(previous[0].slice(historyPrefix.length)); }
+      catch { throw pageFailure("conversation_mismatch"); }
+      if (typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== continuation.replyHash) throw pageFailure("conversation_mismatch");
+      return "history";
+    }
     if (lines.includes(recheckCooldownFrame)) {
       if (!lines.includes(continueFrame) || lines.includes(waitForSendFrame)) throw new BrowserDriverError("missing_verified_browser_submit");
       return "recheck";
@@ -169,7 +184,8 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
   }
 
   async function send(program = ""): Promise<boolean> {
-    const prepared = await submitStep("gemination.prepare()", program);
+    let prepared = await submitStep("gemination.prepare()", program);
+    if (prepared === "history") prepared = await submitStep("gemination.prepare(true)");
     if (prepared === "resume") return false;
     if (prepared !== "done") throw new BrowserDriverError("missing_verified_browser_submit");
     for (;;) {
@@ -197,7 +213,7 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
   try {
     await client.connect(transport, options);
     const input = JSON.stringify({
-      email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, allowResend, minSendIntervalMs, webModel, listModels,
+      email: target.GEMINATION_GOOGLE_ACCOUNT, prompt, turnNonce: request.turnNonce, allowResend, minSendIntervalMs, webModel, listModels,
       defaultModeId, continuation, includeConversation, driverDeadline,
     });
     pageStarted = true;
@@ -211,6 +227,7 @@ async function runDriver(request: z.infer<typeof requestSchema>, upstream: Abort
     let sends = 1;
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
     if (lines.includes(resendFrame)) {
+      if (protectedSession) throw pageFailure("aside_scripts_blocked");
       if (!allowResend) throw pageFailure("conversation_mismatch");
       if (await sharedCooldownActive(cooldownPath)) {
         lines = await repl("await gemination.finish(true);");

@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Script } from "node:vm";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+import { readAsideProgram } from "../src/aside-program.ts";
 
 beforeAll(prepareMockCli, 120_000);
 
 const email = "owner@example.org";
-const pagePath = join(import.meta.dir, "../src/aside-page.js");
 const program = new Script(`(async () => {
   request.driverDeadline ??= Date.now() + 115_000;
-  ${readFileSync(pagePath, "utf8")}
+  ${readAsideProgram()}
 })()`);
 const pageScript = {
   runInNewContext(state: PageState) {
@@ -5347,6 +5347,46 @@ test("submits again in a new chat when the page asks for a resend", async () => 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.raw)).toEqual({ text: "second chat", sends: 2, lastSendAgeMs: expect.any(Number) });
     expect(result.error).toBe("navigations=2");
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
+test("a protected session cannot request a second send from the host", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `(code, profile, call) => {
+      const text = value => ({ content: [{ type: "text", text: value }] });
+      if (call === 0) return text("GEMINATION_SNAPSHOT/1\\nGEMINATION_SUBMIT/1 1");
+      if (call === 1) return text("GEMINATION_SUBMIT/1 1");
+      if (call === 2) return text("GEMINATION_RESEND/1");
+      return text(code.includes(".cancel()") ? "" : "GEMINATION_SUBMIT/1 2");
+    }`);
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", error: "navigations=1\naside_scripts_blocked", code: 67 });
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
+test.each(["original", "regenerated"])('host checks the exact protected history bytes before a tool-result turn: %s', async variant => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  const original = "first line\n  second line";
+  const shown = variant === "original" ? original : original.replace("  ", " ");
+  try {
+    const frame = "GEMINATION_SNAPSHOT/1\nGEMINATION_HISTORY/1 " + JSON.stringify(shown) + "\nGEMINATION_CONTINUE/1\nGEMINATION_SUBMIT/1 2";
+    const aside = await makeMockAside(dir, `(code, profile, call) => {
+      const text = value => ({ content: [{ type: "text", text: value }] });
+      if (call === 0) return text(${JSON.stringify(frame)});
+      if (call === 1 && code.includes("gemination.prepare(true)")) return text("GEMINATION_SUBMIT/1 2");
+      if (call === 2 && code.includes("gemination.submit(false")) return text("GEMINATION_SUBMIT/1 2");
+      return text('GEMINATION_REPLY/1 {"text":"accepted"}');
+    }`);
+    const result = await runDriver(aside, "tool result", false, { continuation: { id: "saved", turns: 1, replyHash: replyHash(original) } });
+    if (variant === "regenerated") expect(result).toEqual({ raw: "", error: "navigations=2\nconversation_mismatch", code: 66 });
+    else {
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.raw).text).toBe("accepted");
+    }
   } finally {
     await removeMockCliDir(dir);
   }
