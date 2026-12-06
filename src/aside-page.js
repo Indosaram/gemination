@@ -135,10 +135,10 @@ let savedPreference;
 // Set once the host reports a shared Google cooldown.
 let sharedCooldown = false;
 
-function active() {
+function active(forRestore = false) {
   if (googleSorry) throw new Error("google_sorry");
   if (snapshotUnsafe || (pageScriptsBlocked && !usingSnapshots)) throw new Error("aside_scripts_blocked");
-  if (cancelled) throw new Error("browser_cancelled");
+  if (cancelled && !forRestore) throw new Error("browser_cancelled");
 }
 
 async function closeOwned(chat) {
@@ -336,12 +336,12 @@ function pickerTimeout(deadline = actionDeadline) {
 
 // Cleanup input must be delivered by the same document read that verifies it.
 // Even a mounted element can change accounts without navigating.
-async function pickerInput(selector, location, deadline, input = "click") {
+async function pickerInput(selector, location, deadline, input, forRestore) {
   if (googleSorry) throw new Error("google_sorry");
   if (usingSnapshots) {
     const role = selector === modeMenu ? "button" : selector === levelRow ? "menuitem" : "menuitemradio";
     const expected = location ?? savedHref ?? snapshotTurn?.href ?? tab.url();
-    return withinDeadline(() => snapshotAction(tab, { selector, role }, input, expected, deadline), deadline);
+    return withinDeadline(() => snapshotAction(tab, { selector, role, forRestore }, input, expected, deadline), deadline);
   }
   if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
   const locator = tab.locator(selector);
@@ -386,21 +386,21 @@ async function pickerInput(selector, location, deadline, input = "click") {
   if (!state.delivered) throw new Error("conversation_mismatch");
 }
 
-async function openPicker(deadline, location) {
+async function openPicker(deadline, location, forRestore) {
   const checked = tab.locator(checkedMode);
   if (!(await withinDeadline(() => checked.isVisible(), deadline))) {
-    await pickerInput(modeMenu, location, deadline);
+    await pickerInput(modeMenu, location, deadline, "click", forRestore);
   }
   return checked;
 }
 
 // Closes the open picker.
-async function closePicker(deadline, location) {
+async function closePicker(deadline, location, forRestore) {
   checkGooglePage(tab.url());
   const checked = tab.locator(checkedMode);
   if (!(await withinDeadline(() => checked.isVisible(), deadline))) return false;
   try {
-    await pickerInput(checkedMode, location, deadline, "Escape");
+    await pickerInput(checkedMode, location, deadline, "Escape", forRestore);
     await checked.waitFor({ state: "hidden", timeout: pickerTimeout(deadline) });
     return true;
   } catch (error) {
@@ -415,7 +415,7 @@ async function closePicker(deadline, location) {
 // row names its submenu by ID; any other ID would change the selector. Like
 // modes, levels are menuitemradio items whose name is the .label of their
 // .label-container; the .sublabel beside it describes the item.
-async function openLevels(deadline, location) {
+async function openLevels(deadline, location, forRestore) {
   const row = tab.locator(levelRow);
   if (!(await withinDeadline(() => row.count(), deadline))) return { levels: [] };
   const menu = await row.getAttribute("aria-controls", { timeout: pickerTimeout(deadline) });
@@ -423,7 +423,7 @@ async function openLevels(deadline, location) {
   const items = tab.locator('[id="' + menu + '"] [role="menuitemradio"]');
   const first = items.nth(0);
   if (!(await withinDeadline(() => first.isVisible(), deadline))) {
-    await pickerInput(levelRow, location, deadline);
+    await pickerInput(levelRow, location, deadline, "click", forRestore);
   }
   await first.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
   // Bind all levels, the owning mode and the account to the same DOM read.
@@ -479,7 +479,7 @@ async function readPicker(levelsOf = () => false, options = {}) {
     // The tab handle can lag behind the document. Reopen only in the chat
     // that owned the checked row, without attributing new choices to navigation.
     await verifyDispatchAccount(false, first.location, deadline);
-    const second = await readPickerOnce(levelsOf, { deadline, expectedLocation: first.location });
+    const second = await readPickerOnce(levelsOf, { deadline, expectedLocation: first.location, forRestore: options.forRestore });
     remainingTime(deadline);
     if (second.picker) return second.picker;
     throw new Error("web_model_mismatch");
@@ -490,8 +490,8 @@ async function readPicker(levelsOf = () => false, options = {}) {
   }
 }
 
-async function readPickerOnce(levelsOf, { original, deadline, expectedLocation }) {
-  const checked = await openPicker(deadline, expectedLocation);
+async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, forRestore }) {
+  const checked = await openPicker(deadline, expectedLocation, forRestore);
   const requiredLocation = expectedLocation ?? (original ? savedHref : null);
   const freshRoot = Boolean(continuation && !savedHref && !expectedLocation);
   let location;
@@ -520,7 +520,7 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation }
     if (levelsOf(id)) {
       let observed;
       try {
-        ({ levels, observed } = await openLevels(deadline, location));
+        ({ levels, observed } = await openLevels(deadline, location, forRestore));
       } catch (error) {
         if (isVerificationFailure(error)) throw error;
         // An unreadable submenu leaves its levels unknown.
@@ -550,7 +550,7 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation }
     if (original || expectedLocation) await verifyDispatchAccount(false, location, deadline);
   } finally {
     const closeDeadline = deadline === undefined ? actionDeadline : Math.min(deadline + pickerDismissalGrace, restorationDeadline);
-    if (!googleSorry) dismissed = await closePicker(closeDeadline, expectedLocation);
+    if (!googleSorry) dismissed = await closePicker(closeDeadline, expectedLocation, forRestore);
   }
   if (!dismissed) return { location };
   const ids = new Set(listed.map(mode => mode.id));
@@ -583,7 +583,7 @@ async function clickPickerOption(option, target, { restoring, deadline, location
   const expected = { email: request.email, deadline: clickDeadline, location: expectedLocation, target, challenge: challengeSelector,
     mode: restoring?.mode ?? (target.level === undefined ? undefined : wanted.id),
     label: restoring ? undefined : wanted.label, level: restoring?.level?.selected };
-  const current = usingSnapshots ? await withinDeadline(() => snapshotPickerOption(target, expected, clickDeadline), clickDeadline) : await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
+  const current = usingSnapshots ? await withinDeadline(() => snapshotPickerOption(target, expected, clickDeadline, Boolean(restoring)), clickDeadline) : await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
     const page = node.ownerDocument;
     const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
     const state = { href: page.location.href, account: account?.getAttribute("aria-label"), clicked: false };
@@ -646,7 +646,8 @@ async function clickPickerOption(option, target, { restoring, deadline, location
 
 // Clicks a listed mode, which also closes the picker.
 async function chooseMode(id, { restoring, deadline, location } = {}) {
-  await openPicker(deadline, location);
+  const forRestore = Boolean(restoring);
+  await openPicker(deadline, location, forRestore);
   const option = tab.locator('[role="menuitemradio"][data-mode-id="' + id + '"]');
   try {
     if (await clickPickerOption(option, { mode: id }, { restoring, deadline, location })) {
@@ -654,24 +655,25 @@ async function chooseMode(id, { restoring, deadline, location } = {}) {
       return;
     }
   } catch (error) {
-    if (restoring && !isVerificationFailure(error)) await closePicker(deadline, location);
+    if (restoring && !isVerificationFailure(error)) await closePicker(deadline, location, forRestore);
     throw error;
   }
-  await closePicker(deadline, location);
+  await closePicker(deadline, location, forRestore);
 }
 
 // Clicks a thinking level of the checked mode and closes the picker when the
 // click leaves it open.
 async function chooseLevel(label, { restoring, deadline, location } = {}) {
-  await openPicker(deadline, location);
+  const forRestore = Boolean(restoring);
+  await openPicker(deadline, location, forRestore);
   let clicked;
   try {
-    const { items, levels } = await openLevels(deadline, location);
+    const { items, levels } = await openLevels(deadline, location, forRestore);
     const index = levels.findIndex(level => level.label === label);
     if (index < 0) throw new Error("web_model_mismatch");
     clicked = await clickPickerOption(items.nth(index), { level: label }, { restoring, deadline, location });
   } catch (error) {
-    if (!isVerificationFailure(error)) await closePicker(deadline, location);
+    if (!isVerificationFailure(error)) await closePicker(deadline, location, forRestore);
     throw error;
   }
   if (clicked) {
@@ -684,7 +686,7 @@ async function chooseLevel(label, { restoring, deadline, location } = {}) {
       // Some level choices leave the picker open.
     }
   }
-  await closePicker(deadline, location);
+  await closePicker(deadline, location, forRestore);
 }
 
 function listsMode(picker, wanted) {
@@ -823,7 +825,7 @@ async function restorePreferences() {
     // exact address for a continuation, before any send to the address where
     // the request changed the picker, and after a fresh chat sent to the
     // cleanup tab's bound root document.
-    const options = { expectedLocation: atRoot ? await openRootTab() : savedHref ?? restore?.location };
+    const options = { expectedLocation: atRoot ? await openRootTab() : savedHref ?? restore?.location, forRestore: true };
     const accountLocation = atRoot ? options.expectedLocation : savedHref;
     for (const pending of [restore, savedPreference]) {
       if (!pending?.mode && !pending?.level) continue;

@@ -8,14 +8,17 @@ const nonce = "gm-5a50f5b153b44e289929b7a3658ae881";
 const prompt = `Name the color.\n\nKeep  the spacing.\nRequest nonce: ${nonce}`;
 const previous = "The earlier answer.";
 const program = new Script(`(async () => {${readAsideProgram()}\n})()`);
-type Api = { prepare(verifiedHistory?: boolean): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(): Promise<void> };
+type Api = { prepare(verifiedHistory?: boolean): Promise<boolean>; submit(cooldown: boolean): Promise<boolean>; finish(): Promise<void>; cancel(): Promise<void> };
 
-async function open(browser: FixtureBrowser, options: { readonly saved?: boolean; readonly mode?: string; readonly prompt?: string } = {}) {
+async function open(browser: FixtureBrowser, options: {
+  readonly saved?: boolean; readonly mode?: string; readonly prompt?: string;
+  readonly webModel?: { readonly id: string; readonly label: string; readonly thinking?: string };
+} = {}) {
   const frames: string[] = [];
   const context: { gemination?: Api } & Record<string, unknown> = {
     URL, setTimeout, clearTimeout, request: {
       email: account, prompt: options.prompt ?? prompt, turnNonce: nonce, includeConversation: true, allowResend: true,
-      defaultModeId: options.mode, driverDeadline: Date.now() + 115_000,
+      defaultModeId: options.mode, webModel: options.webModel, driverDeadline: Date.now() + 115_000,
       continuation: options.saved ? { id: "saved", turns: 1, replyHash: createHash("sha256").update(previous).digest("hex") } : undefined,
     },
     console: { log: (line: string) => frames.push(line) }, googleAccounts: { list: () => [{ email: account, accountId: 1 }] },
@@ -153,4 +156,59 @@ test("protected named mode is changed and restored on a fresh checked root, not 
   expect(browser.opened.map(tab => tab.href)).toEqual([chatRoot + "/posted", chatRoot]);
   expect(browser.closed).toHaveLength(2);
   expect(frames).toContain('GEMINATION_RESTORED/1 {"mode":"' + automatic + '","level":null,"levelsRead":true}');
+});
+
+test.each(["the request owns its picker", "another sign-in is required"] as const)("protected cancellation after a mode and level override when %s", async state => {
+  const browser = new FixtureBrowser();
+  const thinking = { mode: otherMode, labels: ["Low", "High"], selected: "Low" };
+  browser.thinking = thinking;
+  const { api } = await open(browser, { webModel: { id: otherMode, label: "Other", thinking: "High" } });
+  expect(await api.prepare()).toBe(true);
+  expect([browser.selected, thinking.selected]).toEqual([otherMode, "High"]);
+  const signIn = state === "another sign-in is required";
+  if (signIn) browser.opened[0].document.body.insertAdjacentHTML("beforeend", '<input type="password">');
+
+  await Promise.all([api.cancel(), api.cancel()]);
+
+  expect([browser.selected, thinking.selected]).toEqual(signIn ? [otherMode, "High"] : [automatic, "Low"]);
+  expect(browser.choices).toEqual(signIn ? [otherMode] : [otherMode, automatic]);
+  expect(browser.sends).toEqual([]);
+  expect(browser.closed).toEqual(browser.opened);
+});
+
+test("protected cancellation at the history check restores the mode displaced by the saved chat", async () => {
+  const browser = new FixtureBrowser();
+  browser.savedMode = otherMode;
+  browser.previous = exchange("Previously asked", "<p>A different answer.</p>");
+  const { api, frames } = await open(browser, { saved: true });
+  expect(await api.prepare()).toBe(false);
+  expect(frames).toContain('GEMINATION_HISTORY/1 "A different answer."');
+  expect(browser.selected).toBe(otherMode);
+
+  await api.cancel(); // The host rejected the saved answer's digest.
+
+  expect(browser.choices).toEqual([automatic]);
+  expect(browser.fills).toEqual([]);
+  expect(browser.sends).toEqual([]);
+  expect(browser.closed).toEqual(browser.opened);
+});
+
+test("protected cancellation stops an ordinary picker selection already waiting on its ref", async () => {
+  const browser = new FixtureBrowser();
+  const { api } = await open(browser, { mode: otherMode });
+  let cleanup: Promise<void> | undefined;
+  browser.afterSnapshot = roots => {
+    if (roots.length === 1 && roots[0].getAttribute("data-mode-id") === otherMode) {
+      browser.afterSnapshot = undefined;
+      cleanup = api.cancel();
+    }
+  };
+
+  await expect(api.prepare()).rejects.toThrow("browser_cancelled");
+  expect(cleanup).toBeDefined();
+  await cleanup;
+
+  expect(browser.choices).toEqual([]);
+  expect(browser.fills).toEqual([]);
+  expect(browser.sends).toEqual([]);
 });

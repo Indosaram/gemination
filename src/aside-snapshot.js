@@ -74,7 +74,9 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
   snapshotRequire(await ref.isVisible());
   if (validate) await validate(ref);
   snapshotRequire(snapshotAddress(chat, expected) === before.href && await located.count() === count);
-  if (cancelled || snapshotUnsafe) throw new Error(cancelled ? "browser_cancelled" : "aside_scripts_blocked");
+  // Only picker input issued by restoration can outlive cancellation. An
+  // ordinary action already waiting on a ref must not gain that permission.
+  active(target.forRestore);
   const timeout = remainingTime(deadline);
   try {
     if (action === "fill") await ref.fill(request.prompt, { timeout });

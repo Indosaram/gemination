@@ -59,6 +59,8 @@ export class FixtureBrowser {
   readonly choices: string[] = [];
   denials = 0;
   selected = automatic;
+  savedMode?: string;
+  thinking?: { readonly mode: string; readonly labels: readonly string[]; selected: string };
   previous = "";
   body = "<p>Done.</p>";
   lostClick = false;
@@ -66,7 +68,9 @@ export class FixtureBrowser {
   nextHref = chatRoot + "/posted";
   afterFill?: (tab: SnapshotChat) => void;
   afterClick?: (tab: SnapshotChat) => void;
+  afterSnapshot?: (roots: readonly Element[]) => void;
   open(url: string): SnapshotChat {
+    if (url !== chatRoot && this.savedMode) this.selected = this.savedMode;
     const tab = new SnapshotChat(url, this);
     this.opened.push(tab);
     return tab;
@@ -102,15 +106,18 @@ export class SnapshotChat {
   }
   getByRole(role: string): Locator { return this.locator(role === "textbox" ? '[role="textbox"]' : 'button[aria-label="Stop"]'); }
   snapshot(options: { readonly selector?: string }): { tree: string; diff: string } {
-    const nodes = options.selector ? this.locator(options.selector).elements() : [];
+    const roots = options.selector ? this.locator(options.selector).elements() : [];
+    const nodes = roots.flatMap(root => [root, ...root.querySelectorAll('[role="menuitemradio"]')]);
     const lines = [`- title: "Fixture chat" [url=${this.href}]`];
     this.refs.clear();
     for (const node of nodes) {
       const role = node.getAttribute("role") ?? node.localName;
       const ref = "e" + (this.refs.size + 1);
       this.refs.set(ref, node);
-      lines.push(`- ${role} "${node.getAttribute("aria-label") ?? role}" [ref=${ref}]`);
+      const indent = roots.includes(node) ? "" : "  ";
+      lines.push(`${indent}- ${role} "${node.getAttribute("aria-label") ?? role}" [ref=${ref}]`);
     }
+    this.browser.afterSnapshot?.(roots);
     return { tree: lines.join("\n"), diff: "" };
   }
   waitForURL(): void {
@@ -122,6 +129,7 @@ export class SnapshotChat {
     const menu = this.document.querySelector(".cdk-overlay-pane");
     const main = this.document.querySelector("main");
     if (!main || !menu) throw new Error("invalid fixture");
+    const thinking = this.browser.thinking;
     if (action === "fill" && node.matches('[role="textbox"]')) {
       this.draft = value;
       this.browser.fills.push(value);
@@ -131,6 +139,17 @@ export class SnapshotChat {
     } else if (action === "Escape") menu.replaceChildren();
     else if (node.getAttribute("data-test-id") === "bard-mode-menu-button") {
       menu.innerHTML = [[automatic, "Auto"], [otherMode, "Other"]].map(([id, label]) => `<button role="menuitemradio" data-mode-id="${id}" aria-checked="${id === this.browser.selected}"><span class="label-container"><span class="label">${label}</span></span></button>`).join("");
+      if (thinking?.mode === this.browser.selected) {
+        menu.insertAdjacentHTML("beforeend", '<button role="menuitem" value="thinking_level" aria-controls="fixture-levels">Thinking level</button><div id="fixture-levels"></div>');
+      }
+    } else if (thinking && node.getAttribute("value") === "thinking_level") {
+      this.locator("#fixture-levels").one().innerHTML = thinking.labels.map(label =>
+        `<button role="menuitemradio" aria-checked="${label === thinking.selected}"><span class="label-container"><span class="label">${escapeText(label)}</span></span></button>`).join("");
+    } else if (thinking && node.parentElement?.id === "fixture-levels") {
+      const label = node.querySelector(".label-container > .label")?.textContent;
+      if (!label) throw new Error("missing fixture thinking level");
+      thinking.selected = label;
+      menu.replaceChildren();
     } else if (node.hasAttribute("data-mode-id")) {
       const choice = node.getAttribute("data-mode-id");
       if (!choice) throw new Error("missing fixture mode");

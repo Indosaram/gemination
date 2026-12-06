@@ -31,7 +31,7 @@ async function snapshotLevels(menu, deadline) {
   return { ...identity, mode, levels };
 }
 
-async function snapshotPickerOption(target, expected, deadline) {
+async function snapshotPickerOption(target, expected, deadline, forRestore) {
   const identity = await snapshotIdentity(tab, deadline, expected.location);
   const checked = await snapshotMode(tab.locator(checkedMode), false, deadline);
   snapshotRequire(/^[a-f0-9]{16}$/.test(checked.id ?? ""));
@@ -54,7 +54,7 @@ async function snapshotPickerOption(target, expected, deadline) {
     actionTarget = { scope, menu, selector: scope + ' [role="menuitemradio"]', index: levels.findIndex(level => level.label === target.level), role: "menuitemradio" };
   }
   const clicked = original !== (target.level ?? target.mode);
-  if (clicked) await snapshotAction(tab, actionTarget, "click", expected.location, deadline, async ref => {
+  if (clicked) await snapshotAction(tab, { ...actionTarget, forRestore }, "click", expected.location, deadline, async ref => {
     const choice = await snapshotMode(ref, false, deadline);
     const current = await snapshotMode(tab.locator(checkedMode), false, deadline);
     snapshotRequire(current.id === checked.id && current.label === checked.label);
