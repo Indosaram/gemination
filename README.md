@@ -288,6 +288,8 @@ CLI가 환경 변수보다 우선합니다. 이름 있는 Gemination 프로필�
 
 **헤드리스는 Google이 허용할 때만 동작합니다.** 창에서 로그인한 뒤 `bun run provider serve --headless`로 시도할 수 있습니다. `/sorry/`·CAPTCHA는 `429 google_sorry_cooldown`으로 중단합니다. 로그인·추가 인증 화면은 `403 browser_login_required`로 중단합니다. 재시도하지 말고, 쿨다운 중에는 기다린 뒤 전용 창에서 상태를 확인하세요. UA 위장, 보안 문자 풀이, 다른 계정 전환, 창 방식으로의 자동 재전송은 없습니다. 창에서 정상 동작해도 헤드리스 로그인이 보장되지는 않습니다.
 
+**ego lite를 준비할 때:** [공식 다운로드](https://github.com/citrolabs/ego-lite#quick-start)에서 macOS용 앱이나 Windows용 설치 파일을 선택하세요. Linux용 앱은 아직 없습니다. `ego-browser` 스킬만 설치해도 브라우저가 생기지는 않습니다. 처음 앱을 열 때 Chrome 데이터 가져오기는 **건너뛰세요**. 위 표는 현재 Gemination에서 선택할 수 있는 제품 목록입니다. ego lite의 전용 프로필 연결이 검증되기 전에는 다른 브라우저 이름으로 대체하지 마세요.
+
 ### Aside에서 로그인한 Gemini Web 계정 사용
 
 Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.
