@@ -1,0 +1,177 @@
+// Read only the visible answer in a verified exchange. Layout text by itself
+// is not Markdown: in particular an indented, quoted, or prose fence must not
+// become an executable top-level tool call. Unsupported structures are errors.
+async function snapshotReply(response, deadline) {
+  const blocks = response.locator("message-content > .markdown");
+  const count = await blocks.count();
+  // Never promote a quoted or nested Markdown root to a second, top-level
+  // answer. Interactive forms and embedded frames aren't answer source.
+  snapshotRequire(count > 0 && await response.locator("message-content .markdown").count() === count &&
+    await response.locator("message-content message-content, blockquote message-content, li message-content").count() === 0 &&
+    await blocks.locator("input,textarea,select,iframe,[contenteditable]").count() === 0);
+  const own = String.fromCharCode(1);
+  const prefix = (s, first, rest = first) => s.split("\n").map((line, i) => (i ? rest : first) + line).join("\n");
+  const words = s => s.replace(/\s+/g, "").trim();
+  const options = () => ({ timeout: remainingTime(deadline) });
+  const text = async loc => {
+    snapshotRequire(await loc.isVisible());
+    const value = await loc.innerText(options());
+    snapshotRequire(typeof value === "string" && !value.includes(own) && !/\[(?:redacted|filled from Aside Vault)\]/i.test(value));
+    return value;
+  };
+  // Like the ordinary renderer, a paragraph or heading shows inline code in
+  // backticks, a link as [text](href), text styles and Gemini's link wrappers
+  // by their content, and an aria-hidden icon as nothing. The element's own
+  // serialized markup places them; it must reproduce the element's
+  // textContent exactly and hold all of its displayed text, so no hidden text
+  // is read. Any other element, attribute state or entity is refused.
+  const entities = { amp: "&", lt: "<", gt: ">", quot: "\"", nbsp: "\u00a0" };
+  const wrappers = /^(?:b|strong|i|em|u|s|sub|sup|span|response-element|link-block)$/;
+  async function inline(node, shown) {
+    const html = await node.innerHTML(options());
+    const decode = (value, names) => value.replace(/&(?:([a-z]+);)?/g, (_, name) => {
+      snapshotRequire(names.includes(name));
+      return entities[name];
+    });
+    const token = /<!--[\s\S]*?-->|<\/([a-z][a-z0-9-]*)>|<([a-z][a-z0-9-]*)((?: [^\s"'>\/=]+="[^"]*")*)>|([^<]+)/y;
+    const open = [{ markdown: "" }];
+    let all = "";
+    while (token.lastIndex < html.length) {
+      const match = token.exec(html);
+      snapshotRequire(match !== null);
+      const [, end, start, attributes, value] = match;
+      const top = open[open.length - 1];
+      if (value !== undefined) {
+        const decoded = decode(value, ["amp", "lt", "gt", "nbsp"]);
+        all += decoded;
+        top.markdown += decoded.replaceAll(own, "");
+      } else if (start !== undefined) {
+        const attrs = new Map(Array.from(attributes.matchAll(/ ([^\s"'>\/=]+)="([^"]*)"/g),
+          ([, name, raw]) => [name, decode(raw, ["amp", "quot", "lt", "gt", "nbsp"])]));
+        const icon = start === "mat-icon";
+        snapshotRequire(!top.icon && icon === (attrs.get("aria-hidden") === "true") &&
+          !["hidden", "inert", "contenteditable"].some(name => attrs.has(name)));
+        if (start === "br") {
+          top.markdown += "\n";
+          continue;
+        }
+        snapshotRequire(icon || start === "code" || (start === "a" && attrs.has("href")) || wrappers.test(start));
+        open.push({ tag: start, href: attrs.get("href"), icon, markdown: "" });
+      } else if (end !== undefined) {
+        const element = open.pop();
+        snapshotRequire(open.length > 0 && element.tag === end);
+        if (element.icon) continue;
+        open[open.length - 1].markdown += element.tag === "code" ? "`" + element.markdown + "`"
+          : element.tag === "a" ? "[" + element.markdown + "](" + element.href.replaceAll(own, "") + ")"
+          : element.markdown;
+      }
+    }
+    snapshotRequire(open.length === 1 && all === await node.textContent(options()) && words(all) === words(shown));
+    return open[0].markdown;
+  }
+
+  async function fence(wrapper, isPre) {
+    const pre = isPre ? wrapper : wrapper.locator("pre");
+    snapshotRequire(await wrapper.locator("blockquote,li,ul,ol,table").count() === 0);
+    snapshotRequire(await pre.count() === 1 && await pre.isVisible());
+    const code = pre.locator(":scope > code");
+    const body = await code.count() === 0 ? pre : code;
+    snapshotRequire(await body.count() === 1 && await body.isVisible());
+    // A displayed preformatted code leaf may contain syntax-highlighting
+    // spans. Never read inputs, hidden descendants or arbitrary page markup.
+    // CSS has no visibility selector; Aside's visible filter tests the spans.
+    snapshotRequire(await body.locator(':not(span), [hidden], [inert], [aria-hidden="true"], [contenteditable]').count() === 0 &&
+      await body.locator("span").filter({ visible: false }).count() === 0);
+    const value = await text(body);
+    snapshotRequire(value === await body.textContent(options()));
+    let language = "";
+    for (const node of [body, pre, wrapper]) {
+      const label = await node.getAttribute("data-language", options());
+      const classes = (await node.getAttribute("class", options()) ?? "").split(/\s+/);
+      language = [label, ...classes.filter(c => c.startsWith("language-")).map(c => c.slice(9))].find(s => s && /^[\w+#.-]{1,40}$/.test(s)) ?? "";
+      if (language) break;
+    }
+    const marker = "`".repeat([...value.matchAll(/`+/g)].reduce((n, m) => Math.max(n, m[0].length + 1), 3));
+    // The line before the closing fence is structural. Preserve the code's
+    // original newlines (including a trailing blank line) inside it.
+    return "\n\n" + prefix(marker + language + "\n" + value + "\n" + marker, own) + "\n\n";
+  }
+
+  async function children(parent, depth) {
+    snapshotRequire(depth < 16);
+    const visibleText = await text(parent);
+    const total = await parent.locator(":scope > *").count();
+    if (!total) return visibleText;
+    const rendered = [], accounted = [];
+    for (let i = 1; i <= total; i++) {
+      const base = ":scope > :nth-child(" + i + ")";
+      const child = parent.locator(base);
+      const is = async tags => (await parent.locator(base + ":is(" + tags + ")").count()) === 1;
+      const shown = await text(child);
+      accounted.push(shown);
+      if (await is("pre,code-block")) {
+        rendered.push(await fence(child, await is("pre")));
+      } else if (await is("div,section,response-element,blockquote,li,ol,ul")) {
+        const content = await children(child, depth + 1);
+        if (await is("blockquote")) rendered.push("\n\n" + prefix(content.trim(), "> ") + "\n\n");
+        else if (await is("li")) rendered.push("\n" + prefix(content.trim(), "- ", "    "));
+        else if (await is("response-element")) rendered.push(content);
+        else rendered.push("\n\n" + content.trim() + "\n\n");
+      } else if (await is("p,h1,h2,h3,h4,h5,h6")) {
+        rendered.push("\n\n" + (await inline(child, shown)).trim() + "\n\n");
+      } else if (await is("br")) rendered.push("\n");
+      else snapshotRequire(false);
+    }
+    // Don't lose bare text interleaved with elements, or silently accept an
+    // answer that changed as its blocks were being read.
+    snapshotRequire(words(accounted.join("")) === words(visibleText) && await text(parent) === visibleText);
+    return rendered.join("");
+  }
+  const result = [];
+  for (let i = 0; i < count; i++) {
+    const markdown = (await children(blocks.nth(i), 0)).trim().split("\n")
+      .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(`{3}|~{3})/, "$1\\$2"))
+      .join("\n").replaceAll(own, "");
+    if (markdown) result.push(markdown);
+  }
+  snapshotRequire(result.length > 0 && await blocks.count() === count);
+  return result.join("\n\n");
+}
+
+// Quill and Gemini display one paragraph per line. Compare actual lines, not
+// whitespace-collapsed text. In particular a preview is not a full question,
+// but a folded question whose lines are all in the document is complete.
+// Gemini opens a submitted question with a screen-reader label, which the
+// label selector matches. One such label is allowed, as the first element.
+// The whole text must then start with its text, which is not part of the
+// question. Any other element or text still fails the match.
+async function snapshotTextMatches(content, lineSelector, expected, deadline, label) {
+  if (await content.count() !== 1 || !await content.isVisible()) return false;
+  const lines = expected.replace(/\r\n/g, "\n").split("\n");
+  const rows = content.locator(lineSelector);
+  const n = await rows.count();
+  if (!n) return (await content.innerText({ timeout: remainingTime(deadline) })) === lines.join("\n");
+  if (n !== lines.length) return false;
+  const labels = label ? await content.locator(":scope > " + label).count() : 0;
+  if (labels > 1 || (labels && await content.locator(":scope > " + label + ":first-child").count() !== 1)) return false;
+  if (await content.locator(":scope > *").count() !== n + labels) return false;
+  const withoutBreaks = async loc => (await loc.innerText({ timeout: remainingTime(deadline) })).replace(/\r\n/g, "\n").replaceAll("\n", "");
+  const prefix = labels ? await withoutBreaks(content.locator(":scope > " + label)) : "";
+  const whole = await withoutBreaks(content);
+  // Paragraph layout can insert extra line separators, but not text. The
+  // row-by-row checks below verify the original locations of its line breaks.
+  // Layout may drop the spaces around the label's text.
+  if (whole !== prefix + lines.join("") && whole !== prefix.trim() + lines.join("")) return false;
+  // Read in small groups so long prompts don't start thousands of operations
+  // at once. Every row must represent a visible, complete line of this text.
+  for (let start = 0; start < n; start += 16) {
+    const equal = await Promise.all(lines.slice(start, start + 16).map(async (expectedLine, index) => {
+      const row = rows.nth(start + index);
+      if (!await row.isVisible()) return false;
+      const shown = await row.innerText({ timeout: remainingTime(deadline) });
+      return shown === expectedLine || (!expectedLine && shown === "\n" && await row.locator(":scope > br:only-child").count() === 1);
+    }));
+    if (equal.includes(false)) return false;
+  }
+  return await rows.count() === n;
+}

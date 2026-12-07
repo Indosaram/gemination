@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
+)
+
+type completionMessage struct {
+	Role      string
+	Content   string
+	ToolCalls []app.ToolCall
+}
+
+func writeCompletion(w http.ResponseWriter, stream bool, model string, message completionMessage) {
+	id, created := app.NewCompletionID(), time.Now().Unix()
+	finishReason := "stop"
+	if len(message.ToolCalls) > 0 {
+		finishReason = "tool_calls"
+	}
+	if stream {
+		sse := app.NewSSEWriter(w, id, created, model)
+		sse.SendContent(message.Content)
+		if len(message.ToolCalls) > 0 {
+			sse.SendToolCalls(message.ToolCalls)
+		}
+		sse.Finish(finishReason, nil)
+		return
+	}
+	responseMessage := map[string]any{"role": message.Role, "content": nil}
+	if message.Content != "" {
+		responseMessage["content"] = message.Content
+	}
+	if len(message.ToolCalls) > 0 {
+		responseMessage["tool_calls"] = message.ToolCalls
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "object": "chat.completion", "created": created, "model": model,
+		"choices": []map[string]any{{"index": 0, "message": responseMessage, "finish_reason": finishReason}},
+	})
+}
+
+type apiError struct {
+	status  int
+	kind    string
+	code    string
+	message string
+}
+
+func invalidRequest(message string) *apiError {
+	return &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_request", message}
+}
+
+var modelNotFound = &apiError{http.StatusNotFound, "invalid_request_error", "model_not_found", "The requested model is unavailable."}
+var browserBusy = &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."}
+var promptTooLong = &apiError{http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "Formatted prompt exceeds the 96 KiB byte limit."}
+
+func browserError(err error) *apiError {
+	switch {
+	case errors.Is(err, errDriverBusy):
+		return browserBusy
+	case errors.Is(err, errDriverConversationMismatch):
+		return &apiError{http.StatusConflict, "upstream_error", "conversation_mismatch", "The browser could not verify the previous conversation turn."}
+	case errors.Is(err, errDriverScriptsBlocked):
+		return &apiError{http.StatusBadGateway, "upstream_error", "aside_scripts_blocked", "Aside blocked page scripts. The browser could not verify this turn; do not automatically resend the request."}
+	case errors.Is(err, errDriverModelMismatch):
+		return &apiError{http.StatusUnprocessableEntity, "upstream_error", "web_model_mismatch", "The selected Gemini web model does not match the requested model."}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &apiError{http.StatusGatewayTimeout, "upstream_error", "browser_timeout", "The browser request timed out."}
+	case errors.Is(err, context.Canceled):
+		return &apiError{http.StatusServiceUnavailable, "upstream_error", "browser_canceled", "The browser request was canceled."}
+	default:
+		return &apiError{http.StatusBadGateway, "upstream_error", "browser_failed", "The browser driver did not return a valid reply."}
+	}
+}
+
+func writeAPIError(w http.ResponseWriter, problem *apiError) {
+	writeJSON(w, problem.status, map[string]any{"error": map[string]string{
+		"type": problem.kind, "code": problem.code, "message": problem.message,
+	}})
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		slog.Debug("HTTP response write failed")
+	}
+}

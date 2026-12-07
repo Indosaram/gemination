@@ -32,6 +32,7 @@ const (
 	// not check the requested web mode and sent nothing.
 	driverModelMismatchExit        = 65
 	driverConversationMismatchExit = 66
+	driverScriptsBlockedExit       = 67
 )
 
 var inheritedDriverEnv = [...]string{
@@ -101,6 +102,7 @@ var (
 	errDriverSorry                = errors.New("google showed its unusual-traffic page")
 	errDriverModelMismatch        = errors.New("the browser could not check the requested web model")
 	errDriverConversationMismatch = errors.New("the saved browser conversation changed")
+	errDriverScriptsBlocked       = errors.New("Aside blocked page scripts")
 	errDriverBusy                 = errors.New("the account is processing another request")
 )
 
@@ -166,6 +168,7 @@ type driverReply struct {
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
 	Prompt              string               `json:"prompt"`
+	TurnNonce           string               `json:"turnNonce,omitempty"`
 	AllowResend         bool                 `json:"allowResend"`
 	MinSendIntervalMS   int64                `json:"minSendIntervalMs"`
 	CooldownPath        string               `json:"cooldownPath"`
@@ -225,6 +228,8 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		return driverReply{}, errDriverModelMismatch
 	case errors.As(err, &exit) && exit.ExitCode() == driverConversationMismatchExit:
 		return driverReply{}, errDriverConversationMismatch
+	case errors.As(err, &exit) && exit.ExitCode() == driverScriptsBlockedExit:
+		return driverReply{}, errDriverScriptsBlocked
 	case err != nil:
 		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
 	case writeErr != nil:

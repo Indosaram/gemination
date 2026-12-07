@@ -95,7 +95,9 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if problem != nil {
 		return submission{}, problem
 	}
-	tools.nonce = app.NewToolNonce()
+	if len(tools.allowed) != 0 {
+		tools.nonce = app.NewToolNonce()
+	}
 	results := orderToolResults(history, messages)
 	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce)
 	if strings.TrimSpace(prompt) == "" {
