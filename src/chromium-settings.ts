@@ -161,24 +161,26 @@ export function dedicatedProfileCheck(): (path: string) => boolean {
 
 const otherOwner = "The dedicated browser profile directory or a parent folder belongs to another user. Choose a new directory you own.";
 const unverifiedOwner = "Could not verify the owner and permissions of the dedicated browser profile directory.";
-const openToOthers = `Other users can open the dedicated browser profile. ${process.platform === "win32" ? "Remove other accounts from its permissions"
-  : process.platform === "darwin" ? "Make it private to you again (chmod 700, and chmod -N to remove its access list)" : "Make it private to you again (chmod 700)"} before using it.`;
+const openToOthers = "Other users can open the dedicated browser profile, so they may have changed it. Use a new directory and log in there once.";
+const linkInside = "The dedicated browser profile holds a link to another location. Use a new directory and log in there once.";
 const cannotKeepPrivate = "The dedicated browser profile directory must stay private to you. Choose a volume that keeps file permissions.";
 const attachRefusal = "Refusing to attach to an existing browser profile. Use a new directory and log in there once.";
 // check: an existing profile, or the parents of a missing one; claim: an
-// existing empty profile; create: a new profile, made private as it is created.
+// existing empty profile (on Windows only the legacy one); create: a new
+// profile, made private as it is created.
 type ProfileAccess = "check" | "claim" | "create";
 // Windows: the profile and each existing parent belong to the user,
 // Administrators (what an elevated process creates), SYSTEM or TrustedInstaller,
 // and each entry in the profile, the marker included, to the user,
-// Administrators or SYSTEM. A claim replaces the profile's access list with full
-// control for the user, Administrators and SYSTEM, as Windows protects a user
-// profile folder; a new profile is created with that list, so no other account
-// can open it in between. Exit 3: another owner; 4: another account can open
-// it; 5: the profile to create exists, or the one to claim is missing. CREATOR
-// OWNER and OWNER RIGHTS stand for the trusted owner; app container SIDs
-// (S-1-15-) for the user's sandboxed processes. Encoded, so no command-line
-// quoting reaches it.
+// Administrators or SYSTEM; no entry is a link, whose owner Windows would read
+// at its target. A claim replaces the profile's access list with full control
+// for the user, Administrators and SYSTEM, as Windows protects a user profile
+// folder; a new profile is created with that list, so no other account can
+// open it in between. Exit 3: another owner; 4: another account can open it;
+// 5: the profile to create exists, or the one to claim is missing; 7: a link.
+// CREATOR OWNER and OWNER RIGHTS stand for the trusted owner; app container
+// SIDs (S-1-15-) for the user's sandboxed processes. Encoded, so no
+// command-line quoting reaches it.
 const windowsPrivacyCheck = Buffer.from(`$ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.SecurityIdentifier]
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -201,6 +203,7 @@ if ($access -ne 'check') {
   if ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
 }
 foreach ($entry in $dir.GetFileSystemInfos()) {
+  if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 7 }
   if ($owners[0..2] -notcontains $entry.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
 }
 $allowed = $owners + @('S-1-3-0', 'S-1-3-4')
@@ -239,6 +242,7 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
     if (exitCode === 3) throw new ProviderError(otherOwner);
     if (exitCode === 4) throw new ProviderError(access === "check" ? openToOthers : cannotKeepPrivate);
     if (exitCode === 5 && access === "create") throw new ProviderError(attachRefusal);
+    if (exitCode === 7) throw new ProviderError(linkInside);
     if (exitCode !== 0) throw new ProviderError(unverifiedOwner);
     return;
   }
@@ -319,7 +323,10 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   }
   if (access.requireOwned) throw new ProviderError("Open a new ego lite profile with 'provider login --browser ego-lite' before starting the gateway.");
   const legacy = access.legacyLoginDir && dir === join(canonical(resolve(access.legacyLoginDir)), "browser-profile");
-  if (existing && readdirSync(dir).length && !legacy) throw new ProviderError(attachRefusal);
+  // Windows checks access when a handle opens, so a folder that others could
+  // open before the claim may still hold their handles. Only a folder
+  // Gemination creates is private from the start.
+  if (existing && (readdirSync(dir).length || process.platform === "win32") && !legacy) throw new ProviderError(attachRefusal);
   if (!existing) {
     // POSIX creates nothing under another user's folder. On Windows the
     // creation checks the parents in the same PowerShell run.
@@ -331,8 +338,9 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // Another user may have written into the directory before it became private.
   if (readdirSync(dir).length && !legacy) throw new ProviderError(attachRefusal);
   writeFileSync(file, proof, { flag: "wx", mode: 0o600 });
-  // A Windows handle that another account opened before the claim outlives
-  // it: check the owners of what the profile holds now, the marker included.
+  // A Windows handle that another account opened before a legacy claim
+  // outlives it: check the owners of what the profile holds now, the marker
+  // included.
   if (process.platform === "win32") keepPrivate(dir, "check");
   return dir;
 }

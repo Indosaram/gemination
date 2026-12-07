@@ -1342,6 +1342,43 @@ console.log("written");`;
     }
   }, 30_000);
 
+  test("git_inspect leaves out a committed browser profile once its folder is moved away, staged or not", async () => {
+    const workspace = realpathSync(workspaceDir);
+    const repo = join(workspace, "repo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    // An ignored marker leaves Chromium's own files as the only trace in HEAD.
+    writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
+    const profile = dedicatedDirectory(join(repo, "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    writeFileSync(join(profile, "Local State"), "fixture-session-state\n");
+    writeFileSync(join(profile, "Default", "Preferences"), "fixture-session-preferences\n");
+    const notes = join(repo, "notes.txt");
+    writeFileSync(notes, "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture with a committed profile");
+    renameSync(profile, join(workspace, "moved profile"));
+    writeFileSync(notes, "public after\n");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      const inspect = async (action: string, staged = false) => parseToolJson(await client.callTool({
+        name: "git_inspect", arguments: { action, staged, path: repo },
+      }));
+      const shown = (result: Record<string, unknown>) => ({
+        exitCode: result.exitCode,
+        public: String(result.stdout).includes("notes.txt"),
+        profile: /chosen profile|fixture-session/.test(String(result.stdout)),
+      });
+      const unstaged = [shown(await inspect("status")), shown(await inspect("diff"))];
+      runFixtureGit(repo, "add", "-A");
+      const staged = [shown(await inspect("status")), shown(await inspect("diff", true))];
+      expect([...unstaged, ...staged]).toEqual(Array(4).fill({ exitCode: 0, public: true, profile: false }));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
   test("prevents rg flag injection, preserves $-replacements in edit_file, and blocks .git/config edits when --no-shell", async () => {
     const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
     try {

@@ -205,14 +205,17 @@ test("a Chromium gateway refuses an existing unowned profile without changing it
   expect(readdirSync(profileDir)).toEqual(["Local State"]);
 });
 
-test("a Chromium gateway makes an empty dedicated directory private and refuses it once other users can open it again", () => {
+test("a Chromium gateway keeps a new or empty dedicated directory private and refuses it once other users can open it again", () => {
   const profile = join(root, "shared");
-  mkdirSync(profile);
   const openToOthers = () => {
     if (process.platform !== "win32") return chmodSync(profile, 0o755);
     expect(Bun.spawnSync(["icacls", profile, "/grant", "*S-1-5-32-545:(OI)(CI)RX"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
   };
-  openToOthers();
+  // macOS and Linux claim an existing empty folder; Windows uses only one it creates.
+  if (process.platform !== "win32") {
+    mkdirSync(profile);
+    openToOthers();
+  }
   const report = join(root, "gateway.txt");
   makeMockCli(cacheDamagedStockRelease(), browserFilename, `require('node:fs').writeFileSync(${JSON.stringify(report)}, process.env.GEMINATION_BROWSER_PROFILE_DIR);`);
   const serve = () => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
@@ -265,6 +268,27 @@ test.if(process.platform === "win32")("a Chromium gateway refuses a claimed prof
   expect({ exitCode: setOwner.exitCode, output: `${setOwner.stdout}${setOwner.stderr}` }).toMatchObject({ exitCode: 0 });
   const refused = serve();
   expect({ exitCode: refused.exitCode, otherOwner: refused.stderr.toString().includes("belongs to another user") }).toEqual({ exitCode: 1, otherOwner: true });
+}, 30_000);
+
+test.if(process.platform === "win32")("a Chromium gateway on Windows refuses an existing empty folder and a profile that holds a link", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const serve = (profile: string) => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  const existing = join(root, "existing");
+  const profile = join(root, "created");
+  const elsewhere = join(root, "elsewhere");
+  mkdirSync(existing);
+  mkdirSync(elsewhere);
+  const created = serve(profile).exitCode;
+  // A junction needs no privilege; Windows would report its target's owner.
+  const cmd = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+  const junction = Bun.spawnSync([cmd, "/d", "/c", "mklink", "/J", join(profile, "Default"), elsewhere], { stdout: "ignore", stderr: "ignore" }).exitCode;
+  const refusal = (result: ReturnType<typeof serve>) => ({ exitCode: result.exitCode, stderr: result.stderr.toString() });
+  expect({ created, junction, existing: refusal(serve(existing)), linked: refusal(serve(profile)) }).toMatchObject({
+    created: 0, junction: 0,
+    existing: { exitCode: 1, stderr: expect.stringContaining("existing browser profile") },
+    linked: { exitCode: 1, stderr: expect.stringContaining("holds a link") },
+  });
+  expect(readdirSync(existing)).toEqual([]);
 }, 30_000);
 
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
