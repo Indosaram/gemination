@@ -1,5 +1,6 @@
-import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { canonicalizePath } from "./canonical-path.ts";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
 import type { GeminationConfig } from "./types.ts";
@@ -72,7 +73,7 @@ function canonicalGitDirectory(cwd: string, path: string): string {
     throw new SecurityError("Git returned an ambiguous repository path");
   }
   try {
-    return realpathSync(resolve(cwd, path));
+    return canonicalizePath(resolve(cwd, path));
   } catch (err) {
     if (err instanceof Error) throw new SecurityError("A discovered Git repository path is unavailable");
     throw err;
@@ -131,7 +132,7 @@ export async function openApprovedGitRepository(
     const policy = { roots: options.config.roots, deniedPaths };
     try {
       for (const directory of directories) {
-        if (realpathSync(directory) !== directory || !statSync(directory).isDirectory()) {
+        if (canonicalizePath(directory) !== directory || !statSync(directory).isDirectory()) {
           throw new SecurityError("Git repository location changed during inspection");
         }
         assertApprovedPath(directory, policy);

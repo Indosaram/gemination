@@ -169,14 +169,38 @@ describe("resolveSafePath", () => {
 describe("canonicalizePath", () => {
   test("agrees with realpath for a symlinked mid-path component", () => {
     const linkPath = join(workspaceDir, "alias");
-    symlinkSync(join(workspaceDir, "sub"), linkPath);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(join(workspaceDir, "sub"), linkPath, linkType);
     const expected = join(realpathSync(workspaceDir), "sub", "hello.txt");
     expect(canonicalizePath(join(linkPath, "hello.txt"))).toBe(expected);
   });
 
-  test("canonicalizes the existing prefix and appends a missing tail lexically", () => {
-    const missing = join(workspaceDir, "no-such-dir", "file.txt");
-    expect(canonicalizePath(missing)).toBe(join(realpathSync(workspaceDir), "no-such-dir", "file.txt"));
+  test("throws by default on missing paths and canonicalizes existing prefix when allowMissing is true", () => {
+    const linkPath = join(workspaceDir, "alias");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(join(workspaceDir, "sub"), linkPath, linkType);
+    const missingViaLink = join(linkPath, "no-such-dir", "file.txt");
+    expect(() => canonicalizePath(missingViaLink)).toThrow();
+    expect(canonicalizePath(missingViaLink, { allowMissing: true })).toBe(
+      join(realpathSync(workspaceDir), "sub", "no-such-dir", "file.txt"),
+    );
+
+    if (process.platform === "darwin" && ignoresCase(tmpdir())) {
+      const missingCaseVariant = join(workspaceDir, "SUB", "no-such-dir", "file.txt");
+      expect(canonicalizePath(missingCaseVariant, { allowMissing: true })).toBe(
+        join(realpathSync(workspaceDir), "sub", "no-such-dir", "file.txt"),
+      );
+    }
+  });
+
+  test("throws SecurityError on symlink cycles even when allowMissing is true", () => {
+    if (process.platform === "win32") return;
+    const loopA = join(workspaceDir, "loop-a");
+    const loopB = join(workspaceDir, "loop-b");
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(() => canonicalizePath(loopA)).toThrow(SecurityError);
+    expect(() => canonicalizePath(join(loopA, "missing"), { allowMissing: true })).toThrow(SecurityError);
   });
 
   test("keeps a Windows drive root intact instead of probing a drive-relative path", () => {
@@ -184,7 +208,7 @@ describe("canonicalizePath", () => {
     const { root, segments } = splitAbsolutePath(winPath, win32);
     expect(root).toBe(`C:${win32.sep}`);
     expect(segments).toEqual(["Users", "indo", "Documents"]);
-    expect(win32.join(root, segments[0]!)).toBe(["C:", "Users"].join(win32.sep));
+    expect(win32.join(root, segments[0] ?? "")).toBe(["C:", "Users"].join(win32.sep));
   });
 
   test("reports the on-disk casing so a case-variant of an existing path still resolves", () => {
@@ -203,6 +227,7 @@ describe("canonicalizePath", () => {
     try {
       mkdirSync(join(root, "sub"));
       writeFileSync(join(root, "sub", "hello.txt"), "inside\n");
+      expect(() => canonicalizePath(join(root, "SUB"))).toThrow();
       writeFileSync(join(outsideDir, "hello.txt"), "outside\n");
       symlinkSync(outsideDir, join(root, "SUB"));
       expect(canonicalizePath(join(root, "sub", "hello.txt"))).toBe(
@@ -235,6 +260,12 @@ describe("canonicalizePath", () => {
           }),
         ).toThrow(SecurityError);
       }
+      expect(() =>
+        resolveSafePath(join(root, protectedNfc, "new-secret.txt"), [root], root, {
+          allowMissingLeaf: true,
+          configDir: protectedDir,
+        }),
+      ).toThrow(SecurityError);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

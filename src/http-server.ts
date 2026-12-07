@@ -46,7 +46,6 @@ import type { ProcessManager } from "./process-manager.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import {
   AuditLogger,
-  buildSanitizedChildEnv,
   canonicalizePath,
   getSensitiveDeniedPaths,
   isPathInside,

@@ -52,7 +52,7 @@ function findCargo(): string | null {
   const fromPath = Bun.which("cargo");
   if (fromPath) return fromPath;
   const cargoName = process.platform === "win32" ? "cargo.exe" : "cargo";
-  const userHome = process.env.HOME || process.env.USERPROFILE;
+  const userHome = process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
   const cargoHomes = [
     process.env.CARGO_HOME?.trim(),
     userHome ? join(userHome, ".cargo") : undefined,

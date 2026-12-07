@@ -27,7 +27,8 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -44,7 +45,7 @@ describe("rotationBinaryName and candidateCoreBinaries", () => {
       {
         GEMINATION_ROTATION_CORE: "C:\\override\\rotation-core.exe",
         CARGO_TARGET_DIR: targetDir,
-      } as NodeJS.ProcessEnv,
+      },
       "win32",
     );
     expect(winCandidates[0]).toBe("C:\\override\\rotation-core.exe");
@@ -54,7 +55,7 @@ describe("rotationBinaryName and candidateCoreBinaries", () => {
     expect(winCandidates[winCandidates.length - 1]?.endsWith(join("target", "release", "rotation-core.exe"))).toBe(true);
 
     const linuxCandidates = candidateCoreBinaries(
-      { CARGO_TARGET_DIR: targetDir } as NodeJS.ProcessEnv,
+      { CARGO_TARGET_DIR: targetDir },
       "linux",
     );
     expect(linuxCandidates[0]?.endsWith(join("bin", "rotation-core"))).toBe(true);

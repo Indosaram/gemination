@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { canonicalizePath } from "./canonical-path.ts";
 import type { GeminationConfig, TailscaleFunnelPort, TunnelMode } from "./types.ts";
 
 export const DEFAULT_PORT = 3847;
@@ -80,7 +81,7 @@ export function normalizeRoots(roots: readonly string[]): string[] {
     const expanded = resolve(expandTilde(input));
     let canonical = expanded;
     try {
-      canonical = realpathSync(expanded);
+      canonical = canonicalizePath(expanded);
     } catch {
       // Keep resolved path if directory doesn't exist yet; doctor/tools validate existence.
     }
