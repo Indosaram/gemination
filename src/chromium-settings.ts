@@ -171,9 +171,10 @@ const attachRefusal = "Refusing to attach to an existing browser profile. Use a 
 type ProfileAccess = "check" | "claim" | "create";
 // Windows: the profile and each existing parent belong to the user,
 // Administrators (what an elevated process creates), SYSTEM or TrustedInstaller,
-// and each entry in the profile, the marker included, to the user,
-// Administrators or SYSTEM; no entry is a link, whose owner Windows would read
-// at its target. A claim replaces the profile's access list with full control
+// and every entry in the profile at any depth, the marker included, to the
+// user, Administrators or SYSTEM; no entry is a link, whose owner Windows would
+// read at its target and which the walk never follows. A claim replaces the
+// profile's access list with full control
 // for the user, Administrators and SYSTEM, as Windows protects a user profile
 // folder; a new profile is created with that list, so no other account can
 // open it in between. Exit 3: another owner; 4: another account can open it;
@@ -202,9 +203,14 @@ if ($access -ne 'check') {
   # Creating a folder that another account made meanwhile changes nothing.
   if ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
 }
-foreach ($entry in $dir.GetFileSystemInfos()) {
-  if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 7 }
-  if ($owners[0..2] -notcontains $entry.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
+$pending = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
+$pending.Push($dir)
+while ($pending.Count -gt 0) {
+  foreach ($entry in $pending.Pop().GetFileSystemInfos()) {
+    if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 7 }
+    if ($owners[0..2] -notcontains $entry.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
+    if ($entry -is [System.IO.DirectoryInfo]) { $pending.Push($entry) }
+  }
 }
 $allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 foreach ($rule in $dir.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {

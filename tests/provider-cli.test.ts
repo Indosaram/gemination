@@ -258,35 +258,44 @@ test.if(process.platform === "darwin")("a Chromium gateway removes a macOS acces
   expect(existsSync(report)).toBe(false);
 }, 30_000);
 
-test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker another account owns", () => {
-  const profile = join(root, "claimed");
+test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker or nested file another account owns", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
-  const serve = () => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
-  expect(serve().exitCode).toBe(0);
-  // LOCAL SERVICE stands for another account that wrote the marker.
-  const setOwner = Bun.spawnSync(["icacls", join(profile, ".gemination-browser-v1"), "/setowner", "*S-1-5-19"], { stdout: "pipe", stderr: "pipe" });
-  expect({ exitCode: setOwner.exitCode, output: `${setOwner.stdout}${setOwner.stderr}` }).toMatchObject({ exitCode: 0 });
-  const refused = serve();
-  expect({ exitCode: refused.exitCode, otherOwner: refused.stderr.toString().includes("belongs to another user") }).toEqual({ exitCode: 1, otherOwner: true });
+  const serve = (profile: string) => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  const refusals = [".gemination-browser-v1", join("Default", "Network", "Cookies")].map((entry, index) => {
+    const profile = join(root, `claimed-${index}`);
+    expect(serve(profile).exitCode).toBe(0);
+    const path = join(profile, entry);
+    mkdirSync(dirname(path), { recursive: true });
+    if (!existsSync(path)) writeFileSync(path, "");
+    // LOCAL SERVICE stands for another account that wrote the entry.
+    const setOwner = Bun.spawnSync(["icacls", path, "/setowner", "*S-1-5-19"], { stdout: "pipe", stderr: "pipe" });
+    expect({ exitCode: setOwner.exitCode, output: `${setOwner.stdout}${setOwner.stderr}` }).toMatchObject({ exitCode: 0 });
+    const refused = serve(profile);
+    return { exitCode: refused.exitCode, otherOwner: refused.stderr.toString().includes("belongs to another user") };
+  });
+  expect(refusals).toEqual(Array(2).fill({ exitCode: 1, otherOwner: true }));
 }, 30_000);
 
-test.if(process.platform === "win32")("a Chromium gateway on Windows refuses an existing empty folder and a profile that holds a link", () => {
+test.if(process.platform === "win32")("a Chromium gateway on Windows refuses an existing empty folder and a profile that holds a link at any depth", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
   const serve = (profile: string) => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
   const existing = join(root, "existing");
-  const profile = join(root, "created");
   const elsewhere = join(root, "elsewhere");
   mkdirSync(existing);
   mkdirSync(elsewhere);
-  const created = serve(profile).exitCode;
   // A junction needs no privilege; Windows would report its target's owner.
   const cmd = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-  const junction = Bun.spawnSync([cmd, "/d", "/c", "mklink", "/J", join(profile, "Default"), elsewhere], { stdout: "ignore", stderr: "ignore" }).exitCode;
   const refusal = (result: ReturnType<typeof serve>) => ({ exitCode: result.exitCode, stderr: result.stderr.toString() });
-  expect({ created, junction, existing: refusal(serve(existing)), linked: refusal(serve(profile)) }).toMatchObject({
-    created: 0, junction: 0,
+  const linked = ["Default", join("Default", "Network")].map((link, index) => {
+    const profile = join(root, `created-${index}`);
+    const created = serve(profile).exitCode;
+    mkdirSync(dirname(join(profile, link)), { recursive: true });
+    const junction = Bun.spawnSync([cmd, "/d", "/c", "mklink", "/J", join(profile, link), elsewhere], { stdout: "ignore", stderr: "ignore" }).exitCode;
+    return { created, junction, ...refusal(serve(profile)) };
+  });
+  expect({ existing: refusal(serve(existing)), linked }).toMatchObject({
     existing: { exitCode: 1, stderr: expect.stringContaining("existing browser profile") },
-    linked: { exitCode: 1, stderr: expect.stringContaining("holds a link") },
+    linked: Array(2).fill({ created: 0, junction: 0, exitCode: 1, stderr: expect.stringContaining("holds a link") }),
   });
   expect(readdirSync(existing)).toEqual([]);
 }, 30_000);

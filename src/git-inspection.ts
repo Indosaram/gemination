@@ -13,6 +13,10 @@ const SAFE_GIT_ARGS = [
 ] as const;
 
 const DISCOVERY_LIMIT_BYTES = 512 * 1024;
+// The status listing that finds dedicated profiles must be complete to be
+// trusted, and it never reaches the caller. This limit only bounds memory; on
+// any real worktree the command's timeout ends the listing first.
+const PROFILE_LISTING_LIMIT_BYTES = 64 * 1024 * 1024;
 const CASE_INSENSITIVE_PATHS = process.platform === "win32" || process.platform === "darwin";
 // Keep the current ref, upstream, and subject while omitting other worktrees' paths.
 const BRANCH_FORMAT = "%(HEAD) %(refname:short) %(objectname:short) "
@@ -231,7 +235,7 @@ export async function openApprovedGitRepository(
   // `top` pathspecs take them.
   const dedicatedProfiles = async (exclusions: readonly string[], env: NodeJS.ProcessEnv): Promise<Set<string>> => {
     const listed = await run([...repoGit, "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--", ":/", ...exclusions],
-      cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+      cwd, env, options.timeoutMs, PROFILE_LISTING_LIMIT_BYTES);
     if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
       throw new SecurityError("Git could not list dedicated browser profiles");
     }
@@ -255,13 +259,14 @@ export async function openApprovedGitRepository(
   };
   // Profiles Git still holds although their folder left the worktree: a
   // marker, or the `Local State` file every Chromium user-data folder has, in
-  // the index or, once there is a commit, in HEAD.
+  // the index or, once there is a commit, in HEAD. Git runs in the requested
+  // folder, so names come from the worktree root, as `top` pathspecs take them.
   const committedProfiles = async (env: NodeJS.ProcessEnv): Promise<string[]> => {
     const head = await run([...repoGit, "rev-parse", "--verify", "-q", "HEAD"], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
     if (head.timedOut || head.stdoutTruncated || (head.exitCode !== 0 && head.exitCode !== 1)) {
       throw new SecurityError("Git could not list dedicated browser profiles");
     }
-    const listed = await run([...repoGit, "ls-files", "-z", "--cached", ...(head.exitCode === 0 ? ["--with-tree=HEAD"] : []), "--",
+    const listed = await run([...repoGit, "ls-files", "-z", "--full-name", "--cached", ...(head.exitCode === 0 ? ["--with-tree=HEAD"] : []), "--",
       `:(top,glob,icase)**/${profileMarker}`, ":(top,glob,icase)**/Local State"], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
     if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
       throw new SecurityError("Git could not list dedicated browser profiles");

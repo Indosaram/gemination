@@ -1379,6 +1379,68 @@ console.log("written");`;
     }
   }, 30_000);
 
+  test("git_inspect from a subfolder leaves out a committed profile that moved away and still inspects a sibling folder", async () => {
+    const workspace = realpathSync(workspaceDir);
+    const repo = join(workspace, "repo");
+    for (const folder of ["sub", "sibling"]) mkdirSync(join(repo, folder), { recursive: true });
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
+    const profile = dedicatedDirectory(join(repo, "sub", "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    writeFileSync(join(profile, "Local State"), "fixture-session-state\n");
+    writeFileSync(join(profile, "Default", "Preferences"), "fixture-session-preferences\n");
+    for (const folder of ["sub", "sibling"]) writeFileSync(join(repo, folder, "notes.txt"), "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture with a profile committed in a subfolder");
+    renameSync(profile, join(workspace, "moved profile"));
+    for (const folder of ["sub", "sibling"]) writeFileSync(join(repo, folder, "notes.txt"), "public after\n");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      // Git runs in the requested folder, which here is not the worktree root.
+      const shown = async (folder: string, action: string) => {
+        const result = parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action, path: join(repo, folder) } }));
+        return {
+          exitCode: result.exitCode,
+          public: String(result.stdout).includes("notes.txt"),
+          profile: /chosen profile|fixture-session/.test(String(result.stdout)),
+        };
+      };
+      const views = [];
+      for (const folder of ["sub", "sibling"]) for (const action of ["status", "diff"]) views.push(await shown(folder, action));
+      expect(views).toEqual(Array(4).fill({ exitCode: 0, public: true, profile: false }));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test("git_inspect keeps status and diff when a worktree reports more paths than half a mebibyte of status entries", async () => {
+    const repo = join(realpathSync(workspaceDir), "repo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    const notes = join(repo, "notes.txt");
+    writeFileSync(notes, "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture");
+    writeFileSync(notes, "public after\n");
+    // Each untracked entry takes 80 bytes of `status --porcelain=v1 -z`: 7,000 of them pass 512 KiB.
+    runFixtureGit(repo, "config", "status.showUntrackedFiles", "all");
+    const bulk = join(repo, "u".repeat(70));
+    mkdirSync(bulk);
+    for (let index = 0; index < 7_000; index++) writeFileSync(join(bulk, String(index).padStart(5, "0")), "");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      const shown = async (action: string) => {
+        const result = parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action, path: repo } }));
+        return { exitCode: result.exitCode, public: String(result.stdout).includes("notes.txt") };
+      };
+      expect([await shown("status"), await shown("diff")]).toEqual(Array(2).fill({ exitCode: 0, public: true }));
+    } finally {
+      await close();
+    }
+  }, 60_000);
+
   test("prevents rg flag injection, preserves $-replacements in edit_file, and blocks .git/config edits when --no-shell", async () => {
     const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
     try {
