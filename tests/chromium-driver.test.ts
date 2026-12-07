@@ -97,56 +97,29 @@ for (const kind of kinds) {
   test(`${kind}: a locator waits for one attached element even when it is not displayed`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-locator-"));
     using fixture = interceptLocalPages();
-    // TEMPORARY diagnosis of a Windows-only stall: time each CDP reply and name the unanswered calls.
-    const started = performance.now(), pending = new Map<number, string>(), answered: string[] = [];
-    const at = () => Math.round(performance.now() - started);
-    const send = CdpPipe.prototype.send;
-    let next = 0;
-    const traced = spyOn(CdpPipe.prototype, "send").mockImplementation(function (this: CdpPipe, method: string, params: object = {}, sessionId?: string) {
-      const id = ++next;
-      pending.set(id, `${at()} ${method}`);
-      return send.call(this, method, params, sessionId).then(result => {
-        pending.delete(id);
-        const thrown = (result as { exceptionDetails?: unknown } | undefined)?.exceptionDetails;
-        answered.push(`${at()} ${method}${thrown === undefined ? "" : ` threw ${JSON.stringify(thrown).slice(0, 400)}`}`);
-        return result;
-      }, error => {
-        pending.delete(id);
-        answered.push(`${at()} ${method} failed`);
-        throw error;
-      });
-    });
-    // A watchdog, not a wait: each step is awaited on its own promise, and the
-    // timer fires only when a real browser never answers, to name the stalled call.
-    const bounded = <T>(label: string, step: Promise<T>) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      return Promise.race([step, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} stalled at ${at()} ms; unanswered: ${[...pending.values()].join(", ") || "none"}; answered: ${answered.slice(-14).join(", ")}`)), 8_000);
-      })]).finally(() => clearTimeout(timer));
-    };
-    const pipe = await bounded("launch", CdpPipe.launch(fixtureLaunch(executable, dir, headless), AbortSignal.timeout(15_000)));
+    const pipe = await CdpPipe.launch(fixtureLaunch(executable, dir, headless), AbortSignal.timeout(15_000));
     try {
-      const tab = await bounded("create", ChromiumTab.create(pipe, { email, refusal: {} }));
-      await bounded("navigate", tab.navigate("https://gemini.google.com/app"));
+      const tab = await ChromiumTab.create(pipe, { email, refusal: {} });
+      await tab.navigate("https://gemini.google.com/app");
       const mark = tab.locator("model-response .response-footer.complete");
-      const addReply = () => bounded("add reply", tab.evaluate(() => {
+      const addReply = () => tab.evaluate(() => {
         document.body.insertAdjacentHTML("beforeend", '<model-response><div class="response-footer complete"></div></model-response>');
-      }, undefined));
-      const outcome = (step: Promise<void>) => step.then(() => "passed", (error: Error) => error.message);
+      }, undefined);
+      // The waits poll on a timer, and on Windows CI expect(...).rejects never
+      // saw such a wait settle. Each outcome is awaited, then compared.
+      const outcome = (wait: Promise<void>) => wait.then(() => "passed", (error: Error) => error.message);
       // Nothing matches yet, so the wait must run out rather than pass as hidden.
-      const first = await bounded("first attached wait", outcome(mark.waitFor({ state: "attached", timeout: 300 })));
-      expect({ first, trace: answered.slice(-14) }).toMatchObject({ first: "locator timed out" });
+      expect(await outcome(mark.waitFor({ state: "attached", timeout: 300 }))).toBe("locator timed out");
       await addReply();
-      await bounded("attached wait", mark.waitFor({ state: "attached", timeout: 5_000 }));
+      await mark.waitFor({ state: "attached", timeout: 5_000 });
       // The empty footer is in the document but has no size.
-      expect(await bounded("visible wait", outcome(mark.waitFor({ state: "visible", timeout: 300 })))).toBe("locator timed out");
+      expect(await outcome(mark.waitFor({ state: "visible", timeout: 300 }))).toBe("locator timed out");
       await addReply();
-      expect(await bounded("ambiguous wait", outcome(mark.waitFor({ state: "attached", timeout: 5_000 })))).toBe("ambiguous_browser_control");
+      expect(await outcome(mark.waitFor({ state: "attached", timeout: 5_000 }))).toBe("ambiguous_browser_control");
       expect(fixture.events).toEqual([]);
     } finally {
-      traced.mockRestore();
       await pipe.close();
       await removeMockCliDir(dir);
     }
-  }, 45_000);
+  }, 30_000);
 }
