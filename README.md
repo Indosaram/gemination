@@ -317,9 +317,9 @@ bun run provider serve
 
 게이트웨이는 메뉴에서 대응하는 생각 수준을 읽은 `gemini-web-<이름>` 모델에만 `reasoning: true`를 표시합니다. 요청의 `reasoning_effort`는 메뉴에 표시된 수준 중 `low`는 `Low` 또는 `낮음`, `medium`은 `Medium`, `중간` 또는 `Standard`, `high`는 `High` 또는 `높음`에 대응합니다. 값을 생략하거나 `none`을 보내면 현재 수준을 사용합니다. 전송 전에 지정한 수준을 선택하고 확인합니다. 요청이 끝나면 모드와 같은 곳에서, 계정과 선택이 그대로일 때 원래 수준을 복원합니다. `gemini-web` 또는 지원하는 수준이 없는 모델에 노력을 지정하면 400을 반환합니다. 그 외에 `minimal`, `xhigh` 등 선택할 수 없는 값에는 400과 지원 값 목록을 반환합니다. OMP는 이 목록에서 가까운 수준을 골라 재시도할 수 있습니다. [Gemini의 생각 수준 안내](https://support.google.com/gemini/answer/18648722)
 
-Aside 게이트웨이는 모든 모델의 `max_model_len`과 `max_output_tokens`를 `/v1/models`에 담고 OMP 확장은 이 값을 컨텍스트와 출력 예산으로 사용합니다. 기본값은 각각 16,384와 4,096 토큰입니다. 16,384 토큰은 약 64 KiB로 추정하며, 96 KiB 프롬프트 상한 안에 도구 설명과 형식에 쓸 여유를 둡니다. Google이 공개한 Gemini Apps 컨텍스트 한도는 AI 요금제 미가입 32k, AI Plus 128k, AI Pro·Ultra 100만 토큰입니다. Gemini Web에서 반환할 출력 길이는 설정한 출력 예산과 다를 수 있습니다. [Gemini Apps 한도](https://support.google.com/gemini/answer/16275805)
+Aside 게이트웨이는 모든 모델의 `max_model_len`과 `max_output_tokens`를 `/v1/models`에 담고 OMP 확장은 이 값을 컨텍스트와 출력 예산으로 사용합니다. 기본값은 각각 163,840(160 Ki)와 16,384(16 Ki) 토큰입니다. 프롬프트가 `GEMINATION_MAX_PROMPT_BYTES`(기본 UTF-8 512 KiB)를 넘기면 `GEMINATION_CONTEXT_COMPACTION`(기본 `auto`)이 시스템 지침·초기 목표·최근 도구/응답 턴을 유지하면서 중간 이력을 구조화된 메모리로 압축합니다(`off`로 비활성화 가능). Google이 공개한 Gemini Apps 컨텍스트 한도는 AI 요금제 미가입 32k, AI Plus 128k, AI Pro·Ultra 100만 토큰입니다. Gemini Web에서 반환할 출력 길이는 설정한 출력 예산과 다를 수 있습니다. [Gemini Apps 한도](https://support.google.com/gemini/answer/16275805)
 
-`bun run provider serve` 실행 전에 `GEMINATION_CONTEXT_WINDOW`와 `GEMINATION_MAX_OUTPUT_TOKENS`로 두 예산을 조정할 수 있습니다. 비워 두면 기본값을 사용합니다. 설정값은 1부터 9,007,199,254,740,991까지의 정수이며, 출력 예산은 컨텍스트 예산을 넘으면 그 크기로 줄입니다. 잘못된 값이면 시작할 때 해당 변수 이름과 함께 오류를 표시합니다. HTTP 요청 본문 상한은 1 MiB이고 브라우저로 보내는 프롬프트 상한은 형식과 도구 설명을 합쳐 UTF-8 96 KiB입니다.
+`bun run provider serve` 실행 전에 `GEMINATION_CONTEXT_WINDOW`와 `GEMINATION_MAX_OUTPUT_TOKENS`로 두 예산을 조정할 수 있습니다. 비워 두면 기본값을 사용합니다. 설정값은 1부터 9,007,199,254,740,991까지의 정수이며, 출력 예산은 컨텍스트 예산을 넘으면 그 크기로 줄입니다. 잘못된 값이면 시작할 때 해당 변수 이름과 함께 오류를 표시합니다. HTTP 요청 본문 상한은 8 MiB이며, 브라우저로 보내는 프롬프트 상한은 형식과 도구 설명을 합쳐 `GEMINATION_MAX_PROMPT_BYTES`(기본 UTF-8 512 KiB)입니다. 이어쓰기 대화 수신증(continuation store)은 `$XDG_STATE_HOME/gemination/continuations`에 디스크 영속화되어 게이트웨이 재시작 뒤에도 델타 전송을 이어갑니다.
 
 새 대화는 그 계정의 채팅 첫 화면(`https://gemini.google.com/u/<번호>/app`)으로 새 탭 하나를 엽니다. Gemini가 프롬프트를 받고도 답을 시작하지 않는 일이 있어, 보낸 지 40초와 최소 전송 간격이 모두 지난 뒤 탭 주소에 채팅 ID가 없고 응답 요소도 없으며 마감까지 45초 이상 남으면 새 채팅으로 한 번 다시 보낼 수 있습니다. 새 탭을 열기 직전과 첫 탭을 닫기 직전에 첫 채팅을 다시 확인합니다. 채팅 ID나 응답 요소가 생겼으면 첫 채팅에서 답을 읽습니다. 공유 쿨다운이 시작된 경우 첫 채팅이 여전히 멈춰 있으면 그 채팅을 닫고 기존 기한으로 429를 반환합니다. 이미 보낸 뒤라 선택한 모드는 되돌리지 않습니다. 다시 보내기 직전에 30초 이상 남지 않았으면 504 `browser_timeout`으로 끝냅니다. 한 번의 드라이버 실행이 Gemini에 보내는 것은 최대 2번입니다. 계정 확인, 답 대기, 답 읽기는 연 탭의 주소와 DOM만 씁니다. 드라이버는 끝날 때 프롬프트를 보내기까지 연 탭 수를 stderr에 `navigations=<n>`으로 씁니다. 선택을 되돌리려고 여는 정리 탭은 이 수에 들어가지 않습니다. 게이트웨이는 드라이버 stderr를 버리므로 드라이버를 직접 실행할 때 확인할 수 있습니다.
 
@@ -370,7 +370,7 @@ curl --fail --silent --show-error \
 
 | 대상 | 경로 | 역할 |
 | --- | --- | --- |
-| MCP 서버 | `~/.omp/agent/mcp.json` (`mcpServers.gemination`, `type: "stdio"`) | `mcp__gemination__*` 도구 12종 |
+| MCP 서버 | `~/.omp/agent/mcp.json` (`mcpServers.gemination`, `type: "stdio"`) | `mcp__gemination__*` 도구 13종 |
 | 서브에이전트 | `~/.omp/agent/agents/gemination.md` | `agent: "gemination"`으로 호스트 작업 위임 (읽기 도구 + MCP만, 자체 spawn 없음) |
 | 지침 카테고리 | `~/.agents/skills/gemination/SKILL.md` | `skill://gemination` / `/skill:gemination` — 도구 계약, 위임 형식, omp-superkit 조합, 모델 프롬프트 register |
 
@@ -396,7 +396,7 @@ bun run connect status     # omp: 등록됨 (최신) 확인
 | --- | --- |
 | 설정 파일 | `~/.gemini/config/mcp_config.json` (`mcpServers.gemination`) |
 | 읽는 시점 | **앱 시작 시** — 등록 후 Antigravity를 완전히 종료했다가 다시 실행해야 도구가 나타납니다 |
-| 확인 | 채팅에서 gemination 도구 12종(`local_info`, `read_file`, `run_command`, `git_inspect` 등) 노출 |
+| 확인 | 채팅에서 gemination 도구 13종(`local_info`, `read_file`, `undo_file`, `run_command`, `git_inspect` 등) 노출 |
 
 주의할 점:
 

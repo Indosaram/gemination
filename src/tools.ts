@@ -20,7 +20,9 @@ import {
   sha256,
   withFileReceiptWriter,
 } from "./file-receipts.ts";
+import { captureFileSnapshot } from "./file-undo.ts";
 import { openApprovedGitRepository } from "./git-inspection.ts";
+import { registerUndoTool } from "./tools-undo.ts";
 import {
   killProcessGracefully,
   resolveShellCommand,
@@ -650,6 +652,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           const changed = beforeSha256 !== afterSha256;
           const mutate = changed || (append && !duplicate)
             ? () => {
+              if (changed) captureFileSnapshot(ctx.configDir, target, beforeSha256);
               mkdirSync(dirname(target), { recursive: true });
               if (append) appendFileSync(target, payload);
               else writeFileSync(target, payload);
@@ -730,7 +733,12 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
             const finalBytes = Buffer.from(updated, "utf8");
             bytes = finalBytes.byteLength;
             afterSha256 = sha256(finalBytes);
-            if (beforeSha256 !== afterSha256) mutate = () => writeFileSync(safePath, finalBytes);
+            if (beforeSha256 !== afterSha256) {
+              mutate = () => {
+                captureFileSnapshot(ctx.configDir, safePath, beforeSha256, originalBytes);
+                writeFileSync(safePath, finalBytes);
+              };
+            }
           }
           const receipt = recordFileReceipt({
             tool: "edit_file",
@@ -864,7 +872,16 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           120_000,
         );
         const result = await runSimpleShell(command, safeCwd, effectiveTimeout, ctx.config.maxOutputBytes);
-        return jsonResult({ cwd: safeCwd, ...result });
+        return jsonResult({
+          cwd: safeCwd,
+          ...result,
+          ...(result.timedOut
+            ? {
+                recoveryHint:
+                  "Command timed out. Narrow the scope or switch to start_process + poll_process for long-running jobs.",
+              }
+            : {}),
+        });
       }),
   );
 
@@ -1066,6 +1083,17 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         return jsonResult({ context });
       }),
   );
+
+  registerUndoTool({
+    server,
+    ctx,
+    maxEditableBytes: MAX_EDITABLE_FILE_BYTES,
+    isProtectedGitMetadataPath,
+    writeAnn,
+    runTool,
+    jsonResult,
+    errorResult,
+  });
 
   return server;
 }

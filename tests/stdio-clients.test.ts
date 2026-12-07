@@ -304,6 +304,8 @@ describe("MCP stdio transport end-to-end", () => {
         "local_info",
         "read_file",
         "write_file",
+        "edit_file",
+        "undo_file",
         "list_directory",
         "search_files",
         "run_command",
@@ -319,7 +321,7 @@ describe("MCP stdio transport end-to-end", () => {
         expect(names).toContain(required);
       }
       // The original local tools keep their contracts; rotation adds tools, it does not replace any.
-      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(12);
+      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(13);
 
       const info = await client.callTool({ name: "local_info", arguments: {} });
       expect(info.isError).not.toBe(true);
