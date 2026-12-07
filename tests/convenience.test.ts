@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig, resolveConfigDir } from "../src/config.ts";
@@ -589,6 +589,49 @@ describe("Local-only management dashboard & control endpoints", () => {
 });
 
 describe("Studio setup and file receipts", () => {
+  test("a refused browser profile is a JSON conflict on each Studio open route; a bad selection leaves status usable", async () => {
+    const workspace = realpathSync(makeTempDir("studio-browser-work-"));
+    const configDir = makeTempDir("studio-browser-config-");
+    const unowned = makeTempDir("studio-browser-unowned-");
+    writeFileSync(join(unowned, "Local State"), "fixture, not a profile");
+    const config = { ...defaultConfig(), roots: [workspace], port: 0 };
+    const server = startGeminationHttpServer({ config, configDir, oauth: new OAuthServer(configDir, config),
+      audit: new AuditLogger(configDir), processManager: new ProcessManager() });
+    const names = ["CI", "GEMINATION_NO_OPEN", "GEMINATION_BROWSER", "GEMINATION_CHROME_BIN", "GEMINATION_BROWSER_PROFILE_DIR"] as const;
+    const previous = names.map(name => [name, process.env[name]] as const);
+    try {
+      delete process.env.CI;
+      delete process.env.GEMINATION_NO_OPEN;
+      process.env.GEMINATION_BROWSER = "chrome";
+      process.env.GEMINATION_CHROME_BIN = process.execPath;
+      process.env.GEMINATION_BROWSER_PROFILE_DIR = unowned;
+      const page = await (await fetch(server.studioBaseUrl)).text();
+      const token = /<meta name="gemination-csrf" content="([a-f0-9]+)">/.exec(page)?.[1];
+      if (!token) throw new Error("missing Studio CSRF token");
+      for (const [path, body] of [
+        ["browser/open-gemini", { mode: "dedicated" }],
+        ["browser/open-gemini", { profile: "default", lastRoot: workspace, newChat: true }],
+        ["accounts/open", { name: "default" }],
+      ] as const) {
+        const response = await fetch(`${server.studioBaseUrl}/_local/${path}`, { method: "POST",
+          headers: { "Content-Type": "application/json", "X-Gemination-Local-Token": token }, body: JSON.stringify(body) });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ error: expect.stringContaining("existing browser profile") });
+      }
+      expect(readdirSync(unowned)).toEqual(["Local State"]);
+      process.env.GEMINATION_BROWSER = "firefox";
+      const status = await fetch(`${server.studioBaseUrl}/_local/status`);
+      expect(status.status).toBe(200);
+      expect(await status.json()).toMatchObject({ browserProfile: { chromeAvailable: false, error: expect.stringContaining("GEMINATION_BROWSER") } });
+    } finally {
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await server.stop();
+    }
+  });
+
   test("remembers the chat and workspace only for the current profile and approved roots", async () => {
     const ws1 = realpathSync(makeTempDir("gemination-studio-ws1-"));
     const ws2 = realpathSync(makeTempDir("gemination-studio-ws2-"));

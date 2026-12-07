@@ -17,6 +17,7 @@ import {
   splitAbsolutePath,
   type OnDiskNameCache,
 } from "./canonical-path.ts";
+import { dedicatedProfileCheck, egoUserDataDir } from "./chromium-settings.ts";
 import { ensureDirSecure, expandTilde } from "./config.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import { SecurityError } from "./security-error.ts";
@@ -45,6 +46,10 @@ export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
       case "GEMINATION_PROVIDER_API_KEY":
       case "GEMINATION_PROVIDER_ADMIN_TOKEN":
       case "GEMINATION_ASIDE_PROFILE":
+      case "GEMINATION_BROWSER":
+      case "GEMINATION_CHROME_BIN":
+      case "GEMINATION_BROWSER_PROFILE_DIR":
+      case "GEMINATION_BROWSER_HEADLESS":
       case "GEMINATION_GOOGLE_ACCOUNT":
       case "GEMINATION_ASIDE_MODE_ID":
         delete env[name];
@@ -114,6 +119,10 @@ export function getSensitiveDeniedPaths(
     configDir,
     getAccountsBaseDir(configDir),
   ];
+  const dedicatedProfile = process.env.GEMINATION_BROWSER_PROFILE_DIR;
+  if (dedicatedProfile && isAbsolute(dedicatedProfile)) candidates.push(dedicatedProfile);
+  const egoRoot = egoUserDataDir(targetPlatform);
+  if (egoRoot) candidates.push(egoRoot);
 
   if (targetPlatform === "darwin") {
     candidates.push(
@@ -145,6 +154,16 @@ export function getSensitiveDeniedPaths(
   const caseCache: OnDiskNameCache = new Map();
   const absolutePaths = candidates.map((candidate) => resolve(candidate));
   return [...new Set([...absolutePaths, ...absolutePaths.map((p) => canonicalizeIfPossible(p, caseCache))])];
+}
+
+// One check per tool call or directory walk: sensitive paths, and dedicated
+// gateway browser profiles wherever the process that claimed them put them.
+export function protectedPathCheck(configDir: string): (path: string) => boolean {
+  const deniedPaths = getSensitiveDeniedPaths(configDir);
+  const inBrowserProfile = dedicatedProfileCheck();
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  return (path) => deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitive))
+    || inBrowserProfile(path);
 }
 
 export interface ResolveSafePathOptions {
@@ -237,6 +256,9 @@ export function assertApprovedPath(
     if (isPathInside(canonicalTarget, denied, process.platform, caseInsensitive)) {
       throw new SecurityError(`Access denied: "${inputPath}" points to a protected path (${denied})`);
     }
+  }
+  if (dedicatedProfileCheck()(canonicalTarget)) {
+    throw new SecurityError(`Access denied: "${inputPath}" points to a dedicated browser profile`);
   }
 }
 

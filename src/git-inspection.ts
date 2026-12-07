@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve, sep } from "node:path";
 import { canonicalizePath } from "./canonical-path.ts";
+import { dedicatedProfileCheck, profileMarker } from "./chromium-settings.ts";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
 import type { GeminationConfig } from "./types.ts";
@@ -13,6 +14,10 @@ const SAFE_GIT_ARGS = [
 ] as const;
 
 const DISCOVERY_LIMIT_BYTES = 512 * 1024;
+// The status listing that finds dedicated profiles must be complete to be
+// trusted, and it never reaches the caller. This limit only bounds memory; on
+// any real worktree the command's timeout ends the listing first.
+const PROFILE_LISTING_LIMIT_BYTES = 64 * 1024 * 1024;
 const CASE_INSENSITIVE_PATHS = process.platform === "win32" || process.platform === "darwin";
 // Keep the current ref, upstream, and subject while omitting other worktrees' paths.
 const BRANCH_FORMAT = "%(HEAD) %(refname:short) %(objectname:short) "
@@ -223,15 +228,83 @@ export async function openApprovedGitRepository(
       throw new SecurityError("Git index cannot be verified");
     }
   };
+  // Dedicated browser profiles in the worktree stay out of status and diff,
+  // wherever Git keeps their marker: a profile's tracked files show even when
+  // its marker is ignored. The profiles are found among the paths status
+  // reports, under the repository's own untracked-files setting, so ignored
+  // trees are not walked. Porcelain paths are relative to the worktree, as
+  // `top` pathspecs take them.
+  const dedicatedProfiles = async (exclusions: readonly string[], env: NodeJS.ProcessEnv): Promise<Set<string>> => {
+    const listed = await run([...repoGit, "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=all", "--", ":/", ...exclusions],
+      cwd, env, options.timeoutMs, PROFILE_LISTING_LIMIT_BYTES);
+    if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
+      throw new SecurityError("Git could not list dedicated browser profiles");
+    }
+    const inProfile = dedicatedProfileCheck();
+    const profiles = new Set<string>();
+    for (const entry of listed.stdout.split("\0")) {
+      if (entry === "") continue;
+      const segments = entry.slice(3).replace(/\/$/, "").split("/");
+      // Undecodable bytes become U+FFFD, and a check of that text would miss the profile.
+      if (entry[2] !== " " || segments.includes("") || entry.includes("\uFFFD")) {
+        throw new SecurityError("Git could not list dedicated browser profiles");
+      }
+      if (!inProfile(join(worktree, ...segments))) continue;
+      // The outermost marked folder; each check also covers the folder's parents.
+      // None in the worktree: a marker appeared above it after the repository check.
+      const depth = segments.findIndex((_, index) => inProfile(join(worktree, ...segments.slice(0, index + 1))));
+      if (depth < 0) throw new SecurityError("Git repository paths must be available and within approved, unprotected workspace folders");
+      profiles.add(`${exclude}${segments.slice(0, depth + 1).join("/")}`);
+    }
+    return profiles;
+  };
+  // Profiles Git still holds although their folder left the worktree: a
+  // marker, or the `Local State` file every Chromium user-data folder has, in
+  // the index or, once there is a commit, in HEAD. Git runs in the requested
+  // folder, so names come from the worktree root, as `top` pathspecs take them.
+  const committedProfiles = async (env: NodeJS.ProcessEnv): Promise<string[]> => {
+    const head = await run([...repoGit, "rev-parse", "--verify", "-q", "HEAD"], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+    if (head.timedOut || head.stdoutTruncated || (head.exitCode !== 0 && head.exitCode !== 1)) {
+      throw new SecurityError("Git could not list dedicated browser profiles");
+    }
+    const listed = await run([...repoGit, "ls-files", "-z", "--full-name", "--cached", ...(head.exitCode === 0 ? ["--with-tree=HEAD"] : []), "--",
+      `:(top,glob,icase)**/${profileMarker}`, ":(top,glob,icase)**/Local State"], cwd, env, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+    if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
+      throw new SecurityError("Git could not list dedicated browser profiles");
+    }
+    return listed.stdout.split("\0").filter(Boolean).map((path) => {
+      const profile = posix.dirname(path);
+      // A repository that is itself a profile has no part to show.
+      if (profile === "." || path.includes("\uFFFD")) throw new SecurityError("Git could not list dedicated browser profiles");
+      return `${exclude}${profile}`;
+    });
+  };
+  // A running browser writes its profile while Git runs. Listing again
+  // afterwards finds a profile that appeared meanwhile; the output stands only
+  // when the listing did not grow.
+  const withoutProfiles = async <T>(exclusions: readonly string[], env: NodeJS.ProcessEnv,
+    inspect: (paths: readonly string[]) => Promise<T>): Promise<T> => {
+    const committed = await committedProfiles(env);
+    const profiles = await dedicatedProfiles(exclusions, env);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await inspect([...exclusions, ...committed, ...profiles]);
+      const after = await dedicatedProfiles(exclusions, env);
+      if ([...after].every((profile) => profiles.has(profile))) return result;
+      for (const profile of after) profiles.add(profile);
+    }
+    throw new SecurityError("Git could not list dedicated browser profiles");
+  };
   return {
     async read(request) {
       const exclusions = verifyRepository()
         .filter((path) => isPathInside(path, worktree, process.platform, CASE_INSENSITIVE_PATHS))
         .map((path) => `${exclude}${path.split(sep).filter(Boolean).slice(worktreeDepth).join("/")}`);
       await verifySharedIndex();
-      const filterEnv = await neutralizeRepositoryFilters();
-      const result = await run([...repoGit, ...gitArgs(request, exclusions)],
-        cwd, { ...repoEnv, ...filterEnv }, options.timeoutMs, options.config.maxOutputBytes);
+      const env = { ...repoEnv, ...await neutralizeRepositoryFilters() };
+      const inspect = (paths: readonly string[]) => run([...repoGit, ...gitArgs(request, paths)],
+        cwd, env, options.timeoutMs, options.config.maxOutputBytes);
+      const result = request.action === "status" || request.action === "diff"
+        ? await withoutProfiles(exclusions, env, inspect) : await inspect(exclusions);
       verifyRepository();
       const succeeded = result.exitCode === 0 && !result.timedOut;
       return {

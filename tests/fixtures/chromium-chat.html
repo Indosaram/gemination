@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Local chat fixture</title>
+<style>input-area-v2, rich-textarea, model-response, message-content, message-actions, user-query, copy-button {display:block} [contenteditable] {min-height:2em;white-space:pre-wrap} [hidden] {display:none}</style>
+<a class="mavatar-footer-left" aria-label="Google Account: Fixture (fixture@example.test)" href="https://accounts.google.com/">Fixture account</a>
+<button data-test-id="bard-mode-menu-button">Choose mode</button><div id="menu" hidden></div>
+<div id="turns"></div><input-area-v2><rich-textarea><div contenteditable="true" role="textbox" aria-label="Ask Gemini"></div></rich-textarea>
+<div data-test-id="send-button-container"><div class="send-button has-input submit"><button id="send">Send</button></div></div></input-area-v2>
+<script>
+const modes = { '1111111111111111': 'First', '2222222222222222': 'Second' };
+const current = () => localStorage.getItem('fixture-mode') || Object.keys(modes)[0];
+const menu = document.querySelector('#menu');
+document.querySelector('[data-test-id="bard-mode-menu-button"]').onclick = () => {
+  menu.replaceChildren();
+  for (const [id, label] of Object.entries(modes)) {
+    const item = document.createElement('button'); item.setAttribute('role','menuitemradio'); item.dataset.modeId = id;
+    item.setAttribute('aria-checked',String(id === current())); item.innerHTML = '<span class="label-container"><span class="label"></span></span>';
+    item.querySelector('.label').textContent = label;
+    item.onclick = () => { localStorage.setItem('fixture-mode',id); console.log('fixture mode ' + current()); menu.hidden = true; };
+    menu.append(item);
+  }
+  menu.hidden = false;
+};
+document.addEventListener('keydown', event => { if (event.key === 'Escape') menu.hidden = true; });
+const editor = document.querySelector('[role="textbox"]');
+function showTurn(prompt, reply) {
+  const query = document.createElement('user-query'); query.innerText = prompt; document.querySelector('#turns').append(query);
+  const response = document.createElement('model-response'); response.innerHTML = '<message-content><div class="markdown"></div></message-content><message-actions><copy-button><button>Copy</button></copy-button></message-actions><div class="response-footer complete"></div>';
+  response.querySelector('.markdown').textContent = reply; document.querySelector('#turns').append(response);
+}
+if (location.pathname.endsWith('/fixture-chat')) for (const turn of JSON.parse(localStorage.getItem('fixture-history') || '[]')) showTurn(...turn);
+document.querySelector('#send').onclick = () => {
+  const prompt = editor.innerText, reply = 'Read: ' + prompt.replace(/\s+/g,' ').trim();
+  console.log('fixture send ' + current());
+  const fresh = !location.pathname.endsWith('/fixture-chat');
+  const history = fresh ? [] : JSON.parse(localStorage.getItem('fixture-history'));
+  showTurn(prompt, reply); history.push([prompt,reply]); localStorage.setItem('fixture-history',JSON.stringify(history));
+  if (fresh) window.history.pushState({},'',location.pathname + '/fixture-chat');
+};
+</script></html>

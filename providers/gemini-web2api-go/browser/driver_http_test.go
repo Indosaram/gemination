@@ -218,7 +218,9 @@ func TestDriverTimeoutExitIsGatewayTimeout(t *testing.T) {
 		{driverTimeoutExit, http.StatusGatewayTimeout, "browser_timeout"},
 		{1, http.StatusBadGateway, "browser_failed"},
 		{driverModelMismatchExit, http.StatusUnprocessableEntity, "web_model_mismatch"},
-		{67, http.StatusBadGateway, "aside_scripts_blocked"},
+		{driverScriptsBlockedExit, http.StatusBadGateway, "aside_scripts_blocked"},
+		{driverLaunchExit, http.StatusServiceUnavailable, "browser_launch_failed"},
+		{driverLoginExit, http.StatusForbidden, "browser_login_required"},
 	}
 	for _, test := range tests {
 		g := startTestGateway(t, driverPlan{Reply: "unused", ExitCode: test.exit})

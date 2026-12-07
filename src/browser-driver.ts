@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { ensureDirSecure } from "./config.ts";
+import { dirname, join } from "node:path";
+import { browserEnvironment } from "./aside-environment.ts";
+import { chromiumUserDataRoots, dedicatedDirectory, findChromium } from "./chromium-settings.ts";
 
 /**
  * Browser-agnostic account surfaces.
@@ -58,62 +59,6 @@ function isHeadlessOrDisabled(): boolean {
   return process.env.CI === "1" || process.env.CI === "true" || process.env.GEMINATION_NO_OPEN === "1";
 }
 
-function chromiumCandidates(): string[] {
-  const override = process.env.GEMINATION_CHROME_BIN?.trim();
-  const list: string[] = override ? [override] : [];
-  if (process.platform === "darwin") {
-    list.push(
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    );
-  } else if (process.platform === "win32") {
-    const programFiles = process.env.PROGRAMFILES ?? "C:\\Program Files";
-    const localAppData = process.env.LOCALAPPDATA ?? "";
-    list.push(
-      join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
-      join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
-      join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
-      join(programFiles, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-    );
-  }
-  for (const bin of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"]) {
-    const resolved = Bun.which(bin);
-    if (resolved) list.push(resolved);
-  }
-  return list;
-}
-
-function chromiumUserDataRoots(): string[] {
-  const home = homedir();
-  if (process.platform === "darwin") {
-    const support = join(home, "Library", "Application Support");
-    return [
-      join(support, "Google", "Chrome"),
-      join(support, "Chromium"),
-      join(support, "BraveSoftware", "Brave-Browser"),
-      join(support, "Microsoft Edge"),
-    ];
-  }
-  if (process.platform === "win32") {
-    const local = process.env.LOCALAPPDATA ?? join(home, "AppData", "Local");
-    return [
-      join(local, "Google", "Chrome", "User Data"),
-      join(local, "Chromium", "User Data"),
-      join(local, "BraveSoftware", "Brave-Browser", "User Data"),
-      join(local, "Microsoft", "Edge", "User Data"),
-    ];
-  }
-  const config = process.env.XDG_CONFIG_HOME ?? join(home, ".config");
-  return [
-    join(config, "google-chrome"),
-    join(config, "chromium"),
-    join(config, "BraveSoftware", "Brave-Browser"),
-    join(config, "microsoft-edge"),
-  ];
-}
-
 function readJsonFile(path: string): Record<string, unknown> | null {
   try {
     return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
@@ -161,10 +106,7 @@ function chromiumSignedInHint(profileDir: string): { signedIn: boolean; hint: st
 }
 
 export function createChromiumDriver(options: { userDataDir?: string } = {}): BrowserDriver {
-  const binary = chromiumCandidates().find((candidate) => {
-    if (candidate.includes("/") || candidate.includes("\\")) return existsSync(candidate);
-    return Boolean(Bun.which(candidate));
-  }) ?? null;
+  const binary = findChromium({ override: process.env.GEMINATION_CHROME_BIN });
 
   return {
     kind: "chromium",
@@ -200,8 +142,8 @@ export function createChromiumDriver(options: { userDataDir?: string } = {}): Br
       if (!binary) return { opened: false, mechanism: "skipped", note: "Chromium 계열 브라우저를 찾을 수 없습니다." };
       const args: string[] = [];
       if (dedicatedDir) {
-        ensureDirSecure(dedicatedDir);
-        args.push(`--user-data-dir=${dedicatedDir}`);
+        const dir = dedicatedDirectory(dedicatedDir, binary, { legacyLoginDir: dirname(dedicatedDir) });
+        args.push(`--user-data-dir=${dir}`);
       } else if (ref) {
         const discovered = this.discover().find((profile) => profile.ref === ref);
         if (!discovered) return { opened: false, mechanism: "skipped", note: `프로필 ${ref}를 찾을 수 없습니다.` };
@@ -214,6 +156,7 @@ export function createChromiumDriver(options: { userDataDir?: string } = {}): Br
       args.push("--no-first-run", "--no-default-browser-check", url);
       try {
         const proc = Bun.spawn([binary, ...args], {
+          env: browserEnvironment(),
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",

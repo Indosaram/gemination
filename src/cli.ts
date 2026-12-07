@@ -99,6 +99,10 @@ interface ParsedArgs {
   noCopy: boolean;
   configDir?: string;
   profile?: string;
+  browser?: string;
+  browserBin?: string;
+  browserProfileDir?: string;
+  browserHeadless?: boolean;
   json: boolean;
   profileRef?: string;
   signal?: string;
@@ -248,6 +252,14 @@ function parseCliArgs(argv: string[]): ParsedArgs {
         throw new Error("--work-key requires a work/project key");
       }
       parsed.workKey = next.trim();
+    } else if (token === "--browser" || token === "--browser-bin" || token === "--browser-profile-dir") {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`${token} requires a value`);
+      if (token === "--browser") parsed.browser = value;
+      else if (token === "--browser-bin") parsed.browserBin = value;
+      else parsed.browserProfileDir = value;
+    } else if (token === "--headless" || token === "--headed") {
+      parsed.browserHeadless = token === "--headless";
     } else if (token === "--wait-max") {
       const next = Number(argv[++i]);
       if (!Number.isFinite(next) || next <= 0) {
@@ -282,7 +294,7 @@ Commands:
   up            One-click start: interactive tunnel/workspace picker, auto-init, probe, dashboard & copy URL
   stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
   connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | agy | omp | claude-desktop | cursor | status | snippet | remove)
-  provider      Start or build the model gateway, or register it in OMP (serve | build-browser | omp [base-url])
+  provider      Serve or build the model gateway, open its login window, or register it in OMP (serve | login | build-browser | omp [base-url])
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -304,6 +316,10 @@ Options:
   --no-prompt                   Skip interactive selection menu
   --public-url <url>            Use an existing HTTPS URL (e.g. Cloudflare Named Tunnel)
   --profile <name>              Use an isolated named profile under ~/.config/gemination/profiles/<name>
+  --browser <kind>              Provider / profiles open: chrome, edge, brave, chromium or ego-lite (macOS/Windows)
+  --browser-bin <executable>    Installed Chromium-family browser (GEMINATION_CHROME_BIN)
+  --browser-profile-dir <dir>   Dedicated user-data directory; never your personal profile
+  --headless | --headed         Provider serve only; manual login always opens a window
   --json                        Machine-readable output (profiles status/list, discover, failure, wait)
   --profile-ref <ref>           Browser profile reference to bind (from 'profiles discover')
   --signal <name>               Failure signal: quota_exceeded | rate_limited | login_expired | blocked | unknown
@@ -742,7 +758,7 @@ async function runProfilesCommand(parsed: ParsedArgs): Promise<void> {
     case "open": {
       const name = rest[0];
       if (!name) throw new Error("profiles open requires an account name");
-      const result = openAccountBrowser(baseDir, name, GEMINI_WEB_URL);
+      const result = openAccountBrowser(baseDir, name, GEMINI_WEB_URL, parsed);
       console.log(
         result.opened
           ? `Gemini Web 열림: ${name} (${result.mechanism}${result.note ? `, ${result.note}` : ""})`

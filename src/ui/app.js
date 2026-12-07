@@ -644,14 +644,15 @@
     }
 
     const bp = data.browserProfile || {};
-    document.getElementById("readyBrowserText").textContent = bp.initialized
-      ? "전용 프로필 로그인 저장됨"
-      : bp.chromeAvailable
-        ? "전용 프로필 미로그인"
-        : "기본 브라우저 사용";
-    document.getElementById("readyBrowserSub").textContent = bp.chromeAvailable
-      ? "전용 Chrome 프로필 지원"
-      : "Chrome 미감지 (시스템 브라우저로 열림)";
+    const browserText = document.getElementById("readyBrowserText");
+    const browserSub = document.getElementById("readyBrowserSub");
+    if (bp.error) {
+      browserText.textContent = "브라우저 설정 오류";
+      browserSub.textContent = "브라우저 종류와 실행 경로를 확인하세요.";
+    } else {
+      browserText.textContent = bp.initialized ? "전용 프로필 초기화됨" : bp.chromeAvailable ? "전용 프로필 미로그인" : "기본 브라우저 사용";
+      browserSub.textContent = bp.chromeAvailable ? "전용 브라우저 프로필 지원" : "전용 브라우저 미감지 (기본 브라우저로 열림)";
+    }
 
     renderOAuthConnection(data);
 
@@ -715,8 +716,8 @@
     renderLocalClients(data.localClients);
 
     const bpBadge = document.getElementById("browserProfileBadge");
-    bpBadge.className = bp.initialized ? "status-pill is-ok" : "status-pill";
-    bpBadge.textContent = bp.initialized ? "전용 프로필 초기화됨" : "첫 로그인 대기";
+    bpBadge.className = bp.error ? "status-pill is-warn" : bp.initialized ? "status-pill is-ok" : "status-pill";
+    bpBadge.textContent = bp.error ? "브라우저 설정 오류" : bp.initialized ? "전용 프로필 초기화됨" : "첫 로그인 대기";
     document.getElementById("browserProfilePath").textContent = bp.profileDir || "-";
 
     renderAccounts(data.accounts);
@@ -1282,15 +1283,14 @@
         mode,
         ...(urlOverride ? { url: urlOverride } : {}),
       });
-      const msg = res.usedMode === "dedicated-chrome"
-        ? "전용 Chrome 창으로 Gemini를 열었습니다."
-        : res.usedMode === "system-browser"
-          ? "기본 브라우저로 Gemini를 열었습니다."
-          : "브라우저 실행이 현재 환경(헤드리스/CI)에서 건너뛰어졌습니다.";
+      const msg = res.usedMode === "system-browser"
+        ? "기본 브라우저로 Gemini를 열었습니다."
+        : res.opened
+          ? "선택한 프로필에서 Gemini를 열었습니다."
+          : "이 환경에서는 브라우저 창을 열 수 없습니다.";
       showToast(extraMessagePrefix ? `${extraMessagePrefix} ${msg}` : msg);
       await refresh();
     } catch (err) {
-      window.open(urlOverride || "https://gemini.google.com/app", "_blank", "noopener,noreferrer");
       showToast(err.message);
     }
   }
@@ -1335,7 +1335,7 @@
   });
 
   document.getElementById("btnResetBrowserProfile").addEventListener("click", async (e) => {
-    if (!window.confirm("전용 Chrome 프로필(Google 로그인 세션 포함)을 초기화할까요?")) return;
+    if (!window.confirm("전용 브라우저 프로필(Google 로그인 세션 포함)을 초기화할까요?")) return;
     const btn = e.currentTarget;
     setBusy(btn, true, "초기화 중...");
     try {

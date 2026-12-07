@@ -62,7 +62,7 @@ bun run gui
 ```
 
 - **처음 실행 시 자동 준비**: 런처 스크립트는 Bun 미설치 시 OS에 맞는 설치(`brew`/공식 스크립트/PowerShell `irm bun.sh/install.ps1 | iex`)를 안내·실행하고, 최초 실행 시 `bun install`과 기본 작업 폴더 설정·PIN 발급을 자동으로 처리합니다. (이전에 Tailscale Funnel 또는 고정 URL을 저장해 둔 경우 GUI를 다시 열면 자동으로 재연결됩니다.)
-- **전용 Chrome/Edge 프로필 로그인**: UI의 `연결 및 로그인` 화면에서 **전용 Chrome으로 Gemini 로그인 / 열기**를 누르면 Google 로그인 세션이 전용 프로필에 안전하게 저장·유지됩니다. (Windows에서는 Chrome/Edge/Brave 자동 탐색, Linux에서는 Chrome/Chromium/Brave/Edge 자동 탐색)
+- **전용 브라우저 프로필 로그인**: Studio의 `연결 및 로그인` 화면에서 **전용 브라우저로 Gemini 열기**를 누르면 선택한 Chromium 계열 브라우저에서 로그인할 수 있습니다. 게이트웨이에는 평소 브라우저가 아닌 전용 프로필을 사용하세요.
 - **UI 내 터널 원클릭 제어**: Tailscale Funnel / Quick Tunnel(재등록 주의 안내 포함) / 직접 URL을 UI 안에서 바로 선택해 켜고 끌 수 있습니다.
 - **워크스페이스 탐색기 & 보안 제어**: OS 네이티브 폴더 선택기(macOS Finder / Windows 탐색기 / Linux zenity·kdialog), 파일/Git diff 조회(Secret Shield 적용), 실시간 도구 감사 로그, 비상 토큰 차단까지 한 화면에서 조작할 수 있습니다.
 
@@ -258,6 +258,42 @@ CLI에서 `profiles failure <계정> --work-key <작업 키>`로 인계한 뒤 �
 
 Gemination 모델 게이트웨이는 로컬 `http://127.0.0.1:8083/v1`에서 OpenAI 호환 API를 제공합니다. 아래 명령은 Gemination 릴리스 소스를 내려받고 위 설치 절차를 마친 폴더에서 실행하세요.
 
+### Aside 없이 Chrome·Edge·Brave·Chromium으로 실행
+
+macOS·Windows·Linux에서 이미 설치한 브라우저를 씁니다. 브라우저나 WebDriver를 추가로 받지 않습니다. **평소 프로필을 연결하지 말고**, 다음과 같이 Gemination 전용 프로필에서 지정할 Google 계정 **하나만** 직접 로그인하세요. 로그인할 때는 디버깅을 켜지 않습니다.
+
+```sh
+export GEMINATION_BROWSER=chrome                 # edge, brave, chromium도 가능
+export GEMINATION_GOOGLE_ACCOUNT='you@example.com'
+export GEMINATION_PROVIDER_API_KEY="$(bun -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')"
+bun run provider build-browser                   # Go 1.23 이상, 이 버전의 게이트웨이로 다시 빌드
+bun run provider login                           # 직접 로그인한 뒤 이 전용 브라우저만 완전히 종료
+bun run provider serve                           # 기본: 창 방식
+```
+
+두 번째 터미널에서 같은 API 키로 `bun run provider omp`를 실행하세요. PowerShell에서는 `export` 대신 `$env:GEMINATION_BROWSER = 'edge'`처럼 설정합니다. 기존 Aside 설정과 함께 쓰지 마세요. Aside 서비스는 그대로 두고 **새 프로세스의 환경에서만** `GEMINATION_ASIDE_PROFILE`을 빼면 됩니다.
+
+| 설정 | CLI | 용도 |
+|---|---|---|
+| `GEMINATION_BROWSER` | `--browser chrome\|edge\|brave\|chromium\|ego-lite` | 선택한 제품의 표준 설치 경로에서 실행 파일을 찾습니다. `ego-lite`는 macOS·Windows 전용입니다. |
+| `GEMINATION_CHROME_BIN` | `--browser-bin <경로>` | 자동 탐색 대신 설치한 실행 파일을 직접 지정합니다. 로그인과 실행에 같은 파일을 쓰세요. |
+| `GEMINATION_BROWSER_PROFILE_DIR` | `--browser-profile-dir <절대경로>` | 기본은 Gemination 설정 폴더의 `browser-profile`. 별도 위치를 쓰려면 아직 없는 경로를 지정하세요. Gemination이 본인 전용으로 만듭니다(macOS·Linux는 비어 있는 디렉터리도 받습니다). |
+| `GEMINATION_BROWSER_HEADLESS=0` 또는 `1` | `--headed` 또는 `--headless` | 기본은 `0`(창); 로그인은 이 설정과 관계없이 창에서 합니다. |
+
+CLI가 환경 변수보다 우선합니다. 이름 있는 Gemination 프로필은 `bun run src/cli.ts profiles open <이름> --browser chrome`에서 로그인한 뒤 `bun run provider serve --profile <이름> --browser chrome`으로 사용합니다. Studio의 **전용 브라우저로 Gemini 열기**도 같은 브라우저 설정을 사용합니다. 로그인 창을 남겨 두면 전용 프로필을 동시에 열 수 없습니다. [Chrome 136부터 기본 프로필에는 원격 디버깅이 적용되지 않습니다.](https://developer.chrome.com/blog/remote-debugging-port)
+
+별도 전용 디렉터리는 MCP 도구에 승인한 작업 폴더 **밖에** 두세요. 그 안에 두더라도 MCP 파일 도구(읽기·쓰기·수정·목록·검색)와 Studio 파일 보기는 Gemination이 표시한 전용 프로필 안의 파일을 위치와 관계없이 열거나 보여 주지 않습니다. `git_inspect`와 Studio의 Git·컨텍스트 보기도 저장소 안의 전용 프로필을 상태와 변경 내용에서 뺍니다. 폴더를 옮기거나 지운 뒤에도 Git의 인덱스나 마지막 커밋에 남은 프로필(전용 표시 파일이나 Chromium의 `Local State`가 있는 폴더)은 계속 뺍니다. 기존 Gemination `browser-profile`을 처음 연결할 때는 `provider login`으로 열고 종료하세요. 임의의 기존 프로필이나 다른 실행 파일로 준비한 디렉터리는 게이트웨이가 인수하지 않습니다.
+
+로그인한 세션이 들어갈 폴더라서, 처음 사용할 때 다른 사용자가 열 수 없도록 권한을 바꿉니다(macOS·Linux `chmod 700`, macOS는 상위 폴더에서 물려받은 접근 제어 목록(ACL)도 지움). Windows는 Gemination이 처음부터 본인·Administrators·SYSTEM만 열 수 있게 만든 폴더만 쓰고, 이미 있는 빈 폴더는 받지 않습니다(기존 `browser-profile` 제외). 이 폴더나 상위 폴더가 다른 사용자 소유이면 거부하고, Windows에서는 폴더 안 모든 하위 항목의 소유자도 확인하며 어느 깊이에든 링크(정션 등)가 있으면 거부합니다. Windows에서 이 확인이 30초를 넘으면 실행을 멈추고 새 디렉터리를 쓰라고 알립니다. macOS·Linux에서 root 소유 상위 폴더는 허용하지만, 다른 사용자가 쓸 수 있는 폴더라면 `/tmp`처럼 고정 비트가 있어야 합니다. Windows에서는 Administrators·SYSTEM·TrustedInstaller 소유 상위 폴더를 허용합니다. 나중에 다른 사용자가 열 수 있게 바뀌면(macOS ACL 허용 항목 포함) 실행을 멈춥니다. 그동안 누가 바꿨을 수 있으니 권한을 되돌려 다시 쓰지 말고 새 디렉터리를 만들어 한 번 로그인하세요. 본인 소유 상위 폴더에 다른 사용자가 쓸 수 있으면 그 사용자가 프로필 폴더를 바꿔치기할 수 있습니다. 다음 실행은 바뀐 폴더를 거부하지만 확인과 브라우저 시작 사이에는 막지 못하므로, 그런 상위 폴더 아래에 두지 마세요. macOS 외장 디스크에서 [‘이 볼륨에서 소유권 무시’](https://support.apple.com/ko-kr/guide/mac-help/mchlp1204/mac)를 켜 두면 Mac의 모든 사용자가 그 디스크의 파일을 열 수 있습니다. 이 Mac을 다른 사용자와 함께 쓴다면 전용 프로필을 그런 디스크에 두지 마세요.
+
+게이트웨이는 요청 동안에만 전용 브라우저를 CDP(Chrome DevTools Protocol) 파이프로 조작합니다. 디버깅 TCP 포트는 열지 않고, 로그인 쿠키나 자격 증명 파일을 가져오지 않습니다. `/u/0/app`은 시작 주소일 뿐입니다. 계정 표시·대화·모드·작성 내용은 실제 전송 문서에서 확인하며, 응답 확인과 모드 복원은 아래 Aside 경로와 같은 페이지 프로그램이 담당합니다.
+
+**헤드리스는 Google이 허용할 때만 동작합니다.** 창에서 로그인한 뒤 `bun run provider serve --headless`로 시도할 수 있습니다. `/sorry/`·CAPTCHA는 `429 google_sorry_cooldown`으로 중단합니다. 로그인·추가 인증 화면은 `403 browser_login_required`로 중단합니다. 재시도하지 말고, 쿨다운 중에는 기다린 뒤 전용 창에서 상태를 확인하세요. UA 위장, 보안 문자 풀이, 다른 계정 전환, 창 방식으로의 자동 재전송은 없습니다. 창에서 정상 동작해도 헤드리스 로그인이 보장되지는 않습니다.
+
+**ego lite (macOS·Windows):** [공식 앱](https://github.com/citrolabs/ego-lite#quick-start)을 설치하고 다음 두 설정을 위 예제의 `provider login` **전에** 지정하세요. `GEMINATION_BROWSER=ego-lite`로 제품을 고르고, `GEMINATION_BROWSER_PROFILE_DIR`에는 Chrome용 폴더와 다른 새 절대 경로를 넣습니다. 처음 창이 열리면 **Chrome 데이터 가져오기를 건너뛴 뒤** 지정 계정 하나로 로그인하고 전용 앱을 종료하세요. 로그인과 `serve`에는 같은 설정을 씁니다.
+
+기본 설치라면 실행 파일을 자동으로 찾습니다. 외장 디스크나 사용자 지정 경로에 설치했다면 `GEMINATION_CHROME_BIN`에 macOS 앱 본체 `ego lite.app/Contents/MacOS/ego lite` 또는 Windows의 `Citro Labs\ego lite\Application\ego.exe` 전체 경로를 넣으세요. `ego-browser`는 앱 본체가 아니라 별도 명령이므로 지정하지 마세요. Linux용 ego lite 앱은 없습니다. [릴리스 노트에서 실제 앱 검증 범위](docs/release-notes-chromium.md)를 확인할 수 있습니다.
+
 ### Aside에서 로그인한 Gemini Web 계정 사용
 
 Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.
@@ -312,7 +348,7 @@ Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 
 
 ### 기본 Gemini 게이트웨이 사용
 
-Aside 프로필과 Google 계정 환경 변수를 설정하지 않고 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
+브라우저 바인딩(`GEMINATION_BROWSER`, `GEMINATION_ASIDE_PROFILE`, `GEMINATION_GOOGLE_ACCOUNT`) 없이 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
 
 ### 클라이언트 연결
 

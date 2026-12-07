@@ -22,6 +22,7 @@ import {
   type AccountsSnapshot,
 } from "./accounts.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
+import { ProviderError } from "./provider-release.ts";
 import { addApprovedRoot, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
 import {
   getDashboardCss,
@@ -47,8 +48,8 @@ import { maskSecrets } from "./secrets-shield.ts";
 import {
   AuditLogger,
   canonicalizePath,
-  getSensitiveDeniedPaths,
   isPathInside,
+  protectedPathCheck,
   resolveSafePath,
   SecurityError,
 } from "./security.ts";
@@ -190,13 +191,12 @@ export interface GeminationHttpServerHandle {
 
 function collectWorkspaceTree(
   rootDir: string,
-  deniedPaths: string[],
+  isProtected: (path: string) => boolean,
   maxDepth = 2,
   maxEntries = 120,
 ): string[] {
   const lines: string[] = [];
   const skipNames = new Set([".git", "node_modules", ".DS_Store", "dist", "build"]);
-  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
 
   const walk = (dir: string, relPrefix: string, depth: number): void => {
     if (lines.length >= maxEntries || depth > maxDepth) return;
@@ -212,9 +212,7 @@ function collectWorkspaceTree(
       if (skipNames.has(d.name)) continue;
       const fullPath = join(dir, d.name);
       if (d.isSymbolicLink()) continue;
-      if (deniedPaths.some((denied) => isPathInside(fullPath, denied, process.platform, caseInsensitive))) {
-        continue;
-      }
+      if (isProtected(fullPath)) continue;
       const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
       if (d.isDirectory()) {
         lines.push(`${rel}/`);
@@ -537,12 +535,10 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         }
         let fileReceipts = null;
         try {
-          const deniedPaths = getSensitiveDeniedPaths(options.configDir);
-          const caseInsensitiveDenied = process.platform === "win32" || process.platform === "darwin";
+          const isProtected = protectedPathCheck(options.configDir);
           // The panel shows the folder Studio has selected, as the dashboard does.
           fileReceipts = selectedRoot === undefined ? [] : readRecentFileReceipts(options.configDir, 20, ({ path }) =>
-            isPathInside(path, selectedRoot)
-              && !deniedPaths.some((denied) => isPathInside(path, denied, process.platform, caseInsensitiveDenied)))
+            isPathInside(path, selectedRoot) && !isProtected(path))
             .map((receipt) => options.config.shieldSecrets ? { ...receipt, path: maskSecrets(receipt.path).text } : receipt);
         } catch {
           // Let the dashboard display a receipt read error without losing other status.
@@ -871,7 +867,8 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
               const url = savedChat || new URL(accountPath || "/app", GEMINI_WEB_URL).href;
               const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), profile, url);
               return localJson({ ok: true, ...opened, account: profile, url, resumedChat: Boolean(savedChat) });
-            } catch {
+            } catch (error) {
+              if (error instanceof ProviderError) return localJson({ error: error.message }, 409);
               return localJson({ error: "Gemini 채팅을 열지 못했습니다. 작업 폴더와 프로필 설정을 확인하세요." }, 500);
             }
           }
@@ -880,14 +877,17 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           // Open the account the rotation policy would use, so the browser window and the
           // account registry cannot disagree about which Google account is active.
           const account = snapshot.selected ?? snapshot.active;
-          if (account) {
-            const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);
-            if (opened.opened) {
-              return localJson({ ok: true, ...opened, account });
+          try {
+            if (account) {
+              const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);
+              if (opened.opened) return localJson({ ok: true, ...opened, account });
             }
+            const launched = openGeminiLoginWindow(options.configDir, { mode, url: urlParam });
+            return localJson({ ok: true, ...launched, account });
+          } catch (error) {
+            if (error instanceof ProviderError) return localJson({ error: error.message }, 409);
+            throw error;
           }
-          const launched = openGeminiLoginWindow(options.configDir, { mode, url: urlParam });
-          return localJson({ ok: true, ...launched, account });
         }
 
         if (pathname === "/_local/clients/register") {
@@ -971,8 +971,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           }
 
           const userPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-          const denied = getSensitiveDeniedPaths(options.configDir);
-          const tree = collectWorkspaceTree(safeRoot, denied, 2, 120);
+          const tree = collectWorkspaceTree(safeRoot, protectedPathCheck(options.configDir), 2, 120);
 
           let gitStatusText = "";
           let gitDiffText = "";
@@ -1050,11 +1049,19 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           if (!snapshot.accounts.some((account) => account.name === name)) {
             return localJson({ error: `알 수 없는 계정입니다: ${name}` }, 404);
           }
-          const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), name, GEMINI_WEB_URL);
-          return localJson({ ok: true, ...opened, account: name });
+          try {
+            const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), name, GEMINI_WEB_URL);
+            return localJson({ ok: true, ...opened, account: name });
+          } catch (error) {
+            if (error instanceof ProviderError) return localJson({ error: error.message }, 409);
+            throw error;
+          }
         }
 
         if (pathname === "/_local/browser/reset-profile") {
+          if (process.env.GEMINATION_BROWSER_PROFILE_DIR) {
+            return localJson({ error: "전용 폴더를 직접 지정한 경우 Studio에서 브라우저 프로필을 삭제하지 않습니다." }, 409);
+          }
           const removed = resetDedicatedBrowserProfile(options.configDir);
           return localJson({ ok: true, removed });
         }

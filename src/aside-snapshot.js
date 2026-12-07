@@ -11,7 +11,7 @@ function snapshotRequire(ok) {
 function snapshotAddress(chat, expected) {
   const href = chat.url();
   checkAddress(href, false, null);
-  const root = matches[0].accountId === 0 && href === "https://gemini.google.com/app" ? href : chatRoot;
+  const root = accountId === 0 && href === "https://gemini.google.com/app" ? href : chatRoot;
   snapshotRequire(href === root || savedChatId(href));
   if (expected) snapshotRequire(href === (typeof expected === "string" ? expected : expected.root));
   if (expected?.watch) snapshotRequire(!expected.watch.changed);

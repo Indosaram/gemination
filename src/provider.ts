@@ -2,15 +2,17 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { asideBinding, browserEnvironment, selectEnvironment } from "./aside-environment.ts";
+import { browserKind, type BrowserOptions, type ChromiumBinding, chromiumBinding, chromiumOptions, dedicatedDirectory } from "./chromium-settings.ts";
+import { openGeminiLoginWindow } from "./browser-launcher.ts";
 import { ensureDirSecure, resolveConfigDir } from "./config.ts";
 import { ensureGatewayBinary, ProviderError } from "./provider-release.ts";
 
 const defaultPort = 8083;
-const usage = "Usage: gemination provider serve [--port <port>] | build-browser [--config-dir <dir>] | omp [<base-url>]";
+const usage = "Usage: gemination provider serve [--browser chrome|edge|brave|chromium|ego-lite] [--port <port>] | login --browser <kind> | build-browser [--config-dir <dir>] | omp [<base-url>]";
 const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-go");
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
-const goOsEnv = [...stockOsEnv, "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME", "GOCACHE"] as const;
+const goOsEnv = [...stockOsEnv, "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME", "GOCACHE", "GOMODCACHE", "GOPATH", "GOTELEMETRY"] as const;
 // The browser gateway validates its traffic and token settings at startup.
 const gatewaySettingsEnv = [
   "GEMINATION_ERROR_REPLY_RETRY_DELAY", "GEMINATION_ERROR_REPLY_LIMIT", "GEMINATION_ERROR_REPLY_COOLDOWN",
@@ -18,13 +20,14 @@ const gatewaySettingsEnv = [
   "GEMINATION_CONTEXT_WINDOW", "GEMINATION_MAX_OUTPUT_TOKENS",
 ] as const;
 
-type BrowserBinding = {
+type BrowserBinding = ChromiumBinding | {
+  readonly GEMINATION_ASIDE_BIN: string;
   readonly GEMINATION_ASIDE_PROFILE: string;
   readonly GEMINATION_GOOGLE_ACCOUNT: string;
   readonly GEMINATION_ASIDE_MODE_ID?: string;
 };
 
-interface ProviderOptions {
+interface ProviderOptions extends BrowserOptions {
   readonly subArgs: readonly string[];
   readonly port?: number;
   readonly configDir?: string;
@@ -45,9 +48,24 @@ function apiRoot(value: string): string {
   return url.origin + (prefix || "/v1");
 }
 
-function readBrowserBinding(): BrowserBinding | undefined {
+function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBinding | undefined {
+  const kind = browserKind(options);
   const profile = process.env.GEMINATION_ASIDE_PROFILE;
   const account = process.env.GEMINATION_GOOGLE_ACCOUNT;
+  if (kind) {
+    if (profile !== undefined) throw new ProviderError("Choose either GEMINATION_ASIDE_PROFILE or a Chromium --browser, not both.");
+    if (!asideBinding.shape.GEMINATION_GOOGLE_ACCOUNT.safeParse(account).success) throw new ProviderError("GEMINATION_GOOGLE_ACCOUNT must be the account email address.");
+    const browser = chromiumOptions(dir, options);
+    const binding = chromiumBinding.safeParse({ GEMINATION_BROWSER: kind, GEMINATION_CHROME_BIN: browser.executable,
+      GEMINATION_BROWSER_PROFILE_DIR: browser.profileDir, GEMINATION_BROWSER_HEADLESS: browser.headless,
+      GEMINATION_GOOGLE_ACCOUNT: account, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID });
+    if (!binding.success) throw new ProviderError("Invalid Chromium binding. Check GEMINATION_ASIDE_MODE_ID and the dedicated browser settings.");
+    return { ...binding.data, GEMINATION_BROWSER_PROFILE_DIR: dedicatedDirectory(browser.profileDir, browser.executable, { requireOwned: kind === "ego-lite" }) };
+  }
+  if (options.browserBin !== undefined || options.browserProfileDir !== undefined || options.browserHeadless !== undefined ||
+      process.env.GEMINATION_BROWSER_HEADLESS !== undefined || process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined) {
+    throw new ProviderError("Choose --browser / GEMINATION_BROWSER for Chromium gateway settings.");
+  }
   if (profile === undefined && account === undefined) return undefined;
   if (!profile || !account) {
     throw new ProviderError("Set both GEMINATION_ASIDE_PROFILE and GEMINATION_GOOGLE_ACCOUNT for browser mode.");
@@ -58,7 +76,10 @@ function readBrowserBinding(): BrowserBinding | undefined {
   if (!accountResult.success) throw new ProviderError("GEMINATION_GOOGLE_ACCOUNT must be the account email address.");
   const mode = asideBinding.shape.GEMINATION_ASIDE_MODE_ID.safeParse(process.env.GEMINATION_ASIDE_MODE_ID);
   if (!mode.success) throw new ProviderError("GEMINATION_ASIDE_MODE_ID must be a Gemini menu mode ID.");
+  const aside = Bun.which(process.env.GEMINATION_ASIDE_BIN ?? "aside");
+  if (!aside) throw new ProviderError("Install Aside on PATH or set GEMINATION_ASIDE_BIN to its executable.");
   return {
+    GEMINATION_ASIDE_BIN: resolve(aside),
     GEMINATION_ASIDE_PROFILE: profileResult.data,
     GEMINATION_GOOGLE_ACCOUNT: accountResult.data,
     ...(mode.data === undefined ? {} : { GEMINATION_ASIDE_MODE_ID: mode.data }),
@@ -70,15 +91,13 @@ function browserGatewayIsExecutable(path: string): boolean {
 }
 
 function browserGateway(directory: string, port: number, binding: BrowserBinding) {
-  const aside = Bun.which(process.env.GEMINATION_ASIDE_BIN ?? "aside");
-  if (!aside) throw new ProviderError("Install Aside on PATH or set GEMINATION_ASIDE_BIN to its executable.");
   const binary = join(directory, browserFilename);
   if (!browserGatewayIsExecutable(binary)) {
     throw new ProviderError("Browser gateway is missing or not executable. Run 'bun run provider build-browser' with the same config directory.");
   }
-  const driver = join(import.meta.dir, "aside-driver.ts");
+  const driver = join(import.meta.dir, "GEMINATION_BROWSER" in binding ? "chromium-driver.ts" : "aside-driver.ts");
   if (!statSync(driver, { throwIfNoEntry: false })?.isFile()) {
-    throw new ProviderError("Missing src/aside-driver.ts. Use a complete Gemination checkout.");
+    throw new ProviderError("Browser driver missing. Use a complete Gemination checkout.");
   }
   ensureDirSecure(directory);
   return {
@@ -87,7 +106,6 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
       ...browserEnvironment(),
       ...selectEnvironment(gatewaySettingsEnv),
       ...binding,
-      GEMINATION_ASIDE_BIN: resolve(aside),
       GEMINATION_DRIVER_BUN: process.execPath,
       GEMINATION_DRIVER_PATH: driver,
     },
@@ -122,10 +140,10 @@ async function waitForChild(child: Pick<Bun.Subprocess, "kill" | "exited">): Pro
   }
 }
 
-async function serveGateway(dir: string, port: number): Promise<void> {
-  const binding = readBrowserBinding();
+async function serveGateway(dir: string, port: number, options: BrowserOptions): Promise<void> {
   const key = process.env.GEMINATION_PROVIDER_API_KEY?.trim();
   if (!key) throw new ProviderError("Set GEMINATION_PROVIDER_API_KEY for the local gateway and its clients.");
+  const binding = readBrowserBinding(dir, options);
   const directory = join(dir, "provider");
   const gateway = binding ? browserGateway(directory, port, binding) : await stockGateway(directory, port);
   console.log(`Starting Gemination provider on http://127.0.0.1:${port}/v1`);
@@ -171,8 +189,17 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
   switch (action) {
     case "serve":
       if (address) throw new ProviderError(usage);
-      await serveGateway(resolveConfigDir(options), port);
+      await serveGateway(resolveConfigDir(options), port, options);
       break;
+    case "login": {
+      if (address || options.port !== undefined) throw new ProviderError(usage);
+      if (!browserKind(options)) throw new ProviderError("Choose --browser / GEMINATION_BROWSER for a dedicated gateway login.");
+      const dir = resolveConfigDir(options);
+      const login = openGeminiLoginWindow(dir, options);
+      if (!login.opened) throw new ProviderError("Cannot open the dedicated login window. Check the selected browser and desktop session.");
+      console.log(`Sign into only the designated Google account, then quit this dedicated browser: ${login.profileDir}`);
+      break;
+    }
     case "build-browser":
       if (address || options.port !== undefined) throw new ProviderError(usage);
       await buildBrowserGateway(resolveConfigDir(options));

@@ -16,9 +16,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { dedicatedDirectory } from "../src/chromium-settings.ts";
 import { defaultConfig } from "../src/config.ts";
 import { readRecentFileReceipts, withFileReceiptWriter } from "../src/file-receipts.ts";
 import { ProcessManager } from "../src/process-manager.ts";
@@ -1259,6 +1260,186 @@ console.log("written");`;
       await close();
     }
   });
+
+  test("file tools refuse a dedicated browser profile that another process chose inside a workspace", async () => {
+    const workspace = realpathSync(workspaceDir);
+    // Claimed as `provider login --browser-profile-dir` does; this process's environment never names it.
+    const profile = dedicatedDirectory(join(workspace, "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    const session = join(profile, "Default", "Preferences");
+    const control = join(workspace, "notes", "Preferences.txt");
+    writeFileSync(session, "fixture-session-needle\n");
+    mkdirSync(dirname(control));
+    writeFileSync(control, "fixture-session-needle\n");
+    const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+    const refused = async (name: string, args: Record<string, unknown>) => (await call(name, args)).isError === true;
+    const paths = (result: Record<string, unknown>, key: string) => (result[key] as Array<{ path: string }>).map(({ path }) => path);
+    try {
+      // Names a volume opens as the marker: case variants (ſ for s on APFS), NTFS trailing dots and stream suffixes.
+      const markers: boolean[] = [];
+      for (const name of [".gemination-browser-v1", ".GEMINATION-BROWſER-V1", ".gemination-browser-v1. ", ".gemination-browser-v1::$DATA"]) {
+        markers.push(await refused("write_file", { path: join("planted", name), content: "fixture\n" }));
+      }
+      const listed = paths(parseToolJson(await call("list_directory", { recursive: true, includeHidden: true, maxDepth: 5 })), "items");
+      expect({
+        read: await refused("read_file", { path: session }),
+        write: await refused("write_file", { path: join(profile, "Default", "Planted"), content: "fixture\n" }),
+        edit: await refused("edit_file", { path: session, target: "needle", replacement: "changed" }),
+        list: await refused("list_directory", { path: profile }),
+        markers,
+        listed,
+        content: paths(parseToolJson(await call("search_files", { pattern: "fixture-session-needle", mode: "content" })), "results"),
+        files: paths(parseToolJson(await call("search_files", { pattern: "Preferences", mode: "files" })), "results"),
+      }).toEqual({
+        read: true, write: true, edit: true, list: true, markers: [true, true, true, true],
+        listed: [dirname(control), control], content: [control], files: [control],
+      });
+      expect(readdirSync(join(profile, "Default"))).toEqual(["Preferences"]);
+      expect(readFileSync(session, "utf8")).toBe("fixture-session-needle\n");
+      expect(existsSync(join(workspace, "planted"))).toBe(false);
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test("git_inspect leaves a dedicated browser profile in the repository out of status and diffs, even when its marker is ignored", async () => {
+    const repo = join(realpathSync(workspaceDir), "repo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    // With the marker ignored, `git add -A` tracks the profile's other files without it.
+    writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
+    const profile = dedicatedDirectory(join(repo, "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    const session = join(profile, "Default", "Preferences");
+    const notes = join(repo, "notes.txt");
+    writeFileSync(session, "fixture-session-before\n");
+    writeFileSync(notes, "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture with a tracked profile");
+    runFixtureGit(repo, "config", "status.showUntrackedFiles", "all");
+    for (const state of ["staged", "unstaged"]) {
+      writeFileSync(session, `fixture-session-${state}\n`);
+      writeFileSync(notes, `public ${state}\n`);
+      if (state === "staged") runFixtureGit(repo, "add", "-A");
+    }
+    writeFileSync(join(profile, "Default", "Untracked State"), "fixture-session-untracked\n");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      const inspect = async (action: string, staged = false) => parseToolJson(await client.callTool({
+        name: "git_inspect", arguments: { action, staged, path: repo },
+      }));
+      const shown = (result: Record<string, unknown>) => ({
+        exitCode: result.exitCode,
+        public: String(result.stdout).includes("notes.txt"),
+        profile: /chosen profile|fixture-session/.test(String(result.stdout)),
+      });
+      expect([shown(await inspect("status")), shown(await inspect("diff")), shown(await inspect("diff", true))])
+        .toEqual(Array(3).fill({ exitCode: 0, public: true, profile: false }));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test("git_inspect leaves out a committed browser profile once its folder is moved away, staged or not", async () => {
+    const workspace = realpathSync(workspaceDir);
+    const repo = join(workspace, "repo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    // An ignored marker leaves Chromium's own files as the only trace in HEAD.
+    writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
+    const profile = dedicatedDirectory(join(repo, "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    writeFileSync(join(profile, "Local State"), "fixture-session-state\n");
+    writeFileSync(join(profile, "Default", "Preferences"), "fixture-session-preferences\n");
+    const notes = join(repo, "notes.txt");
+    writeFileSync(notes, "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture with a committed profile");
+    renameSync(profile, join(workspace, "moved profile"));
+    writeFileSync(notes, "public after\n");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      const inspect = async (action: string, staged = false) => parseToolJson(await client.callTool({
+        name: "git_inspect", arguments: { action, staged, path: repo },
+      }));
+      const shown = (result: Record<string, unknown>) => ({
+        exitCode: result.exitCode,
+        public: String(result.stdout).includes("notes.txt"),
+        profile: /chosen profile|fixture-session/.test(String(result.stdout)),
+      });
+      const unstaged = [shown(await inspect("status")), shown(await inspect("diff"))];
+      runFixtureGit(repo, "add", "-A");
+      const staged = [shown(await inspect("status")), shown(await inspect("diff", true))];
+      expect([...unstaged, ...staged]).toEqual(Array(4).fill({ exitCode: 0, public: true, profile: false }));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test("git_inspect from a subfolder leaves out a committed profile that moved away and still inspects a sibling folder", async () => {
+    const workspace = realpathSync(workspaceDir);
+    const repo = join(workspace, "repo");
+    for (const folder of ["sub", "sibling"]) mkdirSync(join(repo, folder), { recursive: true });
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
+    const profile = dedicatedDirectory(join(repo, "sub", "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    writeFileSync(join(profile, "Local State"), "fixture-session-state\n");
+    writeFileSync(join(profile, "Default", "Preferences"), "fixture-session-preferences\n");
+    for (const folder of ["sub", "sibling"]) writeFileSync(join(repo, folder, "notes.txt"), "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture with a profile committed in a subfolder");
+    renameSync(profile, join(workspace, "moved profile"));
+    for (const folder of ["sub", "sibling"]) writeFileSync(join(repo, folder, "notes.txt"), "public after\n");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      // Git runs in the requested folder, which here is not the worktree root.
+      const shown = async (folder: string, action: string) => {
+        const result = parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action, path: join(repo, folder) } }));
+        return {
+          exitCode: result.exitCode,
+          public: String(result.stdout).includes("notes.txt"),
+          profile: /chosen profile|fixture-session/.test(String(result.stdout)),
+        };
+      };
+      const views = [];
+      for (const folder of ["sub", "sibling"]) for (const action of ["status", "diff"]) views.push(await shown(folder, action));
+      expect(views).toEqual(Array(4).fill({ exitCode: 0, public: true, profile: false }));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
+  test("git_inspect keeps status and diff when a worktree reports more paths than half a mebibyte of status entries", async () => {
+    const repo = join(realpathSync(workspaceDir), "repo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    const notes = join(repo, "notes.txt");
+    writeFileSync(notes, "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture");
+    writeFileSync(notes, "public after\n");
+    // Each untracked entry takes 80 bytes of `status --porcelain=v1 -z`: 7,000 of them pass 512 KiB.
+    runFixtureGit(repo, "config", "status.showUntrackedFiles", "all");
+    const bulk = join(repo, "u".repeat(70));
+    mkdirSync(bulk);
+    for (let index = 0; index < 7_000; index++) writeFileSync(join(bulk, String(index).padStart(5, "0")), "");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      const shown = async (action: string) => {
+        const result = parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action, path: repo } }));
+        return { exitCode: result.exitCode, public: String(result.stdout).includes("notes.txt") };
+      };
+      expect([await shown("status"), await shown("diff")]).toEqual(Array(2).fill({ exitCode: 0, public: true }));
+    } finally {
+      await close();
+    }
+  }, 60_000);
 
   test("prevents rg flag injection, preserves $-replacements in edit_file, and blocks .git/config edits when --no-shell", async () => {
     const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
