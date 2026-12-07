@@ -308,6 +308,7 @@ type streamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage map[string]int `json:"usage"`
 }
 
 func TestSSEFramesCompletedTextAndAllowedToolCalls(t *testing.T) {
@@ -325,20 +326,30 @@ func TestSSEFramesCompletedTextAndAllowedToolCalls(t *testing.T) {
 		t.Fatalf("stream response = %d %q", response.StatusCode, response.Header.Get("Content-Type"))
 	}
 	frames := strings.Split(string(body), "\n\n")
-	if len(frames) != 6 || frames[4] != "data: [DONE]" || frames[5] != "" {
+	if len(frames) != 7 || frames[5] != "data: [DONE]" || frames[6] != "" {
 		t.Fatalf("SSE frames = %q", frames)
 	}
 
-	chunks := make([]streamChunk, 4)
-	for index, frame := range frames[:4] {
+	chunks := make([]streamChunk, 5)
+	for index, frame := range frames[:5] {
 		data, ok := strings.CutPrefix(frame, "data: ")
 		if !ok || json.Unmarshal([]byte(data), &chunks[index]) != nil {
 			t.Fatalf("invalid SSE frame = %q", frame)
 		}
 		chunk := chunks[index]
 		if !strings.HasPrefix(chunk.ID, "chatcmpl-") || chunk.ID != chunks[0].ID || chunk.Created < 1 || chunk.Created != chunks[0].Created ||
-			chunk.Object != "chat.completion.chunk" || chunk.Model != "gemini-web" || len(chunk.Choices) != 1 || chunk.Choices[0].Index != 0 {
+			chunk.Object != "chat.completion.chunk" || chunk.Model != "gemini-web" {
 			t.Fatalf("invalid chunk envelope = %+v", chunk)
+		}
+		if index == 4 {
+			if len(chunk.Choices) != 0 || chunk.Usage["prompt_tokens"] < 1 || chunk.Usage["completion_tokens"] < 1 ||
+				chunk.Usage["total_tokens"] != chunk.Usage["prompt_tokens"]+chunk.Usage["completion_tokens"] {
+				t.Fatalf("invalid SSE usage chunk = %+v", chunk)
+			}
+			continue
+		}
+		if len(chunk.Choices) != 1 || chunk.Choices[0].Index != 0 {
+			t.Fatalf("invalid chunk choice = %+v", chunk)
 		}
 		if index < 3 && chunk.Choices[0].FinishReason != nil {
 			t.Fatalf("stream finished early in frame %d", index)

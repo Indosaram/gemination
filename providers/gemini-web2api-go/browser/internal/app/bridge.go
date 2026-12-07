@@ -13,11 +13,14 @@ func FormatPrompt(messages, tools []map[string]any, toolChoice any, nonce string
 	return buildPrompt(messages, tools, toolChoice, nonce)
 }
 
-// FormatContinuationPrompt sends only the verified call's results. The preceding
-// turn in the same browser conversation already supplied the tool definitions.
+// FormatContinuationPrompt sends only the delta messages for a verified native
+// conversation turn, omitting tool instructions on tool-free turns.
 func FormatContinuationPrompt(messages []map[string]any, toolChoice any, nonce string) string {
 	mode, forced := parseToolChoice(toolChoice)
 	results := buildPrompt(messages, nil, nil, "")
+	if nonce == "" {
+		return results
+	}
 	return results + "\n\n" + toolCallInstructions(mode, forced, nonce)
 }
 

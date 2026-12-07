@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,9 @@ func TestContinuationChainsCanonicalOMPToolCallsBeyondFullPromptLimit(t *testing
 	const secondResult = "fixture read finished"
 	const html = `{"path":"index.html","content":"<main data-title=\"A & B\">ok</main>"}`
 	const largeOffset = `{"offset":9223372036854775807}`
+	const rawLimit = 96 << 10
+	t.Setenv(maxPromptBytesEnv, strconv.Itoa(rawLimit))
+	t.Setenv(contextCompactionEnv, "off")
 	history := []requestMessage{{Role: "user", Content: "earlier task " + strings.Repeat("x", 85<<10)}}
 	firstReply := "  preparing the files\n\n" + boundCall("write", html) + "\n\n" + boundCall("seek", largeOffset) + "\n\n" + boundCall("seek", `{"offset":0}`) + "\n"
 	g := startTestGateway(t, receiptPlan(1, firstReply))
@@ -81,7 +85,7 @@ func TestContinuationChainsCanonicalOMPToolCallsBeyondFullPromptLimit(t *testing
 	response, body = g.sendChat(t, receiptChat(partial))
 	assertAPIError(t, response, body, http.StatusBadRequest, "context_length_exceeded")
 	oversize := slices.Clone(history)
-	oversize[len(oversize)-1].Content = strings.Repeat("y", maxPromptBytes)
+	oversize[len(oversize)-1].Content = strings.Repeat("y", rawLimit)
 	response, body = g.sendChat(t, receiptChat(oversize))
 	assertAPIError(t, response, body, http.StatusBadRequest, "context_length_exceeded")
 	if runs := g.runs(t); runs != 1 {

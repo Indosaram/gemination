@@ -36,11 +36,13 @@ func (cache continuationCache) find(key continuationKey, now time.Time) *continu
 	return nil
 }
 
-func (cache *continuationCache) consume(key continuationKey) {
+func (cache *continuationCache) consume(key continuationKey) bool {
+	before := len(*cache)
 	*cache = slices.DeleteFunc(*cache, func(entry continuationReceipt) bool { return entry.key == key })
+	return len(*cache) != before
 }
 
-func (cache *continuationCache) remember(entry continuationReceipt, now time.Time) {
+func (cache *continuationCache) remember(entry continuationReceipt, now time.Time) bool {
 	conflict := false
 	*cache = slices.DeleteFunc(*cache, func(old continuationReceipt) bool {
 		if !now.Before(old.expires) {
@@ -54,13 +56,14 @@ func (cache *continuationCache) remember(entry continuationReceipt, now time.Tim
 	})
 	if conflict {
 		// Two fresh replies claim the same native chat or the same public history.
-		return
+		return false
 	}
 	if len(*cache) == maxContinuationReceipts {
 		*cache = slices.Delete(*cache, 0, 1)
 	}
 	entry.expires = now.Add(continuationTTL)
 	*cache = append(*cache, entry)
+	return true
 }
 
 // Bind even unrecognized client settings (including user and session identifiers).
@@ -85,20 +88,25 @@ func (s submission) transcriptKey(history []requestMessage, mode *webModeChoice)
 		return continuationKey{}, false
 	}
 	for _, msg := range history {
-		// Arguments are a JSON object encoded inside an OpenAI string. Normalize
-		// escapes, whitespace and object key order without rounding number literals.
-		msg.ToolCalls = slices.Clone(msg.ToolCalls)
-		for i := range msg.ToolCalls {
-			fn := &msg.ToolCalls[i].Function
-			args, ok := receiptObject([]byte(fn.Arguments), false)
-			if !ok {
-				return continuationKey{}, false
+		if len(msg.ToolCalls) == 0 {
+			// Normalize empty and nil tool-call slices identically across turns.
+			msg.ToolCalls = nil
+		} else {
+			// Arguments are a JSON object encoded inside an OpenAI string. Normalize
+			// escapes, whitespace and object key order without rounding number literals.
+			msg.ToolCalls = slices.Clone(msg.ToolCalls)
+			for i := range msg.ToolCalls {
+				fn := &msg.ToolCalls[i].Function
+				args, ok := receiptObject([]byte(fn.Arguments), false)
+				if !ok {
+					return continuationKey{}, false
+				}
+				canonical, err := json.Marshal(args)
+				if err != nil {
+					return continuationKey{}, false
+				}
+				fn.Arguments = string(canonical)
 			}
-			canonical, err := json.Marshal(args)
-			if err != nil {
-				return continuationKey{}, false
-			}
-			fn.Arguments = string(canonical)
 		}
 		if encoder.Encode(msg) != nil {
 			return continuationKey{}, false
@@ -107,11 +115,57 @@ func (s submission) transcriptKey(history []requestMessage, mode *webModeChoice)
 	return continuationKey(h.Sum(nil)), true
 }
 
+func (s submission) trailingFollowUp() []map[string]any {
+	if len(s.results) > 0 || len(s.history) < 2 || len(s.formatted) != len(s.history) {
+		return nil
+	}
+	pivot := -1
+	for i := len(s.history) - 1; i >= 0; i-- {
+		if s.history[i].Role == "assistant" {
+			pivot = i
+			break
+		}
+	}
+	if pivot < 0 || pivot >= len(s.history)-1 || len(s.history[pivot].ToolCalls) > 0 {
+		return nil
+	}
+	hasUser := false
+	for _, msg := range s.history[pivot+1:] {
+		switch msg.Role {
+		case "user":
+			hasUser = true
+		case "system", "developer":
+		default:
+			return nil
+		}
+	}
+	if !hasUser {
+		return nil
+	}
+	return s.formatted[pivot+1:]
+}
+
 func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, now time.Time) (string, *continuationReceipt) {
-	if len(s.results) == 0 {
+	if !s.trackConversation {
 		return s.prompt, nil
 	}
-	prefix := s.history[:len(s.history)-len(s.results)]
+	if len(s.results) > 0 {
+		prefix := s.history[:len(s.history)-len(s.results)]
+		key, ok := s.transcriptKey(prefix, mode)
+		if !ok {
+			return s.prompt, nil
+		}
+		receipt := cache.find(key, now)
+		if receipt == nil {
+			return s.prompt, nil
+		}
+		return app.FormatContinuationPrompt(s.results, s.tools.choice, s.tools.nonce), receipt
+	}
+	delta := s.trailingFollowUp()
+	if len(delta) == 0 {
+		return s.prompt, nil
+	}
+	prefix := s.history[:len(s.history)-len(delta)]
 	key, ok := s.transcriptKey(prefix, mode)
 	if !ok {
 		return s.prompt, nil
@@ -120,17 +174,21 @@ func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, n
 	if receipt == nil {
 		return s.prompt, nil
 	}
-	return app.FormatContinuationPrompt(s.results, s.tools.choice, s.tools.nonce), receipt
+	return app.FormatContinuationPrompt(delta, s.tools.choice, s.tools.nonce), receipt
 }
 
-func (s submission) rememberCalls(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, now time.Time) {
-	if len(s.history) == 0 || len(issued.ToolCalls) == 0 || conversation == nil || conversation.Turns >= maxConversationTurns {
-		return
+func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, now time.Time) bool {
+	if !s.trackConversation || len(s.history) == 0 || conversation == nil || conversation.Turns >= maxConversationTurns {
+		return false
 	}
-	key, ok := s.transcriptKey(append(s.history, issued), mode)
-	if ok {
-		cache.remember(continuationReceipt{key: key, browserContinuation: browserContinuation{
-			browserConversation: *conversation, ReplyHash: hex.EncodeToString(replyHash[:]),
-		}}, now)
+	if len(issued.ToolCalls) == 0 {
+		issued.ToolCalls = nil
 	}
+	key, ok := s.transcriptKey(append(slices.Clone(s.history), issued), mode)
+	if !ok {
+		return false
+	}
+	return cache.remember(continuationReceipt{key: key, browserContinuation: browserContinuation{
+		browserConversation: *conversation, ReplyHash: hex.EncodeToString(replyHash[:]),
+	}}, now)
 }

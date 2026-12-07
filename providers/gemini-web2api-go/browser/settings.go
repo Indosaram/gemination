@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -8,10 +9,15 @@ import (
 )
 
 const (
-	// A client budget below Gemini Apps' smallest published plan window,
-	// leaving room for formatting and tool instructions under maxPromptBytes.
-	defaultContextWindow = 16_384
-	defaultOutputTokens  = 4_096
+	// Default client budgets align with Gemini Web's ~160k token multi-turn
+	// operating envelope while keeping single-turn web paste bounded.
+	defaultContextWindow         = 163_840
+	defaultOutputTokens          = 16_384
+	defaultMaxPromptBytes        = 512 << 10
+	minConfigurablePromptBytes   = 4 << 10
+	maxConfigurablePromptBytes   = 4 << 20
+	maxPromptBytesEnv            = "GEMINATION_MAX_PROMPT_BYTES"
+	contextCompactionEnv         = "GEMINATION_CONTEXT_COMPACTION"
 )
 
 type modelLimits struct {
@@ -20,8 +26,10 @@ type modelLimits struct {
 }
 
 type gatewaySettings struct {
-	traffic trafficPolicy
-	limits  modelLimits
+	traffic           trafficPolicy
+	limits            modelLimits
+	maxPromptBytes    int
+	compactionEnabled bool
 }
 
 func gatewaySettingsFromEnv() (gatewaySettings, error) {
@@ -37,9 +45,19 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	if err != nil {
 		return gatewaySettings{}, err
 	}
+	maxPrompt, err := promptByteLimitFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
+	compaction, err := compactionFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
 	return gatewaySettings{
-		traffic: traffic,
-		limits:  modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
+		traffic:           traffic,
+		limits:            modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
+		maxPromptBytes:    maxPrompt,
+		compactionEnabled: compaction,
 	}, nil
 }
 
@@ -54,4 +72,27 @@ func tokenLimitFromEnv(name string, fallback uint64) (uint64, error) {
 		return 0, fmt.Errorf("%s must be a whole number from 1 through 9007199254740991", name)
 	}
 	return limit, nil
+}
+
+func promptByteLimitFromEnv() (int, error) {
+	value := strings.TrimSpace(os.Getenv(maxPromptBytesEnv))
+	if value == "" {
+		return defaultMaxPromptBytes, nil
+	}
+	limit, err := strconv.Atoi(value)
+	if err != nil || limit < minConfigurablePromptBytes || limit > maxConfigurablePromptBytes {
+		return 0, fmt.Errorf("%s must be an integer from %d through %d", maxPromptBytesEnv, minConfigurablePromptBytes, maxConfigurablePromptBytes)
+	}
+	return limit, nil
+}
+
+func compactionFromEnv() (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(contextCompactionEnv))) {
+	case "", "auto":
+		return true, nil
+	case "off":
+		return false, nil
+	default:
+		return false, errors.New(contextCompactionEnv + " must be auto or off")
+	}
 }

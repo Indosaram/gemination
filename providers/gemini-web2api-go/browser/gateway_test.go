@@ -50,7 +50,7 @@ func TestHealthAndAuthenticatedModelDiscovery(t *testing.T) {
 		t.Fatalf("model list = %s, error = %v", body, err)
 	}
 	model := list.Data[0]
-	if model.ID != "gemini-web" || model.Context != 16384 || model.Output != 4096 || model.Reasoning == nil || *model.Reasoning ||
+	if model.ID != "gemini-web" || model.Context != 163840 || model.Output != 16384 || model.Reasoning == nil || *model.Reasoning ||
 		strings.Join(model.InputModalities, ",") != "text" || strings.Join(model.OutputModalities, ",") != "text" {
 		t.Fatalf("model metadata = %+v", model)
 	}
@@ -514,7 +514,7 @@ func TestChatRejectsInvalidRequestsBeforeDriverStart(t *testing.T) {
 		{"orphan tool result", `{"model":"gemini-web","messages":[{"role":"tool","tool_call_id":"unknown","content":"result"}]}`, 400, "invalid_request"},
 		{"unknown tool choice", `{"model":"gemini-web","messages":[{"role":"user","content":"A question"}],"tool_choice":{"type":"function","function":{"name":"missing"}}}`, 400, "invalid_request"},
 		{"overlong body", strings.Repeat(" ", maxRequestBytes) + validChat, 413, "request_too_large"},
-		{"overlong prompt", strings.Replace(validChat, "What is next?", strings.Repeat("x", maxPromptBytes+1), 1), 400, "context_length_exceeded"},
+		{"overlong prompt", strings.Replace(validChat, "What is next?", strings.Repeat("x", defaultMaxPromptBytes+1), 1), 400, "context_length_exceeded"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

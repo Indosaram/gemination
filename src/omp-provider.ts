@@ -178,8 +178,8 @@ export default function (pi) {
       if (!Array.isArray(data)) throw new DiscoveryError("Invalid Gemination model list");
       return data.flatMap((model) => {
         if (typeof model?.id !== "string" || !model.id.trim()) return [];
-        const contextWindow = [model.max_model_len, model.context_length].find(isTokenLimit) ?? 16384;
-        const outputLimit = [model.max_output_tokens, model.max_completion_tokens, model.max_tokens].find(isTokenLimit) ?? 4096;
+        const contextWindow = [model.max_model_len, model.context_length].find(isTokenLimit) ?? 163840;
+        const outputLimit = [model.max_output_tokens, model.max_completion_tokens, model.max_tokens].find(isTokenLimit) ?? 16384;
         const supportsImages = Array.isArray(model.input_modalities) && model.input_modalities.includes("image");
         return [{
           id: model.id,
@@ -189,7 +189,7 @@ export default function (pi) {
           contextWindow,
           maxTokens: Math.min(outputLimit, contextWindow),
           reasoning: typeof model.reasoning === "boolean" ? model.reasoning : undefined,
-          compat: { supportsStore: false, supportsDeveloperRole: false },
+          compat: { supportsStore: false, supportsDeveloperRole: true, supportsUsageInStreaming: true },
         }];
       });
     },

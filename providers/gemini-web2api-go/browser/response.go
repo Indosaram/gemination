@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -17,7 +18,7 @@ type completionMessage struct {
 	ToolCalls []app.ToolCall
 }
 
-func writeCompletion(w http.ResponseWriter, stream bool, model string, message completionMessage) {
+func writeCompletion(w http.ResponseWriter, stream, includeUsage bool, model string, message completionMessage, usage map[string]int) {
 	id, created := app.NewCompletionID(), time.Now().Unix()
 	finishReason := "stop"
 	if len(message.ToolCalls) > 0 {
@@ -29,7 +30,11 @@ func writeCompletion(w http.ResponseWriter, stream bool, model string, message c
 		if len(message.ToolCalls) > 0 {
 			sse.SendToolCalls(message.ToolCalls)
 		}
-		sse.Finish(finishReason, nil)
+		var streamUsage map[string]int
+		if includeUsage {
+			streamUsage = usage
+		}
+		sse.Finish(finishReason, streamUsage)
 		return
 	}
 	responseMessage := map[string]any{"role": message.Role, "content": nil}
@@ -39,10 +44,14 @@ func writeCompletion(w http.ResponseWriter, stream bool, model string, message c
 	if len(message.ToolCalls) > 0 {
 		responseMessage["tool_calls"] = message.ToolCalls
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"id": id, "object": "chat.completion", "created": created, "model": model,
 		"choices": []map[string]any{{"index": 0, "message": responseMessage, "finish_reason": finishReason}},
-	})
+	}
+	if usage != nil {
+		payload["usage"] = usage
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type apiError struct {
@@ -56,9 +65,17 @@ func invalidRequest(message string) *apiError {
 	return &apiError{http.StatusBadRequest, "invalid_request_error", "invalid_request", message}
 }
 
+func promptTooLongError(limitBytes int) *apiError {
+	return &apiError{
+		http.StatusBadRequest,
+		"invalid_request_error",
+		"context_length_exceeded",
+		fmt.Sprintf("Formatted prompt exceeds the %d KiB byte limit.", limitBytes>>10),
+	}
+}
+
 var modelNotFound = &apiError{http.StatusNotFound, "invalid_request_error", "model_not_found", "The requested model is unavailable."}
 var browserBusy = &apiError{http.StatusTooManyRequests, "rate_limit_error", "browser_busy", "The browser is processing another request."}
-var promptTooLong = &apiError{http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", "Formatted prompt exceeds the 96 KiB byte limit."}
 
 func browserError(err error) *apiError {
 	switch {

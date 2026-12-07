@@ -15,7 +15,7 @@ func TestModelListingUsesConfiguredLimitsForEveryMode(t *testing.T) {
 	}{
 		{"overrides", " 24576 ", " 6144 ", 24576, 6144},
 		{"context below default output", "3072", "", 3072, 3072},
-		{"output only", "", "2048", 16384, 2048},
+		{"output only", "", "2048", 163840, 2048},
 		{"largest safe integers", "9007199254740991", "9007199254740991", 9007199254740991, 9007199254740991},
 	} {
 		t.Run(test.name, func(t *testing.T) {

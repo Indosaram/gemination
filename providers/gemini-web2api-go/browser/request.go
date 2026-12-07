@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	maxRequestBytes = 1 << 20
-	maxPromptBytes  = 96 << 10
+	// Accept up to 8 MiB transcripts so long multi-turn agent sessions can be
+	// continued natively or compacted cleanly without 413 rejections.
+	maxRequestBytes = 8 << 20
 )
 
 type chatRequest struct {
@@ -55,14 +56,17 @@ type responseFormat struct {
 }
 
 type submission struct {
-	model   string
-	prompt  string
-	stream  bool
-	tools   toolPolicy
-	effort  string
-	history []requestMessage
-	scope   continuationKey
-	results []map[string]any
+	model             string
+	prompt            string
+	stream            bool
+	includeUsage      bool
+	trackConversation bool
+	tools             toolPolicy
+	effort            string
+	history           []requestMessage
+	formatted         []map[string]any
+	scope             continuationKey
+	results           []map[string]any
 }
 
 func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiError) {
@@ -103,18 +107,34 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 	if strings.TrimSpace(prompt) == "" {
 		return submission{}, invalidRequest("Messages must contain text or tool calls.")
 	}
-	s := submission{model: request.Model, prompt: prompt, stream: request.Stream, tools: tools, effort: request.ReasoningEffort}
-	if len(tools.allowed) > 0 {
-		if scope, ok := continuationScope(data); ok {
-			s.scope, s.history = scope, history
-			s.results = results
-		}
-	}
-	// Only a complete batch could replace the full prompt with a shorter one.
-	if len(s.results) == 0 && len(prompt) > maxPromptBytes {
-		return submission{}, promptTooLong
+	scope, scopeOK := continuationScope(data)
+	s := submission{
+		model:             request.Model,
+		prompt:            prompt,
+		stream:            request.Stream,
+		includeUsage:      request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
+		trackConversation: scopeOK && (len(tools.allowed) > 0 || hasSessionScope(data) || len(history) > 1),
+		tools:             tools,
+		effort:            request.ReasoningEffort,
+		history:           history,
+		formatted:         messages,
+		scope:             scope,
+		results:           results,
 	}
 	return s, nil
+}
+
+func hasSessionScope(body []byte) bool {
+	fields, ok := receiptObject(body, true)
+	if !ok {
+		return false
+	}
+	for _, key := range []string{"prompt_cache_key", "user"} {
+		if value, exists := fields[key].(string); exists && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (r chatRequest) checkOptions() *apiError {

@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,13 +20,16 @@ var geminiErrorReplies = map[string]bool{
 }
 
 type gateway struct {
-	keyDigest [sha256.Size]byte
-	driver    browserDriver
-	policy    trafficPolicy
-	limits    modelLimits
-	now       func() time.Time
-	sorryPath string
-	active    chan struct{}
+	keyDigest         [sha256.Size]byte
+	driver            browserDriver
+	policy            trafficPolicy
+	limits            modelLimits
+	maxPromptBytes    int
+	compactionEnabled bool
+	now               func() time.Time
+	sorryPath         string
+	continuationPath  string
+	active            chan struct{}
 	// The fields below belong to the request that holds active.
 	receipts           continuationCache
 	errorReplies       int // consecutive turns Gemini ended with an error sentence
@@ -40,45 +43,52 @@ type gateway struct {
 }
 
 func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, now func() time.Time) *gateway {
+	contPath := continuationStorePath(settings.traffic.stateDir, driver.accountLock)
 	return &gateway{
-		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits, now: now,
-		sorryPath: googleCooldownPath(settings.traffic.stateDir),
-		active:    make(chan struct{}, 1),
+		keyDigest:         sha256.Sum256([]byte(apiKey)),
+		driver:            driver,
+		policy:            settings.traffic,
+		limits:            settings.limits,
+		maxPromptBytes:    settings.maxPromptBytes,
+		compactionEnabled: settings.compactionEnabled,
+		now:               now,
+		sorryPath:         googleCooldownPath(settings.traffic.stateDir),
+		continuationPath:  contPath,
+		receipts:          loadContinuationCache(contPath, now()),
+		active:            make(chan struct{}, 1),
 	}
 }
 
 func (g *gateway) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		mode := "off"
+		if g.compactionEnabled {
+			mode = "auto"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":             "ok",
+			"context_window":     g.limits.contextWindow,
+			"max_output_tokens":  g.limits.outputTokens,
+			"max_prompt_bytes":   g.maxPromptBytes,
+			"context_compaction": mode,
+		})
 	})
 	mux.HandleFunc("GET /v1/models", g.authenticated(g.listModels))
 	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.complete))
 	return mux
 }
 
-func (g *gateway) authenticated(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !g.authorized(r) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeAPIError(w, &apiError{http.StatusUnauthorized, "authentication_error", "invalid_api_key", "A valid Bearer API key is required."})
-			return
+func (g *gateway) fitPrompt(request submission, rawPrompt string, receipt *continuationReceipt) (string, compactionResult, *apiError) {
+	if len(rawPrompt) <= g.maxPromptBytes {
+		return rawPrompt, compactionResult{}, nil
+	}
+	if receipt == nil && g.compactionEnabled {
+		if compacted, ok := compactSubmission(request, g.maxPromptBytes); ok {
+			return compacted.prompt, compacted, nil
 		}
-		next(w, r)
 	}
-}
-
-func (g *gateway) authorized(r *http.Request) bool {
-	headers := r.Header.Values("Authorization")
-	if len(headers) != 1 {
-		return false
-	}
-	scheme, token, found := strings.Cut(headers[0], " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") || token == "" {
-		return false
-	}
-	digest := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare(digest[:], g.keyDigest[:]) == 1
+	return "", compactionResult{}, promptTooLongError(g.maxPromptBytes)
 }
 
 func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
@@ -105,9 +115,10 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, browserBusy)
 		return
 	}
-	prompt, receipt := request.selectPrompt(g.receipts, choice, g.now())
-	if len(prompt) > maxPromptBytes {
-		writeAPIError(w, promptTooLong)
+	selected, receipt := request.selectPrompt(g.receipts, choice, g.now())
+	prompt, compacted, problem := g.fitPrompt(request, selected, receipt)
+	if problem != nil {
+		writeAPIError(w, problem)
 		return
 	}
 	if g.refuseDuringCooldown(w) {
@@ -136,9 +147,11 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 			continuation = &receipt.browserContinuation
 		} else {
 			// The spacing wait can outlive the receipt.
-			prompt = request.prompt
-			if len(prompt) > maxPromptBytes {
-				writeAPIError(w, promptTooLong)
+			receipt = nil
+			compacted = compactionResult{}
+			prompt, compacted, problem = g.fitPrompt(request, request.prompt, nil)
+			if problem != nil {
+				writeAPIError(w, problem)
 				return
 			}
 		}
@@ -154,7 +167,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	reply, err := g.driver.run(ctx, driverInput{
 		Prompt:              prompt,
 		TurnNonce:           request.tools.nonce,
-		IncludeConversation: len(request.history) > 0,
+		IncludeConversation: request.trackConversation,
 		Continuation:        continuation,
 		AllowResend:         continuation == nil && g.errorReplies == 0,
 		MinSendIntervalMS:   (min(g.policy.minInterval, browserTimeout) + time.Millisecond - 1).Milliseconds(),
@@ -162,9 +175,9 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		WebModel:            choice,
 		ListModels:          listModels,
 	}, lease)
-	if continuation != nil {
+	if continuation != nil && g.receipts.consume(receipt.key) {
 		// Even a failed send may have advanced the native conversation.
-		g.receipts.consume(receipt.key)
+		saveContinuationCache(g.continuationPath, g.receipts, g.now())
 	}
 	// A failed driver may have sent before losing the reply. Keep the full
 	// interval from its exit when it cannot report a verified send.
@@ -215,9 +228,21 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	if !parsed.hasRejectionNote {
 		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
 		replyHash := sha256.Sum256([]byte(reply.text))
-		request.rememberCalls(&g.receipts, choice, issued, reply.conversation, replyHash, g.now())
+		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, g.now()) {
+			saveContinuationCache(g.continuationPath, g.receipts, g.now())
+		}
 	}
-	writeCompletion(w, request.stream, request.model, completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls})
+	if continuation != nil {
+		w.Header().Set("X-Gemination-Continuation", "hit")
+	} else {
+		w.Header().Set("X-Gemination-Continuation", "new")
+	}
+	if compacted.compactedTurns > 0 {
+		w.Header().Set("X-Gemination-Compacted-Turns", strconv.Itoa(compacted.compactedTurns))
+	}
+	msg := completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
+	usage := estimateCompletionUsage(prompt, msg)
+	writeCompletion(w, request.stream, request.includeUsage, request.model, msg, usage)
 }
 
 var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_error", "google_sorry_cooldown", "Google reported unusual traffic from this network; no account sends until the cooldown ends."}
