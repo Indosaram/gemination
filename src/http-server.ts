@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -46,6 +46,8 @@ import type { ProcessManager } from "./process-manager.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import {
   AuditLogger,
+  buildSanitizedChildEnv,
+  canonicalizePath,
   getSensitiveDeniedPaths,
   isPathInside,
   resolveSafePath,
@@ -604,7 +606,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           }
           let canonicalRoot = baseRoot;
           try {
-            canonicalRoot = realpathSync(baseRoot);
+            canonicalRoot = canonicalizePath(baseRoot);
           } catch {
             // Keep baseRoot.
           }

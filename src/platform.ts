@@ -32,13 +32,20 @@ export function resolveShellCommand(
     return [comspec, "/d", "/s", "/c", command];
   }
 
+  // Non-login shells on purpose: `-l` sources the user's profile chain
+  // (`/etc/zprofile` -> `~/.zprofile`), and a profile entry that shells out
+  // (a `brew shellenv`, a version-manager hook) blocks forever when the
+  // command's cwd is a FileProvider/iCloud-managed tree. Because
+  // run_command/start_process inherit `buildSanitizedChildEnv()`, PATH is
+  // already forwarded from the server, so nothing is gained by re-sourcing
+  // the profile per invocation.
   const candidates = [process.env.SHELL?.trim(), "/bin/zsh", "/bin/bash", "/bin/sh"];
   for (const candidate of candidates) {
     if (candidate && existsSync(candidate)) {
-      return [candidate, "-lc", command];
+      return [candidate, "-c", command];
     }
   }
-  return ["/bin/sh", "-lc", command];
+  return ["/bin/sh", "-c", command];
 }
 
 export function getGitNullHooksPath(platform: SupportedPlatform = process.platform): string {
