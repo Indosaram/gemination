@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix, resolve, sep } from "node:path";
+import { profileMarker } from "./chromium-settings.ts";
 import { getGitNullHooksPath } from "./platform.ts";
 import { assertApprovedPath, buildSanitizedChildEnv, getSensitiveDeniedPaths, isPathInside, SecurityError } from "./security.ts";
 import type { GeminationConfig } from "./types.ts";
@@ -222,12 +223,30 @@ export async function openApprovedGitRepository(
       throw new SecurityError("Git index cannot be verified");
     }
   };
+  // Dedicated browser profiles in the worktree stay out of status and diff
+  // wherever their marker is: tracked, untracked or ignored, since Git reports
+  // a profile's tracked files even when its marker is ignored. Git prints the
+  // paths relative to the worktree, as `top` pathspecs take them.
+  const dedicatedProfiles = async (): Promise<string[]> => {
+    const listed = await run([...repoGit, "ls-files", "-z", "--full-name", "--cached", "--others", "--", `:(top,glob,icase)**/${profileMarker}`],
+      cwd, repoEnv, options.timeoutMs, DISCOVERY_LIMIT_BYTES);
+    if (listed.timedOut || listed.stdoutTruncated || listed.exitCode !== 0) {
+      throw new SecurityError("Git could not list dedicated browser profiles");
+    }
+    return listed.stdout.split("\0").filter(Boolean).map((marker) => {
+      const profile = posix.dirname(marker);
+      // Undecodable bytes become U+FFFD, and an exclusion for that text would miss the profile.
+      if (profile === "." || marker.includes("\uFFFD")) throw new SecurityError("Git could not list dedicated browser profiles");
+      return `${exclude}${profile}`;
+    });
+  };
   return {
     async read(request) {
       const exclusions = verifyRepository()
         .filter((path) => isPathInside(path, worktree, process.platform, CASE_INSENSITIVE_PATHS))
         .map((path) => `${exclude}${path.split(sep).filter(Boolean).slice(worktreeDepth).join("/")}`);
       await verifySharedIndex();
+      if (request.action === "status" || request.action === "diff") exclusions.push(...await dedicatedProfiles());
       const filterEnv = await neutralizeRepositoryFilters();
       const result = await run([...repoGit, ...gitArgs(request, exclusions)],
         cwd, { ...repoEnv, ...filterEnv }, options.timeoutMs, options.config.maxOutputBytes);

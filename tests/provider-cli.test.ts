@@ -236,6 +236,37 @@ test.if(process.platform === "darwin")("a Chromium gateway refuses an empty dedi
   expect(result.stderr.toString()).toContain("belongs to another user");
 });
 
+test.if(process.platform === "darwin")("a Chromium gateway removes a macOS access list that a new dedicated directory inherits and refuses one added later", () => {
+  const parent = join(root, "shared parent");
+  mkdirSync(parent);
+  const allowOthers = (path: string, rights: string) => expect(Bun.spawnSync(["/bin/chmod", "+a", `group:everyone allow ${rights}`, path]).exitCode).toBe(0);
+  const accessList = (path: string) => Bun.spawnSync(["/bin/ls", "-lde", path]).stdout.toString().split("\n").slice(1).filter(Boolean);
+  allowOthers(parent, "list,search,readattr,file_inherit,directory_inherit");
+  const profile = join(parent, "profile");
+  const report = join(root, "gateway.txt");
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, `require('node:fs').writeFileSync(${JSON.stringify(report)}, process.env.GEMINATION_BROWSER_PROFILE_DIR);`);
+  const serve = () => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  expect(serve().exitCode).toBe(0);
+  expect({ report: readFileSync(report, "utf8"), accessList: accessList(profile) }).toEqual({ report: profile, accessList: [] });
+  rmSync(report);
+  allowOthers(profile, "list,search,readattr");
+  expect([serve(), serve()].map(({ exitCode, stderr }) => ({ exitCode, refused: stderr.toString().includes("Other users can open") })))
+    .toEqual([{ exitCode: 1, refused: true }, { exitCode: 1, refused: true }]);
+  expect(existsSync(report)).toBe(false);
+}, 30_000);
+
+test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker another account owns", () => {
+  const profile = join(root, "claimed");
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const serve = () => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  expect(serve().exitCode).toBe(0);
+  // LOCAL SERVICE stands for another account that wrote the marker.
+  const setOwner = Bun.spawnSync(["icacls", join(profile, ".gemination-browser-v1"), "/setowner", "*S-1-5-19"], { stdout: "pipe", stderr: "pipe" });
+  expect({ exitCode: setOwner.exitCode, output: `${setOwner.stdout}${setOwner.stderr}` }).toMatchObject({ exitCode: 0 });
+  const refused = serve();
+  expect({ exitCode: refused.exitCode, otherOwner: refused.stderr.toString().includes("belongs to another user") }).toEqual({ exitCode: 1, otherOwner: true });
+}, 30_000);
+
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
   const platform = process.platform;
   const installDir = platform === "win32" ? join(root, "Citro Labs", "ego lite", "Application") : join(root, "Applications", "ego lite.app", "Contents", "MacOS");

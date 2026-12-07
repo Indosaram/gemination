@@ -1303,6 +1303,45 @@ console.log("written");`;
     }
   }, 30_000);
 
+  test("git_inspect leaves a dedicated browser profile in the repository out of status and diffs, even when its marker is ignored", async () => {
+    const repo = join(realpathSync(workspaceDir), "repo");
+    mkdirSync(repo);
+    runFixtureGit(repo, "init", "-q", "-b", "main");
+    // With the marker ignored, `git add -A` tracks the profile's other files without it.
+    writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
+    const profile = dedicatedDirectory(join(repo, "chosen profile"), process.execPath);
+    mkdirSync(join(profile, "Default"));
+    const session = join(profile, "Default", "Preferences");
+    const notes = join(repo, "notes.txt");
+    writeFileSync(session, "fixture-session-before\n");
+    writeFileSync(notes, "public before\n");
+    runFixtureGit(repo, "add", "-A");
+    runFixtureGit(repo, "commit", "-qm", "fixture with a tracked profile");
+    runFixtureGit(repo, "config", "status.showUntrackedFiles", "all");
+    for (const state of ["staged", "unstaged"]) {
+      writeFileSync(session, `fixture-session-${state}\n`);
+      writeFileSync(notes, `public ${state}\n`);
+      if (state === "staged") runFixtureGit(repo, "add", "-A");
+    }
+    writeFileSync(join(profile, "Default", "Untracked State"), "fixture-session-untracked\n");
+
+    const { client, close } = await connectTestClient({ allowWrite: false, allowShell: false });
+    try {
+      const inspect = async (action: string, staged = false) => parseToolJson(await client.callTool({
+        name: "git_inspect", arguments: { action, staged, path: repo },
+      }));
+      const shown = (result: Record<string, unknown>) => ({
+        exitCode: result.exitCode,
+        public: String(result.stdout).includes("notes.txt"),
+        profile: /chosen profile|fixture-session/.test(String(result.stdout)),
+      });
+      expect([shown(await inspect("status")), shown(await inspect("diff")), shown(await inspect("diff", true))])
+        .toEqual(Array(3).fill({ exitCode: 0, public: true, profile: false }));
+    } finally {
+      await close();
+    }
+  }, 30_000);
+
   test("prevents rg flag injection, preserves $-replacements in edit_file, and blocks .git/config edits when --no-shell", async () => {
     const { client, close } = await connectTestClient({ allowWrite: true, allowShell: false });
     try {
