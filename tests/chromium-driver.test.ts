@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { CdpPipe } from "../src/cdp-pipe.ts";
 import { ChromiumSession } from "../src/chromium-driver.ts";
 import { ChromiumTab } from "../src/cdp-tab.ts";
 import { family, findChromium } from "../src/chromium-settings.ts";
@@ -93,4 +94,29 @@ for (const kind of kinds) {
       expect(fixture.events).toEqual([]);
     } finally { await removeMockCliDir(dir); }
   }, 20_000);
+  test(`${kind}: a locator waits for one attached element even when it is not displayed`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-locator-"));
+    using fixture = interceptLocalPages();
+    const pipe = await CdpPipe.launch(fixtureLaunch(executable, dir, headless), AbortSignal.timeout(15_000));
+    try {
+      const tab = await ChromiumTab.create(pipe, { email, refusal: {} });
+      await tab.navigate("https://gemini.google.com/app");
+      const mark = tab.locator("model-response .response-footer.complete");
+      const addReply = () => tab.evaluate(() => {
+        document.body.insertAdjacentHTML("beforeend", '<model-response><div class="response-footer complete"></div></model-response>');
+      }, undefined);
+      // Nothing matches yet, so the wait must run out rather than pass as hidden.
+      await expect(mark.waitFor({ state: "attached", timeout: 300 })).rejects.toThrow("locator timed out");
+      await addReply();
+      await mark.waitFor({ state: "attached", timeout: 5_000 });
+      // The empty footer is in the document but has no size.
+      await expect(mark.waitFor({ state: "visible", timeout: 300 })).rejects.toThrow("locator timed out");
+      await addReply();
+      await expect(mark.waitFor({ state: "attached", timeout: 5_000 })).rejects.toThrow("ambiguous_browser_control");
+      expect(fixture.events).toEqual([]);
+    } finally {
+      await pipe.close();
+      await removeMockCliDir(dir);
+    }
+  }, 30_000);
 }

@@ -53,8 +53,15 @@ export class ChromiumLocator {
     if (result.count > 1) throw new BrowserDriverError("ambiguous_browser_control");
     return result.value === true;
   }
-  async waitFor({ state, timeout }: Timing & { readonly state: "visible" | "hidden" }) {
-    await this.until(async () => (await this.isVisible()) === (state === "visible") ? { done: true, value: undefined } : { done: false }, timeout);
+  // As in Playwright, attached needs one match in the document, displayed or not.
+  async waitFor({ state, timeout }: Timing & { readonly state: "attached" | "visible" | "hidden" }) {
+    const reached = async () => {
+      if (state !== "attached") return (await this.isVisible()) === (state === "visible");
+      const count = await this.count();
+      if (count > 1) throw new BrowserDriverError("ambiguous_browser_control");
+      return count === 1;
+    };
+    await this.until(async () => await reached() ? { done: true, value: undefined } : { done: false }, timeout);
   }
   private perform<A, R>(fn: (node: HTMLElement, arg: A) => R, arg: A, timeout: number | undefined, action = false) {
     return this.until(async () => {
