@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,33 +26,47 @@ export interface CorePaths {
   cargo: string | null;
 }
 
-function candidateBinaries(): string[] {
+export function rotationBinaryName(platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? "rotation-core.exe" : "rotation-core";
+}
+
+export function candidateCoreBinaries(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const binName = rotationBinaryName(platform);
   const candidates: string[] = [];
-  const override = process.env.GEMINATION_ROTATION_CORE?.trim();
+  const override = env.GEMINATION_ROTATION_CORE?.trim();
   if (override) candidates.push(override);
-  candidates.push(join(CORE_CRATE_DIR, "bin", "rotation-core"));
-  const targetDir = process.env.CARGO_TARGET_DIR?.trim();
+  candidates.push(join(CORE_CRATE_DIR, "bin", binName));
+  const targetDir = env.CARGO_TARGET_DIR?.trim();
   if (targetDir) {
-    candidates.push(join(targetDir, "release", "rotation-core"));
-    candidates.push(join(targetDir, "debug", "rotation-core"));
+    candidates.push(join(targetDir, "release", binName));
+    candidates.push(join(targetDir, "debug", binName));
   }
-  candidates.push(join(CORE_CRATE_DIR, "target", "release", "rotation-core"));
+  candidates.push(join(CORE_CRATE_DIR, "target", "release", binName));
   return candidates;
 }
 
 function findCargo(): string | null {
   const fromPath = Bun.which("cargo");
   if (fromPath) return fromPath;
-  for (const home of [process.env.CARGO_HOME, join(process.env.HOME ?? "", ".cargo")]) {
+  const cargoName = process.platform === "win32" ? "cargo.exe" : "cargo";
+  const userHome = process.env.HOME || process.env.USERPROFILE;
+  const cargoHomes = [
+    process.env.CARGO_HOME?.trim(),
+    userHome ? join(userHome, ".cargo") : undefined,
+  ];
+  for (const home of cargoHomes) {
     if (!home) continue;
-    const candidate = join(home, "bin", "cargo");
+    const candidate = join(home, "bin", cargoName);
     if (existsSync(candidate)) return candidate;
   }
   return null;
 }
 
 export function resolveCorePaths(): CorePaths {
-  const binary = candidateBinaries().find((path) => existsSync(path)) ?? null;
+  const binary = candidateCoreBinaries().find((path) => existsSync(path)) ?? null;
   return { binary, cargo: findCargo() };
 }
 
@@ -69,6 +83,34 @@ function cargoEnv(): Record<string, string> {
 }
 
 /**
+ * Synchronously copy a built sidecar binary into place via a same-directory temp file.
+ * Ensures executable permissions on POSIX and avoids ETXTBSY / partial writes.
+ */
+export function installBuiltBinary(
+  source: string,
+  destination: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  mkdirSync(dirname(destination), { recursive: true });
+  const tempDest = `${destination}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    copyFileSync(source, tempDest);
+    if (platform !== "win32") {
+      chmodSync(tempDest, 0o755);
+    }
+    renameSync(tempDest, destination);
+  } catch (err) {
+    try {
+      rmSync(tempDest, { force: true });
+    } catch {
+      // Best-effort cleanup of the staged temp file.
+    }
+    throw err;
+  }
+  return destination;
+}
+
+/**
  * Build the sidecar with cargo into `crates/rotation-core/bin/rotation-core`.
  * Returns the binary path. Throws a message naming the fix when cargo is unavailable.
  */
@@ -81,7 +123,7 @@ export function buildRotationCore(): string {
   }
   const outDir = join(CORE_CRATE_DIR, "bin");
   mkdirSync(outDir, { recursive: true });
-  const builtName = process.platform === "win32" ? "rotation-core.exe" : "rotation-core";
+  const builtName = rotationBinaryName();
   const targetDir = process.env.CARGO_TARGET_DIR?.trim();
   const built = targetDir
     ? join(targetDir, "release", builtName)
@@ -104,8 +146,7 @@ export function buildRotationCore(): string {
     );
   }
   const destination = join(outDir, builtName);
-  Bun.write(destination, Bun.file(built));
-  return destination;
+  return installBuiltBinary(built, destination);
 }
 
 export function ensureRotationCore(): string {
