@@ -55,8 +55,8 @@ function createSnapshotTurn() {
     const last = owners(chat).nth(turns);
     const query = last.locator("user-query").filter({ hasText: nonce });
     snapshotRequire(await query.count() === 1 && await query.isVisible());
-    const folded = query.locator('[aria-expanded="false"], .collapsed, [data-state="collapsed"], button[aria-label*="Expand" i], button[aria-label*="펼치"]');
-    snapshotRequire(!await visibleMatch(folded));
+    // Gemini folds a long question on screen but keeps every line in the
+    // document. Each line is compared; the fold is never expanded.
     const content = query.locator(".query-text");
     snapshotRequire(await snapshotTextMatches(content, ".query-text-line", request.prompt, deadline, ".cdk-visually-hidden"));
     const match = owners(chat).filter({ has: marked });

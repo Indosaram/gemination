@@ -9,8 +9,34 @@ function escapeText(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+// The hidden attribute and display: none leave an element and its text out of
+// the rendering. A zero-width box is rendered, so its text stays in innerText,
+// but it is not visible.
+const unrendered = '[hidden], [style*="display: none"]';
+
 function displayed(element: Element): boolean {
-  return element.closest('[hidden],[aria-hidden="true"]') === null;
+  return element.closest(`${unrendered}, [aria-hidden="true"]`) === null &&
+    !(element.getAttribute("style") ?? "").split(";").some(rule => rule.trim() === "width: 0");
+}
+
+function shownText(node: Node): string {
+  if (node.nodeType === 3) return node.textContent ?? "";
+  if (node.nodeType !== 1 || (node as Element).matches(unrendered)) return "";
+  return Array.from(node.childNodes, shownText).join("");
+}
+
+// Chrome's innerHTML: attribute values escape & " U+00A0 < >, text escapes
+// & < > U+00A0, and a void element has no end tag.
+const voidElements = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+const escapes: Record<string, string> = { "&": "&amp;", "\"": "&quot;", "<": "&lt;", ">": "&gt;", "\u00a0": "&nbsp;" };
+function markup(node: Node): string {
+  if (node.nodeType === 3) return (node.textContent ?? "").replace(/[&<>\u00a0]/g, c => escapes[c] ?? c);
+  if (node.nodeType === 8) return `<!--${node.textContent ?? ""}-->`;
+  if (node.nodeType !== 1) return "";
+  const element = node as Element;
+  const tag = element.localName;
+  const attributes = Array.from(element.attributes, a => ` ${a.name}="${a.value.replace(/[&"<>\u00a0]/g, c => escapes[c] ?? c)}"`).join("");
+  return `<${tag}${attributes}>` + (voidElements.has(tag) ? "" : Array.from(element.childNodes, markup).join("") + `</${tag}>`);
 }
 
 // These documents are inert fixtures. CSS queries resolve afresh, just as a
@@ -20,9 +46,9 @@ class Locator {
   locator(selector: string): Locator {
     return new Locator(() => this.elements().flatMap(e => this.page.select(e, selector)), this.page);
   }
-  filter({ hasText, has }: { readonly hasText?: string; readonly has?: Locator }): Locator {
+  filter({ hasText, has, visible }: { readonly hasText?: string; readonly has?: Locator; readonly visible?: boolean }): Locator {
     return new Locator(() => this.elements().filter(e => (hasText === undefined || e.textContent?.includes(hasText)) &&
-      (!has || has.elements().some(child => e.contains(child)))), this.page);
+      (!has || has.elements().some(child => e.contains(child))) && (visible === undefined || displayed(e) === visible)), this.page);
   }
   nth(i: number): Locator { return new Locator(() => this.elements().slice(i, i + 1), this.page); }
   count(): number { return this.elements().length; }
@@ -33,10 +59,12 @@ class Locator {
     return e;
   }
   getAttribute(name: string): string | null { return this.one().getAttribute(name); }
-  innerText(): string { return this.one().textContent ?? ""; }
+  innerText(): string { return shownText(this.one()); }
+  innerHTML(): string { return Array.from(this.one().childNodes, markup).join(""); }
   textContent(): string | null { return this.one().textContent; }
   waitFor({ state }: { readonly state: string }): void {
-    if (this.isVisible() !== (state === "visible")) throw new Error("timed out waiting for fixture element");
+    const ready = state === "attached" ? this.count() > 0 : state === "detached" ? this.count() === 0 : this.isVisible() === (state === "visible");
+    if (!ready) throw new Error("timed out waiting for fixture element");
   }
   fill(value: string): void { this.page.input(this.one(), "fill", value); }
   click(): void { this.page.input(this.one(), "click"); }
@@ -44,13 +72,20 @@ class Locator {
   evaluate(): never { return this.page.evaluate(); }
 }
 
-// A user turn as Gemini renders it: the question's lines after its screen-reader label.
+// A user turn as Gemini renders it: the question's lines after its
+// screen-reader label. A question longer than four lines is folded on screen,
+// with an expand control, yet every line stays in the document. A finished
+// response's footer is marked complete; its actions have no copy button.
 export function exchange(query: string, body: string): string {
-  const rows = query.split("\n").map(s => `<p class="query-text-line">${escapeText(s)}</p>`).join("");
+  const lines = query.split("\n");
+  const rows = lines.map(s => `<p class="query-text-line">${escapeText(s)}</p>`).join("");
   const label = '<span class="cdk-visually-hidden screen-reader-user-query-label">You said </span>';
-  return `<div class="conversation-container"><user-query><div class="query-text">${label}${rows}</div></user-query>` +
+  const folded = lines.length > 4;
+  return `<div class="conversation-container"><user-query><div class="query-text${folded ? " collapsed" : ""}">${label}${rows}</div>` +
+    `${folded ? '<button aria-label="Expand" aria-expanded="false"></button>' : ""}</user-query>` +
     `<model-response><message-content><div class="markdown">${body}</div></message-content>` +
-    `<message-actions><copy-button><button>Copy</button></copy-button></message-actions></model-response></div>`;
+    '<message-actions><button aria-label="Good response"></button><button aria-label="Bad response"></button></message-actions>' +
+    '<div class="response-footer complete"></div></model-response></div>';
 }
 
 export class FixtureBrowser {
@@ -97,7 +132,7 @@ export class SnapshotChat {
     throw new Error("Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.");
   }
   select(root: ParentNode, selector: string): Element[] {
-    return Array.from(root.querySelectorAll(selector.replaceAll(":enabled", ":not([disabled])").replaceAll(":not(:visible)", "[hidden]")));
+    return Array.from(root.querySelectorAll(selector.replaceAll(":enabled", ":not([disabled])")));
   }
   locator(selector: string): Locator {
     if (/^e\d+$/.test(selector)) {

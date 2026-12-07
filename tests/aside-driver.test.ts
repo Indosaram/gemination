@@ -414,7 +414,7 @@ test.each([
         evaluate: <T>(read: (input: never) => T, input?: unknown, options?: EvaluateOptions) => evaluateInPage(read, address, { ...options, input, now: () => now, send: () => { sent = true; now = sentAt; } }),
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
-            if (sent && selector.includes("copy-button")) {
+            if (sent && selector.includes("response-footer")) {
               address = sorryPage;
               waits++;
               throw new Error(`locator.waitFor: timed out after ${timeout}ms waiting for Locator@${selector} to be visible`);
@@ -463,7 +463,7 @@ test.each([
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             // The reply completes 500 ms before the deadline.
-            if (sent && selector.includes("copy-button")) now = 109_500;
+            if (sent && selector.includes("response-footer")) now = 109_500;
             if (sent && step === "waitFor" && selector.includes("mavatar")) timedOut(step, timeout);
           },
           count: () => Number(sent && selector === "model-response"),
@@ -906,8 +906,8 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
         locator: (selector: string) => ({
           waitFor: ({ timeout }: { timeout: number }) => {
             if (first && firstAccountHidden && selector.startsWith("a.mavatar-footer-left")) return expire(timeout, "the account link to be visible");
-            if (!selector.includes("copy-button")) return;
-            // The original's toolbar unmounts once the race has seen it.
+            if (!selector.includes("response-footer")) return;
+            // The original's completion mark detaches once the race has seen it.
             if (first && firstToolbarWaits !== undefined && firstToolbarWaits-- <= 0) return expire(timeout, `Locator@${selector} to be visible`);
             // Google's refusal replaces the original while the chats race.
             if (!first && redirectFirstDuringRace) firstHref = sorryPage;
@@ -915,7 +915,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             if (firstProgress() && firstProgress() !== "chat ID only") answer = firstText;
             if (answer !== undefined) {
               if (!first || !slowFirstToolbar) return;
-              // The original's toolbar is visible, but its wait reports after the replacement's.
+              // The original is marked complete, but its wait reports after the replacement's.
               const { promise, resolve } = Promise.withResolvers<void>();
               setTimeout(resolve);
               return promise;
@@ -923,10 +923,9 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             timeouts.push(timeout);
             return expire(timeout, `Locator@${selector} to be visible`);
           },
-          count: () => selector === "model-response" ? responseCount() : 0,
-          isVisible: () => first && tieReadHangs && selector.includes("copy-button")
-            ? new Promise<boolean>(() => {})
-            : selector.includes("copy-button") && toolbarShown(),
+          count: () => selector === "model-response" ? responseCount()
+            : !selector.includes("response-footer") ? 0
+            : first && tieReadHangs ? new Promise<number>(() => {}) : Number(toolbarShown()),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: (role?: string) => ({
@@ -2270,7 +2269,7 @@ function pickerPage({
             if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
               delayPreparation("account visibility", timeout);
             }
-            if (sent && answer() === undefined && selector.includes("copy-button")) {
+            if (sent && answer() === undefined && selector.includes("response-footer")) {
               // The wait ends when its timeout passes, after anything that completes
               // sooner. A zero-delay task orders it after the page's pending work;
               // the fake clock then moves to the wait's own expiry.

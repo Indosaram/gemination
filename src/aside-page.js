@@ -63,14 +63,15 @@ const resendSendMargin = 30_000;
 // original's eligibility check or a check for Google's challenge, gets this
 // time. A replacement's Send uses the freshness limit the host passes instead.
 const finalReadBudget = 1_000;
-// While two chats race, the chosen one's whole reply read (toolbar, Stop
-// button, account link and the reply evaluation) gets this time. A chat whose
-// toolbar already shows answers each of those few document calls in well under
-// a second, so two seconds is a wide margin that still leaves the other chat
-// nearly all of its time to verify.
+// While two chats race, the chosen one's whole reply read (completion mark,
+// Stop button, account link and the reply evaluation) gets this time. A chat
+// already marked complete answers each of those few document calls in well
+// under a second, so two seconds is a wide margin that still leaves the other
+// chat nearly all of its time to verify.
 const candidateReadBudget = 2_000;
-// A response shows its toolbar once Gemini has finished writing it.
-const replyToolbar = "message-actions copy-button button";
+// Gemini marks a response's footer complete once it has finished writing it.
+// The mark need not be displayed, so waits require it attached.
+const replyComplete = ".response-footer.complete";
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
 const matches = (await googleAccounts.list()).filter(
   account => account.email.trim().toLowerCase() === request.email,
@@ -1327,10 +1328,10 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
 }
 
 async function verifySavedHistory() {
-  const previous = tab.locator("model-response").nth(continuation.turns - 1).locator("message-actions copy-button button");
+  const previous = tab.locator("model-response").nth(continuation.turns - 1).locator(replyComplete);
   for (;;) {
     try {
-      await previous.waitFor({ state: "visible", timeout: Math.min(12_000, remainingTime()) });
+      await previous.waitFor({ state: "attached", timeout: Math.min(12_000, remainingTime()) });
       break;
     } catch (error) {
       if (!isTimeout(error)) throw error;
@@ -1470,15 +1471,16 @@ async function originalEligible(original) {
 }
 
 // Waits within the reply deadline for the first of these chats whose response
-// shows its completed toolbar. The first chat, the original, wins a tie: it is
-// read whenever its toolbar is visible once a wait resolves. When every wait
-// fails and one of them ran out, the request keeps its timeout classification.
+// is marked complete. The first chat, the original, wins a tie: it is read
+// whenever its response is marked complete once a wait resolves. When every
+// wait fails and one of them ran out, the request keeps its timeout
+// classification.
 async function firstCompleted(chats) {
-  const toolbar = chat => chat.tab.locator("model-response " + replyToolbar);
+  const completed = chat => chat.tab.locator("model-response " + replyComplete);
   let first;
   try {
     first = await beforeDeadline(timeout => Promise.any(chats.map(async chat => {
-      await toolbar(chat).waitFor({ state: "visible", timeout });
+      await completed(chat).waitFor({ state: "attached", timeout });
       return chat;
     })));
   } catch (error) {
@@ -1487,21 +1489,21 @@ async function firstCompleted(chats) {
     throw error.errors.some(isTimeout) ? new Error("browser_timeout") : error.errors[0];
   }
   if (first === chats[0]) return first;
-  // A visibility read that fails or does not arrive within its own short
+  // A completion read that fails or does not arrive within its own short
   // budget, never more than half the time left before the reply deadline,
   // leaves the chat that completed with at least as much time to verify.
-  const tie = await evaluateBeforeDeadline(() => toolbar(chats[0]).isVisible(),
+  const tie = await evaluateBeforeDeadline(async () => await completed(chats[0]).count() > 0,
     Date.now() + Math.min(finalReadBudget, (replyDeadline - Date.now()) / 2)).catch(() => false);
   return tie ? chats[0] : first;
 }
 
-// Reads the reply once its response shows the completed toolbar and Gemini has
+// Reads the reply once its response is marked complete and Gemini has
 // stopped generating, with the address, account and user turn of one document.
 // While another candidate remains, the whole read of the chosen chat has one
 // short deadline, so it cannot spend the other's time to verify.
 async function readReply(deadline) {
   const limit = deadline ?? actionDeadline;
-  await beforeDeadline(timeout => completedReply().waitFor({ state: "visible", timeout }), limit);
+  await beforeDeadline(timeout => completedReply().waitFor({ state: "attached", timeout }), limit);
   const stop = tab.getByRole("button", { name: stopButton });
   await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }), limit);
   if (!continuation) observeReplyAddress(tab, tab.url(), false);
@@ -1514,8 +1516,8 @@ async function readReply(deadline) {
 
 function completedReply() {
   return continuation
-    ? tab.locator("model-response").nth(continuation.turns).locator(replyToolbar)
-    : tab.locator("model-response " + replyToolbar);
+    ? tab.locator("model-response").nth(continuation.turns).locator(replyComplete)
+    : tab.locator("model-response " + replyComplete);
 }
 
 // A chat whose reply is not read still stops the request and starts the
@@ -1864,12 +1866,12 @@ globalThis.gemination = {
           }
         }
       } else {
-        // Use the response toolbar and the composer's generation state before reading the answer.
+        // Use the completion mark and the composer's generation state before reading the answer.
         const decideAt = sentAt + resendDecisionDelay;
         if (canResend && replyDeadline - decideAt >= resendDecisionMargin) {
           let started = true;
           try {
-            await completedReply().waitFor({ state: "visible", timeout: Math.max(1, decideAt - Date.now()) });
+            await completedReply().waitFor({ state: "attached", timeout: Math.max(1, decideAt - Date.now()) });
           } catch (error) {
             if (!isTimeout(error)) throw error;
             const hasProgress = await chatStarted(tab);

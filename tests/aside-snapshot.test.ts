@@ -81,7 +81,7 @@ test("protected continuation with unchanged history stays at its saved URL", asy
   expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"saved","turns":2}}']);
 });
 
-for (const change of ["a later question", "a folded question", "extra text beside the matching lines", "a different chat", "a duplicated nonce", "a nonce only in the answer"] as const) {
+for (const change of ["a later question", "a truncated question preview", "extra text beside the matching lines", "a different chat", "a duplicated nonce", "a nonce only in the answer"] as const) {
   test(`protected reply refuses ${change} after confirming the send`, async () => {
     const browser = new FixtureBrowser();
     const long = prompt + "\n" + "line of the submitted question. ".repeat(100);
@@ -91,7 +91,7 @@ for (const change of ["a later question", "a folded question", "extra text besid
     const [tab] = browser.opened;
     if (change === "a later question") tab.locator("main").one().insertAdjacentHTML("beforeend", exchange("Another question", "<p>Unrelated.</p>"));
     if (change === "a duplicated nonce") tab.locator("main").one().insertAdjacentHTML("afterbegin", exchange(nonce, "<p>Earlier.</p>"));
-    if (change === "a folded question") tab.locator(".query-text").one().textContent = `${prompt}…`;
+    if (change === "a truncated question preview") tab.locator(".query-text").one().textContent = `${prompt}…`;
     if (change === "extra text beside the matching lines") tab.locator(".query-text").one().append("unsubmitted suffix");
     if (change === "a different chat") tab.href = chatRoot + "/other"; // identical prompt, nonce, and answer
     if (change === "a nonce only in the answer") {
@@ -124,6 +124,109 @@ test("protected reply preserves quoted nonce, nested blocks, and the top-level m
   expect(browser.sends).toEqual([prompt]);
 });
 
+test("protected reply renders inline code and links like the ordinary renderer", async () => {
+  const browser = new FixtureBrowser();
+  browser.body = '<p>Run <code>uv tool install</code> now, then open <response-element><link-block>' +
+    '<a href="https://example.org/a?b=1&amp;c=2" target="_blank" externallink="">the guide</a><mat-icon aria-hidden="true">open_in_new</mat-icon>' +
+    '</link-block></response-element>.</p><h3>Escape <code>a&lt;b &amp; c</code> <b>first</b></h3>';
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  const [frame] = replies(frames);
+  expect(JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)).text)
+    .toBe("Run `uv tool install` now, then open [the guide](https://example.org/a?b=1&c=2).\n\n\n\nEscape `a<b & c` first");
+});
+
+test("protected reply never turns fence characters in inline code into a top-level fence", async () => {
+  const browser = new FixtureBrowser();
+  const call = `{"nonce": "${nonce}", "name": "lookup", "arguments": {}}`;
+  browser.body = "<p><code>```</code> opens a fence.</p>" + `<p>Write <code>~~~\n${call}\n~~~</code> as text.</p>`;
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  const [frame] = replies(frames);
+  const { text } = JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length));
+  expect(text).toBe("\\````` opens a fence.\n\n\n\nWrite `~~~\n" + call + "\n\\~~~` as text.");
+  expect(text.split("\n").filter((line: string) => /^ {0,3}(?:`{3}|~{3})/.test(line))).toEqual([]);
+});
+
+for (const [shape, body] of [
+  ["an image", '<p>See <img alt="chart"> here.</p>'],
+  ["a link without an address", "<p><a>Nowhere</a> to go.</p>"],
+  ["a button", "<p><button>Copy</button> this.</p>"],
+  ["an aria-hidden element other than an icon", '<p><span aria-hidden="true">Hidden</span> text.</p>'],
+  ["an icon holding other elements", '<p><mat-icon aria-hidden="true"><span>info</span></mat-icon> text.</p>'],
+  ["text hidden by style", '<p>Shown <span style="display: none">and hidden</span> text.</p>'],
+  ["an inert element", '<p>Shown <span inert="">and inert</span> text.</p>'],
+] as const) {
+  test(`protected reply refuses a paragraph with ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.body = body;
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+for (const [shape, hidden] of [
+  ["hidden by style", '<span style="display: none">extra</span>'],
+  ["in a zero-width box", '<span style="width: 0">extra</span>'],
+] as const) {
+  test(`protected reply refuses a code block with text ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.body = `<response-element><code-block><pre><code><span>{"nonce": "${nonce}"}</span>${hidden}</code></pre></code-block></response-element>`;
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+test("protected reply waits until Gemini marks the response complete", async () => {
+  const browser = new FixtureBrowser();
+  browser.afterClick = tab => tab.locator(".response-footer").one().classList.remove("complete");
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await expect(api.finish()).rejects.toThrow("browser_timeout");
+  expect(replies(frames)).toEqual([]);
+});
+
+// Gemini folds this question on screen, as it does any question over four lines.
+const sixLines = `Read notes.txt.\nThen edit it.\n\nKeep  the spacing.\nReply briefly.\nRequest nonce: ${nonce}`;
+
+test("protected Send accepts a folded question whose lines all match, without expanding it", async () => {
+  const browser = new FixtureBrowser();
+  const { api, frames } = await open(browser, { prompt: sixLines });
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(browser.opened[0].locator('user-query button[aria-label="Expand"]').count()).toBe(1);
+  expect(browser.sends).toEqual([sixLines]);
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+});
+
+for (const [change, edit] of [
+  ["a missing line", (rows: Element[]) => rows[3]?.remove()],
+  ["a different line", (rows: Element[]) => rows[4]?.replaceChildren("Reply at length.")],
+] as const) {
+  test(`protected Send refuses a folded question with ${change}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.afterClick = tab => edit(Array.from(tab.document.querySelectorAll(".query-text-line")));
+    const { api, frames } = await open(browser, { prompt: sixLines });
+    expect(await api.prepare()).toBe(true);
+    expect(await api.submit(false)).toBe(false);
+    await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([sixLines]);
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
 test("protected Send fails after a same-tab chat change during the click, even with the complete question still shown", async () => {
   const browser = new FixtureBrowser();
   browser.afterClick = tab => { tab.href = chatRoot + "/another-chat"; };
@@ -139,6 +242,7 @@ for (const [shape, change] of [
   ["a screen-reader label after the question lines", (content: Element, label: Element) => content.append(label)],
   ["a second screen-reader label", (content: Element, label: Element) => content.prepend(label.cloneNode(true))],
   ["an empty element beside the labelled question lines", (content: Element) => content.append(content.ownerDocument.createElement("span"))],
+  ["an empty screen-reader label after the question lines", (content: Element, label: Element) => { label.replaceChildren(); content.append(label); }],
 ] as const) {
   test(`protected Send refuses ${shape}`, async () => {
     const browser = new FixtureBrowser();
