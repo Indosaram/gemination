@@ -43,9 +43,12 @@ export class ChromiumTab {
       if (frameId === tab.frameId) tab.observe(url);
     }));
     await tab.send("Page.enable");
-    const { frameTree } = z.object({ frameTree: z.object({ frame }) }).parse(await tab.send("Page.getFrameTree"));
-    tab.frameId = frameTree.frame.id;
+    tab.frameId = (await tab.mainFrame()).id;
     return tab;
+  }
+  // The main frame, with the loader of the document it has committed.
+  private async mainFrame() {
+    return z.object({ frameTree: z.object({ frame: frame.extend({ loaderId: z.string() }) }) }).parse(await this.send("Page.getFrameTree")).frameTree.frame;
   }
   private observe(href: string) {
     this.address = href;
@@ -66,12 +69,20 @@ export class ChromiumTab {
   getByRole(role: string, options: { readonly name: RegExp }) { return new ChromiumLocator(this, [], { role, name: options.name }); }
   async navigate(url: string) {
     this.available();
-    const { errorText } = z.object({ errorText: z.string().optional() }).parse(await this.send("Page.navigate", { url }));
+    const before = (await this.mainFrame()).loaderId;
+    const { loaderId, errorText } = z.object({ loaderId: z.string().optional(), errorText: z.string().optional() }).parse(await this.send("Page.navigate", { url }));
     if (errorText) throw new BrowserDriverError("browser_session_failed");
-    // Page.navigate acknowledges commit. Read the committed main frame, never
-    // report the requested URL in its place (which could hide a redirect).
-    const { frameTree } = z.object({ frameTree: z.object({ frame }) }).parse(await this.send("Page.getFrameTree"));
-    this.observe(frameTree.frame.url + (frameTree.frame.urlFragment ?? ""));
+    // Page.navigate answers once the response arrives, before the new document
+    // commits, and a call sent in between can reach the document it replaces
+    // and go unanswered. Read the main frame until it shows another document (a
+    // same-document navigation has no new loader), and report that committed
+    // address, never the requested URL (which could hide a redirect).
+    let current = await this.mainFrame();
+    while (loaderId && current.loaderId === before) {
+      await Bun.sleep(25);
+      current = await this.mainFrame();
+    }
+    this.observe(current.url + (current.urlFragment ?? ""));
     this.available();
   }
   async snapshot() {
