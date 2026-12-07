@@ -73,10 +73,10 @@ export class ChromiumTab {
     const { loaderId, errorText } = z.object({ loaderId: z.string().optional(), errorText: z.string().optional() }).parse(await this.send("Page.navigate", { url }));
     if (errorText) throw new BrowserDriverError("browser_session_failed");
     // Page.navigate answers once the response arrives, before the new document
-    // commits, and a call sent in between can reach the document it replaces
-    // and go unanswered. Read the main frame until it shows another document (a
-    // same-document navigation has no new loader), and report that committed
-    // address, never the requested URL (which could hide a redirect).
+    // commits. Read the main frame until it shows another document (a
+    // same-document navigation has no new loader), so the address reported and
+    // every later call belong to the committed document. Report that address,
+    // never the requested URL (which could hide a redirect).
     let current = await this.mainFrame();
     while (loaderId && current.loaderId === before) {
       await Bun.sleep(25);

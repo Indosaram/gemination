@@ -300,6 +300,21 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows refuses an 
   expect(readdirSync(existing)).toEqual([]);
 }, 30_000);
 
+test.if(process.platform === "win32")("a Chromium gateway checks every entry of a Windows profile with thousands of files", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const profile = join(root, "large");
+  const serve = () => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  expect(serve().exitCode).toBe(0);
+  // Shaped like a browser cache: 50 folders of 100 files, all the user's own.
+  for (let folder = 0; folder < 50; folder++) {
+    const cache = join(profile, "Default", "Cache", String(folder));
+    mkdirSync(cache, { recursive: true });
+    for (let file = 0; file < 100; file++) writeFileSync(join(cache, String(file)), "");
+  }
+  const checked = serve();
+  expect({ exitCode: checked.exitCode, stderr: checked.stderr.toString() }).toMatchObject({ exitCode: 0 });
+}, 60_000);
+
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
   const platform = process.platform;
   const installDir = platform === "win32" ? join(root, "Citro Labs", "ego lite", "Application") : join(root, "Applications", "ego lite.app", "Contents", "MacOS");

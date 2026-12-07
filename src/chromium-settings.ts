@@ -165,6 +165,7 @@ const openToOthers = "Other users can open the dedicated browser profile, so the
 const linkInside = "The dedicated browser profile holds a link to another location. Use a new directory and log in there once.";
 const cannotKeepPrivate = "The dedicated browser profile directory must stay private to you. Choose a volume that keeps file permissions.";
 const attachRefusal = "Refusing to attach to an existing browser profile. Use a new directory and log in there once.";
+const checkTooSlow = "Checking the files of the dedicated browser profile took longer than 30 seconds. Use a new directory and log in there once.";
 // check: an existing profile, or the parents of a missing one; claim: an
 // existing empty profile (on Windows only the legacy one); create: a new
 // profile, made private as it is created.
@@ -235,16 +236,18 @@ function macAccessListAllows(dir: string): boolean {
 function keepPrivate(dir: string, access: ProfileAccess): void {
   if (process.platform === "win32") {
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    let exitCode: number | null;
+    let exitCode: number | null, exitedDueToTimeout: boolean | undefined;
     try {
-      exitCode = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsPrivacyCheck], {
+      ({ exitCode, exitedDueToTimeout } = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsPrivacyCheck], {
         env: { ...browserEnvironment(), GEMINATION_PROFILE_PATH: dir, GEMINATION_PROFILE_ACCESS: access },
         stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 30_000,
-      }).exitCode;
+      }));
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       throw new ProviderError(unverifiedOwner);
     }
+    // The walk visits every entry, so a slow check is not an ownership failure.
+    if (exitedDueToTimeout) throw new ProviderError(checkTooSlow);
     if (exitCode === 3) throw new ProviderError(otherOwner);
     if (exitCode === 4) throw new ProviderError(access === "check" ? openToOthers : cannotKeepPrivate);
     if (exitCode === 5 && access === "create") throw new ProviderError(attachRefusal);
