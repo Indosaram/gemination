@@ -116,7 +116,9 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 		keptBytes += nextBytes
 	}
 
-	verbatimHead := s.formatted[units[0].start:units[headEnd-1].end]
+	// The pinned head is every message before unit headEnd. It is empty when
+	// nothing is pinned, as for a history that starts with an assistant message.
+	verbatimHead := s.formatted[:units[headEnd].start]
 	memoryBudgets := []int{min(24<<10, max(1024, maxBytes/6)), 2048, 768, 384}
 	if res, ok := searchCompactedTail(s, verbatimHead, units, headEnd, tailStart, maxBytes, memoryBudgets); ok { return res, true }
 	if shrunkHead, ok := shrinkPinnedUserHead(s, units, headEnd, maxBytes); ok {

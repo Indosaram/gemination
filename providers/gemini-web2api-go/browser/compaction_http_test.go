@@ -168,6 +168,34 @@ func TestCompactionPreservesHeadLedgerAndAtomicToolTailAcrossBudget(t *testing.T
 	g2.assertNoDriver(t)
 }
 
+// A history that starts with an assistant message pins no head. Compacting it
+// must still answer instead of dropping the connection.
+func TestCompactionAnswersOversizedHistoryThatStartsWithAssistant(t *testing.T) {
+	t.Setenv(maxPromptBytesEnv, "8192")
+	t.Setenv(contextCompactionEnv, "auto")
+	g := startTestGateway(t, receiptPlan(1, "Compacted answer."))
+
+	history := []requestMessage{
+		{Role: "assistant", Content: "Earlier answer " + strings.Repeat("a ", 1500)},
+		{Role: "user", Content: "Middle question " + strings.Repeat("m ", 1500)},
+		{Role: "assistant", Content: "Middle answer " + strings.Repeat("b ", 1500)},
+		{Role: "user", Content: "FINAL_USER_ASK"},
+	}
+	resp, body := g.sendChat(t, map[string]any{"model": "gemini-web", "messages": history})
+	choice := readCompletion(t, resp, body)
+	if choice.Message.Content == nil || *choice.Message.Content != "Compacted answer." {
+		t.Fatalf("compacted reply = %+v", choice)
+	}
+	if resp.Header.Get("X-Gemination-Compacted-Turns") == "" {
+		t.Fatal("expected X-Gemination-Compacted-Turns response header")
+	}
+	prompt := g.prompt(t)
+	if len(prompt) > 8192 {
+		t.Fatalf("compacted prompt len %d exceeds 8192", len(prompt))
+	}
+	assertOrderedPromptParts(t, prompt, []string{"<gemination-context-memory", "FINAL_USER_ASK"})
+}
+
 func TestBrowserStartupRejectsInvalidContextEnvSettings(t *testing.T) {
 	t.Setenv("GEMINATION_CONTEXT_WINDOW", "")
 	t.Setenv("GEMINATION_MAX_OUTPUT_TOKENS", "")
