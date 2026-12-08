@@ -70,52 +70,56 @@
       <g id="i-x">
         <path d="M6 6l12 12M18 6 6 18" />
       </g>
+      <g id="i-globe">
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="M3.5 12h17M12 3.5c2.2 2.4 3.4 5.4 3.4 8.5S14.2 18.1 12 20.5c-2.2-2.4-3.4-5.4-3.4-8.5S9.8 5.9 12 3.5Z" />
+      </g>
     </defs>
   </svg>
 
   <div class="shell" id="appShell">
     <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
 
-    <aside class="sidebar" id="sidebar" aria-label="주 탐색">
+    <aside class="sidebar" id="sidebar" aria-label="주 탐색" data-i18n-aria-label="nav.primaryAria">
       <div class="sidebar-brand">
         <span class="brand-mark"><svg class="ico" viewBox="0 0 24 24"><use href="#i-mark" /></svg></span>
         <div class="brand-text">
           <strong>Gemination</strong>
-          <span>Local MCP Studio</span>
+          <span data-i18n="brand.tagline">Local MCP Studio</span>
         </div>
-        <button class="btn-icon mobile-close" id="sidebarClose" type="button" aria-label="사이드바 닫기">
+        <button class="btn-icon mobile-close" id="sidebarClose" type="button" aria-label="사이드바 닫기" data-i18n-aria-label="nav.closeSidebar">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-x" /></svg>
         </button>
       </div>
 
-      <nav class="nav-list" aria-label="작업 화면">
+      <nav class="nav-list" aria-label="작업 화면" data-i18n-aria-label="nav.viewsAria">
         <button class="nav-item is-active" type="button" data-view="workspace" aria-current="page">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-home" /></svg>
-          <span>워크스페이스</span>
+          <span data-i18n="nav.workspace">워크스페이스</span>
         </button>
         <button class="nav-item" type="button" data-view="connect">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-link" /></svg>
-          <span>연결 및 로그인</span>
+          <span data-i18n="nav.connect">연결 및 로그인</span>
         </button>
         <button class="nav-item" type="button" data-view="files">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-folder" /></svg>
-          <span>파일 및 Git</span>
+          <span data-i18n="nav.files">파일 및 Git</span>
         </button>
         <button class="nav-item" type="button" data-view="activity">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-activity" /></svg>
-          <span>활동 로그</span>
+          <span data-i18n="nav.activity">활동 로그</span>
           <span class="nav-count" id="navProcCount" hidden>0</span>
         </button>
         <button class="nav-item" type="button" data-view="settings">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-shield" /></svg>
-          <span>설정 및 보안</span>
+          <span data-i18n="nav.settings">설정 및 보안</span>
         </button>
       </nav>
 
       <div class="rail-section">
         <div class="rail-head">
-          <span>허용 워크스페이스</span>
-          <button class="btn-icon" id="railPickRoot" type="button" title="폴더 추가" aria-label="폴더 추가">
+          <span data-i18n="rail.allowedRoots">허용 워크스페이스</span>
+          <button class="btn-icon" id="railPickRoot" type="button" title="폴더 추가" data-i18n-title="rail.addFolder" aria-label="폴더 추가" data-i18n-aria-label="rail.addFolder">
             <svg class="ico" viewBox="0 0 24 24"><use href="#i-plus" /></svg>
           </button>
         </div>
@@ -126,34 +130,44 @@
         <div class="rail-status">
           <span class="status-dot" id="railStatusDot"></span>
           <div class="rail-status-copy">
-            <strong id="railStatusTitle">확인 중...</strong>
-            <span id="railStatusSub">터널 상태 대기</span>
+            <strong id="railStatusTitle" data-i18n="common.checking">확인 중...</strong>
+            <span id="railStatusSub" data-i18n="rail.tunnelIdle">터널 상태 대기</span>
           </div>
         </div>
-        <button class="btn btn-danger btn-compact" id="btnRailKill" type="button" title="모든 OAuth 토큰 즉시 폐기">
+        <button class="btn btn-danger btn-compact" id="btnRailKill" type="button" title="모든 OAuth 토큰 즉시 폐기" data-i18n-title="common.revokeAllTitle">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-power" /></svg>
-          <span>비상 차단</span>
+          <span data-i18n="common.emergencyBlock">비상 차단</span>
         </button>
       </div>
     </aside>
 
     <header class="topbar">
       <div class="topbar-left">
-        <button class="btn-icon" id="sidebarToggle" type="button" aria-label="메뉴 토글" aria-controls="sidebar" aria-expanded="true">
+        <button class="btn-icon" id="sidebarToggle" type="button" aria-label="메뉴 토글" data-i18n-aria-label="topbar.toggleMenu" aria-controls="sidebar" aria-expanded="true">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-menu" /></svg>
         </button>
-        <span class="crumb-title" id="topbarTitle">워크스페이스</span>
+        <span class="crumb-title" id="topbarTitle" data-i18n="nav.workspace">워크스페이스</span>
         <span class="crumb-sep" aria-hidden="true">/</span>
-        <span class="crumb-root" id="topbarRoot">로딩 중...</span>
+        <span class="crumb-root" id="topbarRoot" data-i18n="common.loading">로딩 중...</span>
       </div>
       <div class="topbar-right">
-        <span class="status-pill" id="topbarTunnelPill">터널 대기 중</span>
-        <button class="btn-icon" id="themeToggle" type="button" aria-label="테마 전환" title="라이트/다크 테마 전환">
+        <span class="status-pill" id="topbarTunnelPill" data-i18n="topbar.tunnelWaiting">터널 대기 중</span>
+        <label class="lang-field" for="langSelect">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-globe" /></svg>
+          <span class="sr-only" data-i18n="common.language">언어</span>
+          <select id="langSelect" class="lang-select" aria-label="인터페이스 언어 선택" data-i18n-aria-label="topbar.languageTitle" title="인터페이스 언어 선택" data-i18n-title="topbar.languageTitle">
+            <option value="ko" lang="ko">한국어</option>
+            <option value="en" lang="en">English</option>
+            <option value="zh-TW" lang="zh-Hant">繁體中文</option>
+            <option value="zh-CN" lang="zh-Hans">简体中文</option>
+          </select>
+        </label>
+        <button class="btn-icon" id="themeToggle" type="button" aria-label="테마 전환" data-i18n-aria-label="topbar.toggleTheme" title="라이트/다크 테마 전환" data-i18n-title="topbar.toggleThemeTitle">
           <svg class="ico" id="themeIcon" viewBox="0 0 24 24"><use href="#i-sun" /></svg>
         </button>
         <button class="btn btn-primary" id="topbarOpenGemini" type="button">
           <svg class="ico" viewBox="0 0 24 24"><use href="#i-out" /></svg>
-          <span>Gemini Web 열기</span>
+          <span data-i18n="topbar.openGemini">Gemini Web 열기</span>
         </button>
       </div>
     </header>
@@ -163,57 +177,57 @@
       <section class="view is-active" data-view-panel="workspace" aria-labelledby="h-workspace">
         <div class="view-head">
           <div>
-            <h1 id="h-workspace">워크스페이스</h1>
-            <p class="view-sub">로컬 PC와 Gemini Web 연결 상태를 확인하고 작업을 바로 시작합니다.</p>
+            <h1 id="h-workspace" data-i18n="nav.workspace">워크스페이스</h1>
+            <p class="view-sub" data-i18n="workspace.sub">로컬 PC와 Gemini Web 연결 상태를 확인하고 작업을 바로 시작합니다.</p>
           </div>
           <div class="head-actions">
-            <button class="btn" id="btnGoConnect" type="button">터널 / 로그인 설정</button>
+            <button class="btn" id="btnGoConnect" type="button" data-i18n="workspace.tunnelLoginSetup">터널 / 로그인 설정</button>
           </div>
         </div>
 
         <section class="panel" aria-labelledby="h-checklist">
           <div class="panel-head">
-            <h2 id="h-checklist">남은 행동</h2>
+            <h2 id="h-checklist" data-i18n="workspace.remaining">남은 행동</h2>
           </div>
           <ul class="workspace-checklist">
             <li>
               <div>
-                <strong>작업 폴더 허용</strong>
+                <strong data-i18n="checklist.root">작업 폴더 허용</strong>
                 <p class="muted-meta" id="checklistRootDetail"></p>
               </div>
               <div class="row-actions">
-                <span class="status-pill" id="checklistRootStatus">확인 중...</span>
-                <button class="btn btn-compact" id="btnChecklistRoot" type="button">폴더 관리</button>
+                <span class="status-pill" id="checklistRootStatus" data-i18n="common.checking">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistRoot" type="button" data-i18n="checklist.rootAction">폴더 관리</button>
               </div>
             </li>
             <li>
               <div>
-                <strong>파일 쓰기 및 수정 권한</strong>
+                <strong data-i18n="checklist.write">파일 쓰기 및 수정 권한</strong>
                 <p class="muted-meta" id="checklistWriteDetail"></p>
               </div>
               <div class="row-actions">
-                <span class="status-pill" id="checklistWriteStatus">확인 중...</span>
-                <button class="btn btn-compact" id="btnChecklistWrite" type="button">권한 설정</button>
+                <span class="status-pill" id="checklistWriteStatus" data-i18n="common.checking">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistWrite" type="button" data-i18n="checklist.writeAction">권한 설정</button>
               </div>
             </li>
             <li>
               <div>
-                <strong>Gemini Web 커넥터</strong>
+                <strong data-i18n="checklist.connector">Gemini Web 커넥터</strong>
                 <p class="muted-meta" id="checklistConnectorDetail"></p>
               </div>
               <div class="row-actions">
-                <span class="status-pill" id="checklistConnectorStatus">확인 중...</span>
-                <button class="btn btn-compact" id="btnChecklistConnector" type="button">연결 안내</button>
+                <span class="status-pill" id="checklistConnectorStatus" data-i18n="common.checking">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistConnector" type="button" data-i18n="checklist.connectorAction">연결 안내</button>
               </div>
             </li>
             <li>
               <div>
-                <strong>다시 열 Gemini 채팅</strong>
+                <strong data-i18n="checklist.chat">다시 열 Gemini 채팅</strong>
                 <p class="muted-meta" id="checklistChatDetail"></p>
               </div>
               <div class="row-actions">
-                <span class="status-pill" id="checklistChatStatus">확인 중...</span>
-                <button class="btn btn-compact" id="btnChecklistChat" type="button" disabled>채팅 주소 관리</button>
+                <span class="status-pill" id="checklistChatStatus" data-i18n="common.checking">확인 중...</span>
+                <button class="btn btn-compact" id="btnChecklistChat" type="button" disabled data-i18n="checklist.chatAction">채팅 주소 관리</button>
               </div>
             </li>
           </ul>
@@ -221,27 +235,27 @@
 
         <div class="readiness-grid">
           <button type="button" class="status-step status-step-btn" id="stepCardTunnel">
-            <div class="step-meta">1단계 · 외부 터널</div>
-            <div class="step-value" id="readyTunnelText">확인 중...</div>
-            <div class="step-detail" id="readyTunnelSub">HTTPS 엔드포인트 필요</div>
+            <div class="step-meta" data-i18n="step.tunnel">1단계 · 외부 터널</div>
+            <div class="step-value" id="readyTunnelText" data-i18n="common.checking">확인 중...</div>
+            <div class="step-detail" id="readyTunnelSub" data-i18n="step.tunnelSub">HTTPS 엔드포인트 필요</div>
           </button>
           <button type="button" class="status-step status-step-btn" id="stepCardBrowser">
-            <div class="step-meta">2단계 · Gemini Web 브라우저</div>
-            <div class="step-value" id="readyBrowserText">확인 중...</div>
-            <div class="step-detail" id="readyBrowserSub">확인 중...</div>
+            <div class="step-meta" data-i18n="step.browser">2단계 · Gemini Web 브라우저</div>
+            <div class="step-value" id="readyBrowserText" data-i18n="common.checking">확인 중...</div>
+            <div class="step-detail" id="readyBrowserSub" data-i18n="common.checking">확인 중...</div>
           </button>
           <button type="button" class="status-step status-step-btn" id="stepCardOAuth">
-            <div class="step-meta">3단계 · OAuth 커넥터</div>
-            <div class="step-value" id="readyOAuthText">확인 중...</div>
+            <div class="step-meta" data-i18n="step.oauth">3단계 · OAuth 커넥터</div>
+            <div class="step-value" id="readyOAuthText" data-i18n="common.checking">확인 중...</div>
             <div class="step-detail" id="readyOAuthSub"></div>
           </button>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <h2>MCP 연결 주소 및 승인 코드</h2>
+            <h2 data-i18n="mcpPanel.title">MCP 연결 주소 및 승인 코드</h2>
             <div class="row-actions">
-              <span class="status-pill" id="probeBadge">HTTPS 점검 대기</span>
+              <span class="status-pill" id="probeBadge" data-i18n="mcpPanel.probeWaiting">HTTPS 점검 대기</span>
             </div>
           </div>
           <div class="kv-grid">
@@ -251,17 +265,17 @@
                 <code id="wsMcpUrl">-</code>
                 <button class="btn btn-compact" id="btnWsCopyUrl" type="button">
                   <svg class="ico" viewBox="0 0 24 24"><use href="#i-copy" /></svg>
-                  <span>복사</span>
+                  <span data-i18n="common.copy">복사</span>
                 </button>
               </div>
             </div>
             <div class="kv-block">
-              <div class="field-label">로컬 승인 코드 (PIN)</div>
+              <div class="field-label" data-i18n="mcpPanel.pinLabel">로컬 승인 코드 (PIN)</div>
               <div class="mono-row">
-                <code class="pin-code" id="wsPinValue">기존 PIN 유지됨</code>
+                <code class="pin-code" id="wsPinValue" data-i18n="mcpPanel.pinKept">기존 PIN 유지됨</code>
                 <button class="btn btn-compact" id="btnWsRotatePin" type="button">
                   <svg class="ico" viewBox="0 0 24 24"><use href="#i-key" /></svg>
-                  <span>새 PIN 발급</span>
+                  <span data-i18n="mcpPanel.rotatePin">새 PIN 발급</span>
                 </button>
               </div>
             </div>
@@ -271,68 +285,69 @@
 
         <div class="panel">
           <div class="panel-head">
-            <h2>작업 프롬프트 런처</h2>
-            <span class="muted-meta" id="composerContextBadge">확인 중...</span>
+            <h2 data-i18n="composer.title">작업 프롬프트 런처</h2>
+            <span class="muted-meta" id="composerContextBadge" data-i18n="common.checking">확인 중...</span>
           </div>
           <div class="composer-controls">
             <label class="inline-field" for="composerRootSelect">
-              <span>대상 폴더</span>
+              <span data-i18n="composer.targetRoot">대상 폴더</span>
               <select id="composerRootSelect" disabled></select>
             </label>
             <label class="inline-check" for="chkAttachContext">
               <input id="chkAttachContext" type="checkbox" checked>
-              <span>파일 트리와 Git diff 첨부</span>
+              <span data-i18n="composer.attachContext">파일 트리와 Git diff 첨부</span>
             </label>
           </div>
-          <label class="sr-only" for="composerInput">Gemini에게 지시할 작업 내용</label>
+          <label class="sr-only" for="composerInput" data-i18n="composer.inputAria">Gemini에게 지시할 작업 내용</label>
           <textarea
             id="composerInput"
             rows="4"
             placeholder="예: 현재 프로젝트의 README와 테스트 구조를 분석하고, 실패하는 테스트가 있으면 원인을 찾아 수정한 뒤 재검증해줘."
+            data-i18n-placeholder="composer.placeholder"
           ></textarea>
           <div class="composer-foot">
-            <span class="muted-meta">열린 Gemini 채팅에 복사된 프롬프트를 붙여넣으세요.</span>
+            <span class="muted-meta" data-i18n="composer.pasteHint">열린 Gemini 채팅에 복사된 프롬프트를 붙여넣으세요.</span>
             <div class="row-actions">
-              <button class="btn" id="btnLaunchNewChat" type="button" hidden disabled>복사하고 새 채팅 열기</button>
+              <button class="btn" id="btnLaunchNewChat" type="button" hidden disabled data-i18n="composer.copyNewChat">복사하고 새 채팅 열기</button>
               <button class="btn btn-primary" id="btnLaunchTask" type="button" disabled>
                 <svg class="ico" viewBox="0 0 24 24"><use href="#i-out" /></svg>
-                <span>복사하고 Gemini 열기</span>
+                <span data-i18n="composer.copyOpen">복사하고 Gemini 열기</span>
               </button>
             </div>
           </div>
           <p class="panel-desc" id="composerLaunchStatus" role="status" hidden></p>
           <div class="sub-divider" id="composerClipboardFallback" hidden>
-            <label class="field-label" for="composerCopiedPrompt">직접 복사할 프롬프트</label>
+            <label class="field-label" for="composerCopiedPrompt" data-i18n="composer.manualPrompt">직접 복사할 프롬프트</label>
             <textarea id="composerCopiedPrompt" rows="5" readonly></textarea>
           </div>
           <form class="sub-divider studio-chat-form" id="studioChatForm">
-            <label class="field-label" for="studioChatUrl">저장할 Gemini 채팅 주소</label>
+            <label class="field-label" for="studioChatUrl" data-i18n="chat.urlLabel">저장할 Gemini 채팅 주소</label>
             <div class="row-actions">
               <input id="studioChatUrl" type="text" inputmode="url" maxlength="2048" autocomplete="off" spellcheck="false" placeholder="https://gemini.google.com/app/…" aria-describedby="studioChatHint" required disabled>
-              <button class="btn" id="btnSaveChat" type="submit" disabled>주소 저장</button>
-              <button class="btn" id="btnForgetChat" type="button" hidden disabled>저장 해제</button>
+              <button class="btn" id="btnSaveChat" type="submit" disabled data-i18n="chat.save">주소 저장</button>
+              <button class="btn" id="btnForgetChat" type="button" hidden disabled data-i18n="chat.forget">저장 해제</button>
             </div>
-            <p class="muted-meta" id="studioChatHint">이어갈 채팅을 연 뒤 브라우저 주소창의 주소를 복사해 붙여넣으세요.</p>
+            <p class="muted-meta" id="studioChatHint" data-i18n="chat.hint">이어갈 채팅을 연 뒤 브라우저 주소창의 주소를 복사해 붙여넣으세요.</p>
           </form>
         </div>
 
         <section class="panel" aria-labelledby="h-file-receipts">
           <div class="panel-head">
-            <h2 id="h-file-receipts">최근 파일 작업 영수증</h2>
+            <h2 id="h-file-receipts" data-i18n="receipts.title">최근 파일 작업 영수증</h2>
           </div>
-          <p class="muted-meta receipt-status" id="fileReceiptsStatus" role="status">영수증 확인 중...</p>
+          <p class="muted-meta receipt-status" id="fileReceiptsStatus" role="status" data-i18n="receipts.checking">영수증 확인 중...</p>
           <ul class="file-receipts" id="fileReceiptsList" hidden></ul>
         </section>
 
         <div class="panel">
           <div class="panel-head">
-            <h2>최근 도구 실행</h2>
-            <button class="btn btn-compact" id="btnSeeAllActivity" type="button">전체 보기</button>
+            <h2 data-i18n="recentTools.title">최근 도구 실행</h2>
+            <button class="btn btn-compact" id="btnSeeAllActivity" type="button" data-i18n="recentTools.seeAll">전체 보기</button>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>시각</th><th>도구</th><th>결과</th><th>소요</th><th>요약</th></tr>
+                <tr><th data-i18n="table.time">시각</th><th data-i18n="table.tool">도구</th><th data-i18n="table.result">결과</th><th data-i18n="table.duration">소요</th><th data-i18n="table.summary">요약</th></tr>
               </thead>
               <tbody id="wsAuditBody"></tbody>
             </table>
@@ -344,86 +359,83 @@
       <section class="view" data-view-panel="connect" aria-labelledby="h-connect" hidden>
         <div class="view-head">
           <div>
-            <h1 id="h-connect">연결 및 로그인</h1>
-            <p class="view-sub">한국 리전에서도 바로 쓰는 로컬 MCP 클라이언트(stdio) 연동과 Gemini Web 터널·로그인을 설정합니다.</p>
+            <h1 id="h-connect" data-i18n="nav.connect">연결 및 로그인</h1>
+            <p class="view-sub" data-i18n="connect.sub">한국 리전에서도 바로 쓰는 로컬 MCP 클라이언트(stdio) 연동과 Gemini Web 터널·로그인을 설정합니다.</p>
           </div>
         </div>
 
         <div class="panel" id="connectLocalClientsPanel">
           <div class="panel-head">
-            <h2>1. 한국 리전 즉시 연동 · 로컬 MCP 클라이언트 (맞춤 앱 · 터널 불필요)</h2>
-            <span class="status-pill" id="localClientsBadge">확인 중...</span>
+            <h2 data-i18n="connect.localClients.title">1. 한국 리전 즉시 연동 · 로컬 MCP 클라이언트 (맞춤 앱 · 터널 불필요)</h2>
+            <span class="status-pill" id="localClientsBadge" data-i18n="common.checking">확인 중...</span>
           </div>
           <div class="notice">
-            <span>
+            <span data-i18n-html="connect.localClients.notice">
               현재 Google 정책상 <strong>gemini.google.com '맞춤 앱(Custom Apps)'은 미국(US)·영어 개인 계정에만 제한</strong>되어 한국 계정에서는 메뉴가 차단될 수 있습니다. 아래 <strong>Gemini CLI (Google 계정 로그인 · 한국 리전 완전 지원)</strong> 또는 Claude·Cursor에 1클릭 등록하면 외부 터널 없이 15개 로컬 도구를 바로 사용할 수 있습니다.
             </span>
           </div>
           <div class="client-list" id="localClientsList"></div>
           <div class="mono-row subtle-path">
-            <span class="field-label">Gemini CLI 설치</span>
+            <span class="field-label" data-i18n="connect.localClients.cliInstall">Gemini CLI 설치</span>
             <code id="geminiInstallCmd">npm install -g @google/gemini-cli</code>
-            <button class="btn btn-compact" id="btnCopyGeminiInstall" type="button">복사</button>
+            <button class="btn btn-compact" id="btnCopyGeminiInstall" type="button" data-i18n="common.copy">복사</button>
           </div>
           <div class="sub-divider">
             <div class="sub-head">
-              <strong>기타 MCP 클라이언트용 stdio 설정 (VS Code / Antigravity 등)</strong>
-              <button class="btn btn-compact" id="btnCopyStdioSnippet" type="button">JSON 복사</button>
+              <strong data-i18n="connect.localClients.stdioTitle">기타 MCP 클라이언트용 stdio 설정 (VS Code / Antigravity 등)</strong>
+              <button class="btn btn-compact" id="btnCopyStdioSnippet" type="button" data-i18n="connect.localClients.copyJson">JSON 복사</button>
             </div>
-            <pre class="code-box" id="stdioSnippetBox">로딩 중...</pre>
+            <pre class="code-box" id="stdioSnippetBox" data-i18n="common.loading">로딩 중...</pre>
           </div>
         </div>
 
         <div class="panel" id="connectLoginPanel">
           <div class="panel-head">
-            <h2>2. Gemini Web 로그인 (전용 브라우저 프로필)</h2>
-            <span class="status-pill" id="browserProfileBadge">확인 중...</span>
+            <h2 data-i18n="connect.login.title">2. Gemini Web 로그인 (전용 브라우저 프로필)</h2>
+            <span class="status-pill" id="browserProfileBadge" data-i18n="common.checking">확인 중...</span>
           </div>
-          <p class="panel-desc">
+          <p class="panel-desc" data-i18n-html="connect.login.desc">
             Gemination은 비밀번호를 저장하지 않습니다. 선택한 브라우저의 <strong>전용 프로필</strong>에서 Google 계정 하나로 로그인하세요. 다음에 같은 프로필로 Gemini를 열면 로그인이 유지됩니다.
           </p>
           <div class="mono-row subtle-path">
-            <span class="field-label">프로필 경로</span>
+            <span class="field-label" data-i18n="connect.login.profilePath">프로필 경로</span>
             <code id="browserProfilePath">-</code>
           </div>
           <div class="row-actions">
             <button class="btn btn-primary" id="btnOpenDedicatedGemini" type="button">
               <svg class="ico" viewBox="0 0 24 24"><use href="#i-out" /></svg>
-              <span>전용 브라우저로 Gemini 열기</span>
+              <span data-i18n="connect.login.openDedicated">전용 브라우저로 Gemini 열기</span>
             </button>
-            <button class="btn" id="btnOpenGeminiDevMode" type="button">Gemini Developer Mode 열기</button>
-            <button class="btn" id="btnOpenDefaultGemini" type="button">기본 브라우저로 열기</button>
-            <button class="btn btn-danger" id="btnResetBrowserProfile" type="button">전용 프로필 초기화</button>
+            <button class="btn" id="btnOpenGeminiDevMode" type="button" data-i18n="connect.login.openDevMode">Gemini Developer Mode 열기</button>
+            <button class="btn" id="btnOpenDefaultGemini" type="button" data-i18n="connect.login.openDefault">기본 브라우저로 열기</button>
+            <button class="btn btn-danger" id="btnResetBrowserProfile" type="button" data-i18n="connect.login.resetProfile">전용 프로필 초기화</button>
           </div>
 
           <div class="sub-divider" id="accountsPanel">
             <div class="sub-head">
-              <strong>Gemini Web 계정 로테이션</strong>
+              <strong data-i18n="accounts.title">Gemini Web 계정 로테이션</strong>
               <label class="toggle-inline">
                 <input type="checkbox" id="chkAccountsRotation" checked>
-                <span>로테이션</span>
+                <span data-i18n="accounts.rotation">로테이션</span>
               </label>
             </div>
-            <p class="panel-desc">
-              한 계정이 한도·차단에 걸리면 다음 계정으로 넘어갑니다. 성공한 계정에 머물며, 실패 신호가 있을 때만 전환합니다.
-              모든 계정이 쿨다운이면 회복 시각까지 폴링합니다.
-            </p>
+            <p class="panel-desc" id="accountsDesc" data-i18n="accounts.desc">한 계정이 한도·차단에 걸리면 다음 계정으로 넘어갑니다. 성공한 계정에 머물며, 실패 신호가 있을 때만 전환합니다. 모든 계정이 쿨다운이면 회복 시각까지 폴링합니다.</p>
             <ul class="clean-list" id="accountsList"></ul>
-            <div class="muted-meta" id="accountsStateText">확인 중...</div>
+            <div class="muted-meta" id="accountsStateText" data-i18n="common.checking">확인 중...</div>
           </div>
 
           <div class="sub-divider">
             <div class="sub-head">
-              <strong>OAuth 클라이언트 및 최근 인증 흐름</strong>
-              <button class="btn btn-danger btn-compact" id="btnConnRevokeAll" type="button">모든 토큰 폐기</button>
+              <strong data-i18n="accounts.oauthClientsTitle">OAuth 클라이언트 및 최근 인증 흐름</strong>
+              <button class="btn btn-danger btn-compact" id="btnConnRevokeAll" type="button" data-i18n="accounts.revokeAll">모든 토큰 폐기</button>
             </div>
             <div class="two-col">
               <div>
-                <div class="field-label">등록된 클라이언트</div>
+                <div class="field-label" data-i18n="accounts.registeredClients">등록된 클라이언트</div>
                 <ul class="clean-list" id="oauthClientsList"></ul>
               </div>
               <div>
-                <div class="field-label">최근 인증 이벤트</div>
+                <div class="field-label" data-i18n="accounts.recentEvents">최근 인증 이벤트</div>
                 <ul class="clean-list" id="oauthEventsList"></ul>
               </div>
             </div>
@@ -432,8 +444,8 @@
 
         <div class="panel" id="connectTunnelPanel">
           <div class="panel-head">
-            <h2>3. 외부 HTTPS 터널 선택 (미국/영어 계정 또는 Developer Mode용)</h2>
-            <span class="status-pill" id="connTunnelStatePill">대기</span>
+            <h2 data-i18n="connect.tunnel.title">3. 외부 HTTPS 터널 선택 (미국/영어 계정 또는 Developer Mode용)</h2>
+            <span class="status-pill" id="connTunnelStatePill" data-i18n="connect.tunnel.idle">대기</span>
           </div>
           <div class="tunnel-options" id="tunnelOptions">
             <label class="radio-option">
@@ -441,10 +453,10 @@
               <div class="radio-body">
                 <div class="radio-title">
                   <strong>Tailscale Funnel</strong>
-                  <span class="tag tag-accent">추천 · 고정 HTTPS · 본인 도메인 불필요</span>
+                  <span class="tag tag-accent" data-i18n="connect.tunnel.tailscaleTag">추천 · 고정 HTTPS · 본인 도메인 불필요</span>
                 </div>
-                <p>서버를 껐다 켜도 URL이 바뀌지 않아 Gemini에 한 번만 등록하면 됩니다.</p>
-                <p class="radio-meta" id="optTailscaleMeta">상태 확인 중...</p>
+                <p data-i18n="connect.tunnel.tailscaleDesc">서버를 껐다 켜도 URL이 바뀌지 않아 Gemini에 한 번만 등록하면 됩니다.</p>
+                <p class="radio-meta" id="optTailscaleMeta" data-i18n="common.checkingStatus">상태 확인 중...</p>
               </div>
             </label>
 
@@ -453,10 +465,10 @@
               <div class="radio-body">
                 <div class="radio-title">
                   <strong>Cloudflare Quick Tunnel</strong>
-                  <span class="tag">계정/도메인 불필요</span>
+                  <span class="tag" data-i18n="connect.tunnel.quickTag">계정/도메인 불필요</span>
                 </div>
-                <p class="warn-line">주의: 서버를 껐다 켜면 URL이 매번 바뀌므로, 재시작할 때마다 gemini.google.com 커넥터를 다시 등록해야 합니다.</p>
-                <p class="radio-meta" id="optQuickMeta">상태 확인 중...</p>
+                <p class="warn-line" data-i18n="connect.tunnel.quickWarn">주의: 서버를 껐다 켜면 URL이 매번 바뀌므로, 재시작할 때마다 gemini.google.com 커넥터를 다시 등록해야 합니다.</p>
+                <p class="radio-meta" id="optQuickMeta" data-i18n="common.checkingStatus">상태 확인 중...</p>
               </div>
             </label>
 
@@ -464,12 +476,12 @@
               <input type="radio" name="tunnelMode" value="custom">
               <div class="radio-body">
                 <div class="radio-title">
-                  <strong>직접 HTTPS URL 입력</strong>
-                  <span class="tag">보유 도메인 · Named Tunnel</span>
+                  <strong data-i18n="connect.tunnel.customTitle">직접 HTTPS URL 입력</strong>
+                  <span class="tag" data-i18n="connect.tunnel.customTag">보유 도메인 · Named Tunnel</span>
                 </div>
-                <p>Cloudflare Named Tunnel 또는 리버스 프록시 고정 주소를 연결합니다.</p>
+                <p data-i18n="connect.tunnel.customDesc">Cloudflare Named Tunnel 또는 리버스 프록시 고정 주소를 연결합니다.</p>
                 <div class="custom-url-wrap">
-                  <label class="sr-only" for="customUrlInput">고정 HTTPS URL</label>
+                  <label class="sr-only" for="customUrlInput" data-i18n="connect.tunnel.customUrlAria">고정 HTTPS URL</label>
                   <input id="customUrlInput" type="text" inputmode="url" placeholder="https://gemination.yourdomain.com">
                 </div>
               </div>
@@ -479,47 +491,47 @@
               <input type="radio" name="tunnelMode" value="none">
               <div class="radio-body">
                 <div class="radio-title">
-                  <strong>로컬 전용 (127.0.0.1)</strong>
-                  <span class="tag">외부 터널 없음</span>
+                  <strong data-i18n="connect.tunnel.noneTitle">로컬 전용 (127.0.0.1)</strong>
+                  <span class="tag" data-i18n="connect.tunnel.noneTag">외부 터널 없음</span>
                 </div>
-                <p>외부 공개 없이 로컬 대시보드와 테스트용으로만 실행합니다.</p>
+                <p data-i18n="connect.tunnel.noneDesc">외부 공개 없이 로컬 대시보드와 테스트용으로만 실행합니다.</p>
               </div>
             </label>
           </div>
 
           <div class="notice" id="tailscaleActionNotice" hidden></div>
           <div class="row-actions">
-            <button class="btn btn-primary" id="btnTunnelApply" type="button">선택한 터널 시작 / 적용</button>
-            <button class="btn" id="btnTunnelStop" type="button">터널 중지</button>
-            <button class="btn" id="btnOpenTailscaleApp" type="button">Tailscale 앱 열기</button>
+            <button class="btn btn-primary" id="btnTunnelApply" type="button" data-i18n="connect.tunnel.apply">선택한 터널 시작 / 적용</button>
+            <button class="btn" id="btnTunnelStop" type="button" data-i18n="connect.tunnel.stop">터널 중지</button>
+            <button class="btn" id="btnOpenTailscaleApp" type="button" data-i18n="connect.tunnel.openApp">Tailscale 앱 열기</button>
           </div>
         </div>
 
         <div class="panel" id="connectGuidePanel">
           <div class="panel-head">
-            <h2 tabindex="-1">4. Gemini Web 커넥터 등록 안내 (미국/영어 계정 또는 Developer Mode)</h2>
-            <span class="status-pill" id="connOAuthState">확인 중...</span>
+            <h2 tabindex="-1" data-i18n="connect.guide.title">4. Gemini Web 커넥터 등록 안내 (미국/영어 계정 또는 Developer Mode)</h2>
+            <span class="status-pill" id="connOAuthState" data-i18n="common.checking">확인 중...</span>
           </div>
           <p class="panel-desc" id="connOAuthDetail"></p>
           <ol class="steps-list">
-            <li>Gemini Web 왼쪽 메뉴에서 <strong>Customize (맞춤설정) → Connectors (커넥터) → + Custom</strong> 을 선택합니다.</li>
-            <li>아래 <strong>MCP Server URL</strong> 을 붙여넣고 <strong>Client ID / Client Secret</strong> 은 비워둔 채 <strong>Next → Connect</strong> 를 누릅니다.</li>
-            <li>승인 페이지가 열리면 아래 <strong>Local Owner Approval Code</strong> 를 입력해 연결을 승인합니다.</li>
-            <li>Gemini에서 허용한 폴더의 파일 목록을 보여 달라고 요청한 뒤, 여기에 마지막 도구 호출 시각이 표시되는지 확인합니다.</li>
+            <li data-i18n-html="connect.guide.step1">Gemini Web 왼쪽 메뉴에서 <strong>Customize (맞춤설정) → Connectors (커넥터) → + Custom</strong> 을 선택합니다.</li>
+            <li data-i18n-html="connect.guide.step2">아래 <strong>MCP Server URL</strong> 을 붙여넣고 <strong>Client ID / Client Secret</strong> 은 비워둔 채 <strong>Next → Connect</strong> 를 누릅니다.</li>
+            <li data-i18n-html="connect.guide.step3">승인 페이지가 열리면 아래 <strong>Local Owner Approval Code</strong> 를 입력해 연결을 승인합니다.</li>
+            <li data-i18n-html="connect.guide.step4">Gemini에서 허용한 폴더의 파일 목록을 보여 달라고 요청한 뒤, 여기에 마지막 도구 호출 시각이 표시되는지 확인합니다.</li>
           </ol>
           <div class="kv-grid">
             <div class="kv-block">
               <div class="field-label">MCP Server URL</div>
               <div class="mono-row">
                 <code id="connMcpUrl">-</code>
-                <button class="btn btn-compact" id="btnConnCopyUrl" type="button">복사</button>
+                <button class="btn btn-compact" id="btnConnCopyUrl" type="button" data-i18n="common.copy">복사</button>
               </div>
             </div>
             <div class="kv-block">
-              <div class="field-label">Approval PIN</div>
+              <div class="field-label" data-i18n="mcpPanel.approvalPin">Approval PIN</div>
               <div class="mono-row">
                 <code class="pin-code" id="connPinValue">-</code>
-                <button class="btn btn-compact" id="btnConnRotatePin" type="button">새 PIN 발급</button>
+                <button class="btn btn-compact" id="btnConnRotatePin" type="button" data-i18n="mcpPanel.rotatePin">새 PIN 발급</button>
               </div>
             </div>
           </div>
@@ -530,17 +542,17 @@
       <section class="view" data-view-panel="files" aria-labelledby="h-files" hidden>
         <div class="view-head">
           <div>
-            <h1 id="h-files">파일 및 Git</h1>
-            <p class="view-sub">허용된 워크스페이스의 파일 내용(Secret Shield 적용)과 Git 변경사항을 바로 점검합니다.</p>
+            <h1 id="h-files" data-i18n="nav.files">파일 및 Git</h1>
+            <p class="view-sub" data-i18n="files.sub">허용된 워크스페이스의 파일 내용(Secret Shield 적용)과 Git 변경사항을 바로 점검합니다.</p>
           </div>
           <div class="row-actions">
             <label class="inline-field" for="filesRootSelect">
-              <span>루트</span>
+              <span data-i18n="files.root">루트</span>
               <select id="filesRootSelect"></select>
             </label>
             <button class="btn" id="btnFilesRefresh" type="button">
               <svg class="ico" viewBox="0 0 24 24"><use href="#i-refresh" /></svg>
-              <span>새로고침</span>
+              <span data-i18n="common.refresh">새로고침</span>
             </button>
           </div>
         </div>
@@ -548,8 +560,8 @@
         <div class="split-explorer">
           <div class="panel pane-box">
             <div class="panel-head">
-              <h2>디렉터리 탐색</h2>
-              <button class="btn btn-compact" id="btnFilesUp" type="button">상위 폴더</button>
+              <h2 data-i18n="files.explorer">디렉터리 탐색</h2>
+              <button class="btn btn-compact" id="btnFilesUp" type="button" data-i18n="files.up">상위 폴더</button>
             </div>
             <div class="mono-row subtle-path">
               <code id="filesCurrentPath">-</code>
@@ -559,21 +571,21 @@
 
           <div class="panel pane-box">
             <div class="panel-head">
-              <h2 id="inspectorTitle">미리보기 및 Git 상태</h2>
-              <div class="segmented" role="tablist" aria-label="미리보기 전환">
-                <button class="seg-btn is-active" id="tabBtnGit" type="button" role="tab" aria-selected="true" aria-controls="gitPane">Git 상태/Diff</button>
-                <button class="seg-btn" id="tabBtnPreview" type="button" role="tab" aria-selected="false" aria-controls="previewPane">파일 내용</button>
+              <h2 id="inspectorTitle" data-i18n="files.inspector">미리보기 및 Git 상태</h2>
+              <div class="segmented" role="tablist" aria-label="미리보기 전환" data-i18n-aria-label="files.tabsAria">
+                <button class="seg-btn is-active" id="tabBtnGit" type="button" role="tab" aria-selected="true" aria-controls="gitPane" data-i18n="files.gitTab">Git 상태/Diff</button>
+                <button class="seg-btn" id="tabBtnPreview" type="button" role="tab" aria-selected="false" aria-controls="previewPane" data-i18n="files.previewTab">파일 내용</button>
               </div>
             </div>
             <div id="gitPane" role="tabpanel" aria-labelledby="tabBtnGit">
               <div class="field-label">git status --short --branch</div>
-              <pre class="code-box" id="gitStatusOut">로딩 중...</pre>
+              <pre class="code-box" id="gitStatusOut" data-i18n="common.loading">로딩 중...</pre>
               <div class="field-label">git diff</div>
               <pre class="code-box" id="gitDiffOut">-</pre>
             </div>
             <div id="previewPane" role="tabpanel" aria-labelledby="tabBtnPreview" hidden>
               <div class="mono-row subtle-path">
-                <code id="previewPath">왼쪽에서 파일을 선택하세요.</code>
+                <code id="previewPath" data-i18n="files.selectFile">왼쪽에서 파일을 선택하세요.</code>
               </div>
               <pre class="code-box" id="filePreviewContent"></pre>
             </div>
@@ -585,26 +597,26 @@
       <section class="view" data-view-panel="activity" aria-labelledby="h-activity" hidden>
         <div class="view-head">
           <div>
-            <h1 id="h-activity">활동 로그 및 프로세스</h1>
-            <p class="view-sub">Gemini가 호출한 로컬 도구 감사 로그와 실행 중인 백그라운드 프로세스를 관리합니다.</p>
+            <h1 id="h-activity" data-i18n="activity.title">활동 로그 및 프로세스</h1>
+            <p class="view-sub" data-i18n="activity.sub">Gemini가 호출한 로컬 도구 감사 로그와 실행 중인 백그라운드 프로세스를 관리합니다.</p>
           </div>
           <div class="row-actions">
             <button class="btn" id="btnActivityRefresh" type="button">
               <svg class="ico" viewBox="0 0 24 24"><use href="#i-refresh" /></svg>
-              <span>새로고침</span>
+              <span data-i18n="common.refresh">새로고침</span>
             </button>
           </div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <h2>실행 중 프로세스</h2>
-            <span class="muted-meta" id="processCountLabel">0개</span>
+            <h2 data-i18n="processes.title">실행 중 프로세스</h2>
+            <span class="muted-meta" id="processCountLabel">0</span>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>ID</th><th>PID</th><th>상태</th><th>작업 폴더</th><th>명령어</th><th>제어</th></tr>
+                <tr><th>ID</th><th>PID</th><th data-i18n="processes.colStatus">상태</th><th data-i18n="processes.colCwd">작업 폴더</th><th data-i18n="processes.colCommand">명령어</th><th data-i18n="processes.colControl">제어</th></tr>
               </thead>
               <tbody id="processesBody"></tbody>
             </table>
@@ -613,22 +625,22 @@
 
         <div class="panel">
           <div class="panel-head">
-            <h2>도구 감사 로그</h2>
+            <h2 data-i18n="audit.title">도구 감사 로그</h2>
             <div class="row-actions">
-              <label class="sr-only" for="auditSearchInput">로그 검색</label>
-              <input id="auditSearchInput" type="search" placeholder="도구명·요약 검색">
-              <label class="sr-only" for="auditStatusFilter">결과 필터</label>
+              <label class="sr-only" for="auditSearchInput" data-i18n="audit.searchAria">로그 검색</label>
+              <input id="auditSearchInput" type="search" placeholder="도구명·요약 검색" data-i18n-placeholder="audit.searchPlaceholder">
+              <label class="sr-only" for="auditStatusFilter" data-i18n="audit.filterAria">결과 필터</label>
               <select id="auditStatusFilter">
-                <option value="all">전체 결과</option>
-                <option value="ok">정상 호출</option>
-                <option value="err">호출 오류</option>
+                <option value="all" data-i18n="audit.filterAll">전체 결과</option>
+                <option value="ok" data-i18n="audit.filterOk">정상 호출</option>
+                <option value="err" data-i18n="audit.filterErr">호출 오류</option>
               </select>
             </div>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>시각</th><th>도구</th><th>결과</th><th>소요</th><th>요약</th></tr>
+                <tr><th data-i18n="table.time">시각</th><th data-i18n="table.tool">도구</th><th data-i18n="table.result">결과</th><th data-i18n="table.duration">소요</th><th data-i18n="table.summary">요약</th></tr>
               </thead>
               <tbody id="fullAuditBody"></tbody>
             </table>
@@ -640,46 +652,46 @@
       <section class="view" data-view-panel="settings" aria-labelledby="h-settings" hidden>
         <div class="view-head">
           <div>
-            <h1 id="h-settings">설정 및 보안</h1>
-            <p class="view-sub">허용 폴더, 실행 권한, 시크릿 마스킹 및 자동 시작 정책을 설정합니다.</p>
+            <h1 id="h-settings" data-i18n="nav.settings">설정 및 보안</h1>
+            <p class="view-sub" data-i18n="settings.sub">허용 폴더, 실행 권한, 시크릿 마스킹 및 자동 시작 정책을 설정합니다.</p>
           </div>
         </div>
 
         <div class="panel" id="settingsPermissionsPanel">
           <div class="panel-head">
-            <h2 tabindex="-1">보안 권한 프리셋 및 세부 토글</h2>
+            <h2 tabindex="-1" data-i18n="settings.presets.title">보안 권한 프리셋 및 세부 토글</h2>
           </div>
           <div class="preset-bar">
-            <button class="btn" id="presetDev" type="button">개발 모드 (읽기+쓰기+셸)</button>
-            <button class="btn" id="presetSafe" type="button">안전 모드 (읽기 전용)</button>
-            <button class="btn" id="presetEditOnly" type="button">파일 수정만 허용 (셸 꺼짐)</button>
+            <button class="btn" id="presetDev" type="button" data-i18n="settings.presets.dev">개발 모드 (읽기+쓰기+셸)</button>
+            <button class="btn" id="presetSafe" type="button" data-i18n="settings.presets.safe">안전 모드 (읽기 전용)</button>
+            <button class="btn" id="presetEditOnly" type="button" data-i18n="settings.presets.editOnly">파일 수정만 허용 (셸 꺼짐)</button>
           </div>
           <div class="toggle-list">
             <label class="toggle-row">
               <div>
-                <strong>파일 쓰기·수정·복원·이동·삭제 허용 (write_file, edit_file, undo_file, move_file, trash_file)</strong>
-                <span>끄면 읽기·검색·Git 조회만 가능한 안전 모드로 동작합니다.</span>
+                <strong data-i18n="settings.write.title">파일 쓰기·수정·복원·이동·삭제 허용 (write_file, edit_file, undo_file, move_file, trash_file)</strong>
+                <span data-i18n="settings.write.desc">끄면 읽기·검색·Git 조회만 가능한 안전 모드로 동작합니다.</span>
               </div>
               <input id="setAllowWrite" type="checkbox">
             </label>
             <label class="toggle-row">
               <div>
-                <strong>셸 명령 및 프로세스 허용 (run_command, start_process)</strong>
-                <span>허용 루트 내부에서 테스트·빌드 명령 실행을 허용합니다.</span>
+                <strong data-i18n="settings.shell.title">셸 명령 및 프로세스 허용 (run_command, start_process)</strong>
+                <span data-i18n="settings.shell.desc">허용 루트 내부에서 테스트·빌드 명령 실행을 허용합니다.</span>
               </div>
               <input id="setAllowShell" type="checkbox">
             </label>
             <label class="toggle-row">
               <div>
-                <strong>시크릿 자동 마스킹 (Secret Shield)</strong>
-                <span>API 키, 토큰, 개인키가 도구 출력에 포함되면 자동으로 [hidden] 치환합니다.</span>
+                <strong data-i18n="settings.shield.title">시크릿 자동 마스킹 (Secret Shield)</strong>
+                <span data-i18n="settings.shield.desc">API 키, 토큰, 개인키가 도구 출력에 포함되면 자동으로 [hidden] 치환합니다.</span>
               </div>
               <input id="setShieldSecrets" type="checkbox">
             </label>
             <label class="toggle-row">
               <div>
-                <strong id="keepAwakeTitle">유휴 잠자기 방지</strong>
-                <span>서버 실행 중 백그라운드 작업이 중단되지 않도록 시스템 유휴 수면을 막습니다.</span>
+                <strong id="keepAwakeTitle" data-i18n="settings.keepAwake.title">유휴 잠자기 방지</strong>
+                <span data-i18n="settings.keepAwake.desc">서버 실행 중 백그라운드 작업이 중단되지 않도록 시스템 유휴 수면을 막습니다.</span>
               </div>
               <input id="setKeepAwake" type="checkbox">
             </label>
@@ -688,28 +700,28 @@
 
         <div class="panel" id="settingsRootsPanel">
           <div class="panel-head">
-            <h2 tabindex="-1">허용된 작업 폴더 (Roots)</h2>
+            <h2 tabindex="-1" data-i18n="settings.roots.title">허용된 작업 폴더 (Roots)</h2>
             <button class="btn btn-primary" id="btnPickRootFinder" type="button">
               <svg class="ico" viewBox="0 0 24 24"><use href="#i-folder" /></svg>
-              <span id="btnPickRootFinderLabel">폴더 선택</span>
+              <span id="btnPickRootFinderLabel" data-i18n="settings.roots.pick">폴더 선택</span>
             </button>
           </div>
           <div class="roots-manage" id="settingsRootsList"></div>
           <div class="row-actions">
-            <label class="sr-only" for="settingsAddRootInput">직접 추가할 폴더 경로</label>
+            <label class="sr-only" for="settingsAddRootInput" data-i18n="settings.roots.addAria">직접 추가할 폴더 경로</label>
             <input id="settingsAddRootInput" type="text" placeholder="~/Projects/my-app">
-            <button class="btn" id="btnSettingsAddRoot" type="button">경로 추가</button>
+            <button class="btn" id="btnSettingsAddRoot" type="button" data-i18n="settings.roots.add">경로 추가</button>
           </div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <h2 id="servicePanelTitle">백그라운드 상시 실행 (자동 시작)</h2>
-            <span class="status-pill" id="serviceBadge">확인 중...</span>
+            <h2 id="servicePanelTitle" data-i18n="settings.service.title">백그라운드 상시 실행 (자동 시작)</h2>
+            <span class="status-pill" id="serviceBadge" data-i18n="common.checking">확인 중...</span>
           </div>
-          <p class="panel-desc" id="serviceDetailText">시스템 로그인 시 자동으로 실행되도록 등록할 수 있습니다.</p>
+          <p class="panel-desc" id="serviceDetailText" data-i18n="settings.service.desc">시스템 로그인 시 자동으로 실행되도록 등록할 수 있습니다.</p>
           <div class="mono-row subtle-path">
-            <code>bun run service:install   # 등록 · bun run service:uninstall   # 해제</code>
+            <code data-i18n="settings.service.cmd">bun run service:install   # 등록 · bun run service:uninstall   # 해제</code>
           </div>
         </div>
       </section>
@@ -717,6 +729,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/_local/assets/i18n.js"></script>
   <script src="/_local/assets/app.js"></script>
 </body>
 </html>

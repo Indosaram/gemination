@@ -92,6 +92,10 @@ export function getDashboardJs(): string {
   return readFileSync(uiAssetPath("app.js"), "utf8");
 }
 
+export function getDashboardI18nJs(): string {
+  return readFileSync(uiAssetPath("i18n.js"), "utf8");
+}
+
 export function renderDashboardHtml(csrfToken: string): string {
   const template = readFileSync(uiAssetPath("index.html"), "utf8");
   return template.replace("__GEMINATION_CSRF__", csrfToken);
