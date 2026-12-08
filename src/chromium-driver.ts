@@ -4,7 +4,7 @@ import { z } from "zod";
 import { CdpPipe, type ChromiumLaunch } from "./cdp-pipe.ts";
 import { ChromiumTab, type Refusal } from "./cdp-tab.ts";
 import { chromiumBinding, dedicatedDirectory } from "./chromium-settings.ts";
-import { BrowserDriverError, driverMain, pageFailure, type BrowserSession, type ReplOptions } from "./page-driver.ts";
+import { BrowserDriverError, driverMain, failureFrom, pageFailure, type BrowserSession, type ReplOptions } from "./page-driver.ts";
 import { ProviderError } from "./provider-release.ts";
 
 // The profile a session checks and opens. ego lite opens only a profile that
@@ -74,7 +74,7 @@ export class ChromiumSession implements BrowserSession {
       this.throwIfRefused();
       signal.throwIfAborted();
       if (error instanceof BrowserDriverError) throw error;
-      throw pageFailure(error instanceof Error ? error.message : undefined);
+      throw pageFailure(error instanceof Error ? error.message : undefined, failureFrom("repl", error));
     } finally {
       signal.removeEventListener("abort", abort);
     }

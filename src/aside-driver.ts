@@ -3,7 +3,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { z } from "zod";
 import { version } from "../package.json";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
-import { driverMain, pageFailure, type BrowserSession } from "./page-driver.ts";
+import { driverMain, failureFrom, pageFailure, type BrowserSession } from "./page-driver.ts";
 
 const replResult = z.object({
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
@@ -25,7 +25,11 @@ function asideSession(): BrowserSession {
       const result = replResult.parse(await client.callTool({
         name: "repl", arguments: { title: "Gemination", code, profile_id: target.GEMINATION_ASIDE_PROFILE },
       }, undefined, options));
-      if (result.isError) throw pageFailure(result.content[0]?.text?.match(/^Error: Error: ([a-z_]+)(?:\n|$)/)?.[1]);
+      if (result.isError) {
+        // Aside's text starts with the error the call threw.
+        const text = result.content[0]?.text ?? "";
+        throw pageFailure(text.match(/^Error: Error: ([a-z_]+)(?:\n|$)/)?.[1], failureFrom("repl", text.split("\n", 1)[0]));
+      }
       return result.content.filter(item => item.type === "text").flatMap(item => item.text?.split("\n") ?? []);
     },
     close: () => client.close(),

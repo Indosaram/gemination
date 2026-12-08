@@ -26,7 +26,7 @@ const pageScript = {
 
 type PageState = Record<string, unknown> & {
   console?: { log(line: string): void };
-  gemination?: { readonly navigations: number; readonly googleSorry: boolean; prepare(): Promise<boolean>; submit(cooldown: boolean, freshUntil?: number): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
+  gemination?: { readonly navigations: number; readonly googleSorry: boolean; readonly step?: string; prepare(): Promise<boolean>; submit(cooldown: boolean, freshUntil?: number): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
 type ChatTurn = {
@@ -247,6 +247,49 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
 
   await expect(runPage(browserState)).rejects.toThrow(error);
   expect({ opened, closed, fillsObserved, sends }).toEqual({ opened: tabs, closed: tabs, fillsObserved: fills, sends: submissions });
+});
+
+// An error that is not one of the page's reasons reaches the client as
+// browser_session_failed. The page names the step it stopped at, so the
+// driver can report the original error with it.
+test.each([
+  { step: "read_snapshot", failing: "snapshot" },
+  { step: "verify_account", failing: "account" },
+  { step: "verify_dispatch_account", failing: "evaluate", turnNonce: "gm-" + "a".repeat(32) },
+  { step: "wait_for_editor", failing: "editor" },
+  { step: "fill_prompt", failing: "fill" },
+])("names the preparation step $step when an unexpected error stops it", async ({ step, failing, turnNonce }) => {
+  const failure = new TypeError("fixture failure in " + failing);
+  const fail = (name: string) => {
+    if (name === failing) throw failure;
+  };
+  let closed = 0;
+  const browserState: PageState = {
+    URL,
+    request: { email, prompt: "fixture", turnNonce },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => {
+      fail("snapshot");
+      return { tree: "", diff: "" };
+    },
+    openTab: (url: string) => ({
+      url: () => url,
+      evaluate: <T>(read: (input: never) => T, input?: unknown, options?: EvaluateOptions) => {
+        fail("evaluate");
+        return evaluateInPage(read, url, { ...options, input });
+      },
+      locator: () => ({
+        waitFor: () => fail("account"), count: () => 0,
+        getAttribute: () => "Google Account: Example (" + email + ")",
+      }),
+      getByRole: () => ({ waitFor: () => fail("editor"), fill: () => fail("fill") }),
+    }),
+    closeTab: () => { closed++; },
+  };
+
+  await pageScript.runInNewContext(browserState);
+  await expect(browserState.gemination!.prepare()).rejects.toThrow(failure.message);
+  expect({ step: browserState.gemination!.step, closed }).toEqual({ step, closed: 1 });
 });
 
 const sorryPage = "https://www.google.com/sorry/index?continue=https://gemini.google.com/u/1/app&q=fixture";
@@ -5486,10 +5529,27 @@ test.each([
   }
 });
 
+// Aside returns only the exception when a REPL call throws outside the submit
+// step. Its first line is kept with browser_session_failed.
+test("names the REPL error that ends a request as browser_session_failed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `(code, profile, call) => call < 2
+      ? { content: [{ type: "text", text: "GEMINATION_SUBMIT/1 1" }] }
+      : { content: [{ type: "text", text: "Error: TypeError: reply.text is not a function\\n    at <eval> (repl.js:1:1)" }], isError: true }`);
+    expect(await runDriver(aside, "fixture")).toEqual({
+      raw: "", error: 'navigations=1\nfailure={"step":"repl","message":"Error: TypeError: reply.text is not a function"}\nbrowser_session_failed', code: 1,
+    });
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
 test.each([
   { scenario: "account discovery finds no match", accountIds: [], openFails: false, navigations: 0, error: "account_unavailable", code: 1 },
   { scenario: "account discovery is ambiguous", accountIds: [1, 2], openFails: false, navigations: 0, error: "account_unavailable", code: 1 },
-  { scenario: "openTab fails", accountIds: [1], openFails: true, navigations: 0, error: "browser_session_failed", code: 1 },
+  { scenario: "openTab fails", accountIds: [1], openFails: true, navigations: 0, code: 1,
+    error: 'failure={"step":"open_tab","name":"Error","message":"tab did not open"}\nbrowser_session_failed' },
   { scenario: "the opened tab shows unusual traffic", accountIds: [1], openFails: false, navigations: 1, error: "google_sorry", code: 75 },
 ])("reports observed navigations when $scenario", async ({ accountIds, openFails, navigations, error, code }) => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));

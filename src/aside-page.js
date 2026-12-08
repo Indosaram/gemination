@@ -100,6 +100,9 @@ let googleSorry = false;
 let pageScriptsBlocked = false;
 let usingSnapshots = false;
 let snapshotUnsafe = false;
+// The step the request has reached. A submit failure that is none of the
+// page's reasons reports it with the original error.
+let step = "load";
 let snapshotTurn;
 let pendingHistoryEditor;
 let readyTab;
@@ -1630,6 +1633,7 @@ async function prepareDraft(editor) {
   models = undefined;
   if (wanted || request.defaultModeId) {
     try {
+      step = "select_model";
       active();
       await (changingPreference = selectWebModel());
     } catch (error) {
@@ -1637,6 +1641,7 @@ async function prepareDraft(editor) {
     }
   } else if (request.listModels || (canResume && !continuation)) {
     try {
+      step = "read_picker";
       const picker = await readPicker(() => true);
       canResume &&= picker.levels !== undefined;
       if (request.listModels) models = described(picker);
@@ -1647,14 +1652,20 @@ async function prepareDraft(editor) {
     }
   }
   active();
-  if (bindEditor) await verifyDispatchAccount();
+  if (bindEditor) {
+    step = "verify_account_before_fill";
+    await verifyDispatchAccount();
+  }
+  step = "fill_prompt";
   if (snapshotTurn) {
     const expected = savedHref ?? tab.url();
     await withinDeadline(() => snapshotAction(tab, { selector: snapshotEditor, role: "textbox" }, "fill", expected, actionDeadline));
     snapshotRequire(await snapshotTextMatches(tab.locator(snapshotEditor), ":scope > *", request.prompt, actionDeadline));
   } else await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
+  step = "verify_account_after_fill";
   await verifyAccount(true);
   if (wanted) {
+    step = "apply_model";
     await verifyDispatchAccount();
     const picker = await readWebModel();
     if (!isWantedModel(picker)) {
@@ -1673,6 +1684,7 @@ async function prepareDraft(editor) {
 globalThis.gemination = {
   get navigations() { return navigations; },
   get googleSorry() { return googleSorry; },
+  get step() { return step; },
   cancel() {
     cancelled = true;
     if (!cleanup) {
@@ -1689,6 +1701,7 @@ globalThis.gemination = {
     try {
       active();
       if (verifiedHistory) {
+        step = "recheck_history";
         snapshotRequire(snapshotTurn && continuation && pendingHistoryEditor);
         const editor = pendingHistoryEditor;
         pendingHistoryEditor = undefined;
@@ -1698,7 +1711,9 @@ globalThis.gemination = {
       }
       if (usingSnapshots && navigations) throw new Error("aside_scripts_blocked");
       if (continuation && navigations) throw new Error("conversation_mismatch");
+      step = "resume_first_chat";
       if (await resumeFirstChat()) return false;
+      step = "open_tab";
       const candidate = await openOwnedTab(chatRoot);
       navigations++;
       if (tab) stalled = { tab, models, canResume };
@@ -1706,28 +1721,36 @@ globalThis.gemination = {
       tab = candidate;
       active();
       checkGooglePage(tab.url());
+      step = "resume_first_chat";
       if (stalled && await resumeFirstChat()) return false;
+      step = "read_snapshot";
       await evaluateBeforeDeadline(() => snapshot(tab, { interactive: true }));
+      step = "verify_account";
       await verifyAccount(true);
       // Select the protected path only at a read-only boundary before any
       // picker change, fill or Send. A late denial cannot replay a mutation.
       if (request.turnNonce && navigations === 1) {
+        step = "verify_dispatch_account";
         try { await verifyDispatchAccount(); }
         catch (error) {
           if (!pageScriptsBlocked || error?.message !== "aside_scripts_blocked") throw error;
           snapshotTurn = createSnapshotTurn();
           usingSnapshots = true;
           console.log("GEMINATION_SNAPSHOT/1");
+          step = "protected_identity";
           await snapshotIdentity(tab, actionDeadline, tab.url());
         }
       }
       if (continuation) {
+        step = "open_saved_chat";
         await (changingPreference = openSavedChat());
         active();
       }
+      step = "wait_for_editor";
       const editor = tab.getByRole("textbox", { name: /Gemini/i });
       await beforeDeadline(timeout => editor.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
       if (continuation) {
+        step = "verify_history";
         await verifySavedHistory();
         if (snapshotTurn) {
           pendingHistoryEditor = editor;
@@ -1735,8 +1758,12 @@ globalThis.gemination = {
           return false;
         }
       } else if (bindEditor || snapshotTurn) {
+        step = "inspect_chat";
         await inspectChat("history");
-      } else if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+      } else {
+        step = "check_new_chat";
+        if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+      }
       return await prepareDraft(editor);
     } catch (error) {
       return failSubmit(error, true);
@@ -1753,6 +1780,7 @@ globalThis.gemination = {
     const freshness = Number.isFinite(freshUntil) ? freshUntil : 0;
     sharedCooldown ||= Boolean(cooldown);
     try {
+      step = "check_ready";
       active();
       if (!prepared) throw new Error("conversation_mismatch");
       prepared = false;
@@ -1794,6 +1822,7 @@ globalThis.gemination = {
     }
 
     let result;
+    step = "send";
     try {
       result = await inspectChat("send", deadline, tab, stalled ? freshness : undefined);
     } catch (error) {
@@ -1809,6 +1838,7 @@ globalThis.gemination = {
     }
     if (result.pickerDrift || result.pickerClosed) {
       try {
+        step = "arm_picker";
         if (!(await (changingPreference = armDispatchPicker(deadline, Boolean(result.pickerDrift))))) return false;
         return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
       } catch (error) {
@@ -1818,6 +1848,7 @@ globalThis.gemination = {
     sentAt = Date.now();
     if (!continuation) {
       try {
+        step = "observe_reply_address";
         observeReplyAddress(tab, tab.url(), false);
       } catch (error) {
         return failSubmit(error);
@@ -1833,6 +1864,7 @@ globalThis.gemination = {
     let failed = false;
     sharedCooldown ||= cooldown;
     try {
+      step = "read_reply";
       if (!continuation) observeReplyAddress(tab, tab.url(), false);
       active();
       if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");

@@ -43,6 +43,30 @@ const submitPrefix = "GEMINATION_SUBMIT/1 ";
 const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
 const pageReason = /^(?:account_unavailable|account_mismatch|expected_new_chat|empty_response|browser_timeout|browser_login_required|google_sorry|google_sorry_cooldown|web_model_mismatch|conversation_mismatch|aside_scripts_blocked)$/;
 
+// An error that is none of the page's reasons still reaches the client as
+// browser_session_failed. The page names the step it stopped at, and the
+// driver reports that step with the error's own name and message on standard
+// error, which the gateway keeps out of its logs because it can hold page data.
+const failurePrefix = "GEMINATION_FAILURE/1 ";
+const failureNameLimit = 64;
+const failureMessageLimit = 500;
+const failureDetail = z.strictObject({
+  step: z.string().min(1).max(64),
+  name: z.string().min(1).max(failureNameLimit).optional(),
+  message: z.string().max(failureMessageLimit),
+});
+export type FailureDetail = z.infer<typeof failureDetail>;
+
+// Errors can come from another realm, so their fields are read, not their class.
+export function failureFrom(step: string, error: unknown): FailureDetail {
+  const { name, message } = typeof error === "object" && error !== null ? error as { name?: unknown; message?: unknown } : {};
+  return {
+    step,
+    ...(typeof name === "string" && name ? { name: name.slice(0, failureNameLimit) } : {}),
+    message: (typeof message === "string" ? message : String(error)).slice(0, failureMessageLimit),
+  };
+}
+
 // Return the tab count with terminal submit errors, too. Aside may return
 // only the exception when a REPL call throws.
 const submitCode = (step: string) => `{
@@ -51,6 +75,11 @@ const submitCode = (step: string) => `{
     if (!await ${step}) console.log(${JSON.stringify(continueFrame)});
   } catch (error) {
     failure = ${pageReason}.test(error?.message) ? error.message : "browser_session_failed";
+    if (failure === "browser_session_failed") console.log(${JSON.stringify(failurePrefix)} + JSON.stringify({
+      step: String(gemination.step),
+      name: typeof error?.name === "string" && error.name ? error.name.slice(0, ${failureNameLimit}) : undefined,
+      message: (typeof error?.message === "string" ? error.message : String(error)).slice(0, ${failureMessageLimit}),
+    }));
   }
   console.log(${JSON.stringify(submitPrefix)} + gemination.navigations + (failure ? " " + failure : ""));
 }`;
@@ -74,14 +103,28 @@ const exitCodes: Record<string, number> = {
 };
 
 export class BrowserDriverError extends Error {
-  constructor(message: string, readonly exitCode = 1) {
+  constructor(message: string, readonly exitCode = 1, readonly detail?: FailureDetail) {
     super(message);
   }
 }
 
-export function pageFailure(reason = ""): BrowserDriverError {
+export function pageFailure(reason = "", detail?: FailureDetail): BrowserDriverError {
   const code = pageReason.test(reason) ? reason : "browser_session_failed";
-  return new BrowserDriverError(code, exitCodes[code] ?? 1);
+  return new BrowserDriverError(code, exitCodes[code] ?? 1, code === "browser_session_failed" ? detail : undefined);
+}
+
+// The page's one description of an error that is none of its reasons.
+function reportedFailure(lines: readonly string[]): FailureDetail | undefined {
+  const frames = lines.filter(line => line.startsWith(failurePrefix));
+  if (frames.length !== 1) return undefined;
+  let frame: unknown;
+  try {
+    frame = JSON.parse(frames[0]!.slice(failurePrefix.length));
+  } catch {
+    return undefined;
+  }
+  const detail = failureDetail.safeParse(frame);
+  return detail.success ? detail.data : undefined;
 }
 
 // Go owns the record and the HTTP retry deadline. Another gateway can write
@@ -143,7 +186,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
     if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
     navigations = Number(status[1]);
-    if (status[2]) throw pageFailure(status[2]);
+    if (status[2]) throw pageFailure(status[2], reportedFailure(lines));
     if (lines.includes("GEMINATION_SNAPSHOT/1")) protectedSession = true;
     const previous = lines.filter(line => line.startsWith(historyPrefix));
     if (previous.length) {
@@ -278,6 +321,7 @@ export async function driverMain(createSession: () => BrowserSession): Promise<v
     const reply = await runDriver(requestSchema.parse(input), stop.signal, createSession());
     process.stdout.write(JSON.stringify(reply));
   } catch (error) {
+    if (error instanceof BrowserDriverError && error.detail) console.error("failure=" + JSON.stringify(error.detail));
     console.error(error instanceof BrowserDriverError ? error.message : "browser_driver_failed");
     process.exitCode = error instanceof BrowserDriverError ? error.exitCode : 1;
   } finally {
