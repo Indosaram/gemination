@@ -212,8 +212,8 @@ type ProfileAccess = "check" | "claim" | "create";
 // account can open the profile; 5: the profile to create exists, or the one to
 // claim is missing; 6: another account can change a parent; 7: a link in the
 // profile; 8: a parent that is a reparse point; 9: a parent that is no folder,
-// or is missing although the profile exists or Create made it, or a profile
-// to check that is gone.
+// or is missing in a check or claim run or after Create, or a profile to check
+// that is gone.
 // CREATOR OWNER and OWNER RIGHTS stand for the trusted owner; app container
 // SIDs (S-1-15-) for the user's sandboxed processes. Encoded, so no
 // command-line quoting reaches it.
