@@ -175,6 +175,8 @@ const sharedVolume = "The dedicated browser profile is on a volume that ignores 
 const unverifiedVolume = "Could not verify that the volume of the dedicated browser profile keeps ownership.";
 const networkFolder = "Keep the dedicated browser profile on a drive of this computer, not in a network folder.";
 const missingDrive = "The drive of the dedicated browser profile does not exist. Choose a folder on a drive of this computer.";
+const parentLink = "A folder above the dedicated browser profile is a link or a mount point. Choose a location below ordinary folders.";
+const unnamedVolume = "Windows cannot name the drive of the dedicated browser profile, as with some RAM disks and virtual disks. Choose a folder on another drive.";
 const unsafeLocationWarning = "Warning: GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION=1 skips the checks that keep other users of this Mac from opening or replacing the dedicated browser profile: that its volume keeps ownership and that no other user can change a folder above it. Use it only on a Mac that no one else uses.";
 const unsafeLocationSetting = z.enum(["", "1"]).optional();
 
@@ -198,13 +200,17 @@ type ProfileAccess = "check" | "claim" | "create";
 // add, remove or rename entries in a parent or change its access list; at a
 // volume root, where every signed-in user may create folders, it may only add
 // them. The path names the folder that Windows opens (see dedicatedDirectory),
-// so its root is a volume root, not a folder that a drive letter stands for.
+// so its root is a volume root, not a folder that a drive letter stands for,
+// and no parent is a link or mount point: Windows would read one's owner and
+// list where it leads, and one is left only if it appeared since or mounts a
+// volume that has no drive letter.
 // A claim replaces the profile's access list with full control for the
 // user, Administrators and SYSTEM, as Windows protects a user profile folder;
 // a new profile and each missing parent are created with that list, so no
 // other account can open them in between. Exit 3: another owner; 4: another
 // account can open the profile; 5: the profile to create exists, or the one to
-// claim is missing; 6: another account can change a parent; 7: a link.
+// claim is missing; 6: another account can change a parent; 7: a link in the
+// profile; 8: a parent that is a link or mount point.
 // CREATOR OWNER and OWNER RIGHTS stand for the trusted owner; app container
 // SIDs (S-1-15-) for the user's sandboxed processes. Encoded, so no
 // command-line quoting reaches it.
@@ -218,6 +224,7 @@ $dir = [System.IO.DirectoryInfo]::new($env:GEMINATION_PROFILE_PATH)
 function Test-Parents {
   for ($parent = $dir.Parent; $parent; $parent = $parent.Parent) {
     if (-not $parent.Exists) { continue }
+    if ($parent.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 8 }
     if ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
     # Write data, append data, delete children, delete, change permissions, take ownership, generic write and all.
     $change = if ($parent.Parent) { 0x500D0046 } else { 0x100C0040 }
@@ -323,6 +330,7 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
     if (exitCode === 5 && access === "create") throw new ProviderError(attachRefusal);
     if (exitCode === 6) throw new ProviderError(parentShared);
     if (exitCode === 7) throw new ProviderError(linkInside);
+    if (exitCode === 8) throw new ProviderError(parentLink);
     if (exitCode !== 0) throw new ProviderError(unverifiedOwner);
     return;
   }
@@ -370,12 +378,14 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // resolves through its parent. Windows names the folder that it opens
   // through a junction, or a drive letter that subst or a network mapping
   // made: by the drive letter of its volume, or in a network share by its UNC
-  // path. A missing drive ends at its root.
+  // path. A missing drive ends at its root. A volume that bypasses the Windows
+  // mount manager, as some RAM disks do, has no such name (EISDIR).
   const canonical = (dir: string): string => {
     if (!existsSync(dir)) return dirname(dir) === dir ? dir : join(canonical(dirname(dir)), basename(dir));
     try {
       return process.platform === "win32" ? realpathSync.native(dir) : canonicalizePath(dir);
     } catch (error) {
+      if (process.platform === "win32" && getErrnoCode(error) === "EISDIR") throw new ProviderError(unnamedVolume);
       if (getErrnoCode(error) !== "EPERM" || lstatSync(dir).isSymbolicLink() || dirname(dir) === dir) throw error;
       return join(canonical(dirname(dir)), basename(dir));
     }
@@ -437,16 +447,25 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // open before the claim may still hold their handles. Only a folder
   // Gemination creates is private from the start.
   if (existing && (readdirSync(dir).length || process.platform === "win32") && !legacy) throw new ProviderError(attachRefusal);
-  // POSIX creates nothing under a folder that fails the check, and on macOS
-  // removes the access list that each new parent inherits. On Windows the
-  // same PowerShell run checks the parents and creates any missing one with
-  // the profile's access list.
+  // POSIX creates nothing under a folder that fails the check. On macOS each
+  // new parent inherits the access list of the folder above, which may let
+  // other accounts replace what it holds until that list is gone, so the new
+  // parents become private from the top: each is checked once nobody else can
+  // change the folder that holds it, and its own list goes, never that of
+  // where a link leads. On Windows the same PowerShell run checks the parents
+  // and creates any missing one with the profile's access list.
   if (!existing && process.platform !== "win32") {
     keepPrivate(dir, "check");
-    const first = mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
-    for (let made = dirname(dir); first !== undefined && process.platform === "darwin"; made = dirname(made)) {
-      if (Bun.spawnSync(["/bin/chmod", "-N", made], { env: {}, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode !== 0) throw new ProviderError(cannotKeepPrivate);
-      if (made === first) break;
+    const missing: string[] = [];
+    for (let parent = dirname(dir); !existsSync(parent); parent = dirname(parent)) missing.unshift(parent);
+    mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+    if (process.platform === "darwin") {
+      for (const parent of missing) {
+        const made = lstatSync(parent, { throwIfNoEntry: false });
+        if (made?.isSymbolicLink()) throw new ProviderError(parentLink);
+        if (!made?.isDirectory() || made.uid !== process.getuid?.()) throw new ProviderError(otherOwner);
+        if (Bun.spawnSync(["/bin/chmod", "-h", "-N", parent], { env: {}, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode !== 0) throw new ProviderError(cannotKeepPrivate);
+      }
     }
   }
   // Also checks parents made meanwhile.

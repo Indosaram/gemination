@@ -592,12 +592,15 @@ test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile in a netw
   // Named by its long path: a short (8.3) name need not resolve through the share.
   const local = realpathSync.native(root);
   const share = `\\\\localhost\\${local[0]}$`;
-  const letter = ["M:", "N:", "O:", "U:"].find(drive => !existsSync(drive + "\\"));
+  // A letter that Windows remembers for another share reads as free, but net use lists it.
+  const listed = Bun.spawnSync([net, "use"], { stdin: "ignore", stdout: "pipe", stderr: "ignore" }).stdout.toString();
+  const letter = ["M:", "N:", "O:", "U:"].find(drive => !existsSync(drive + "\\") && !listed.includes(drive));
   expect(letter).toBeDefined();
   const drive = letter ?? "M:";
   const mapped = Bun.spawnSync([net, "use", drive, share, "/persistent:no"], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  // Only a mapping made here is removed afterwards.
+  expect({ exitCode: mapped.exitCode, output: `${mapped.stdout}${mapped.stderr}`.trim() }).toMatchObject({ exitCode: 0 });
   try {
-    expect({ exitCode: mapped.exitCode, output: `${mapped.stdout}${mapped.stderr}`.trim() }).toMatchObject({ exitCode: 0 });
     const refused = (profile: string) => {
       const { exitCode, stderr } = serveWindowsProfile(profile);
       return { exitCode, refused: stderr.includes("not in a network folder") };

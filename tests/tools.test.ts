@@ -1305,7 +1305,8 @@ console.log("written");`;
 
   test("git_inspect leaves a dedicated browser profile in the repository out of status and diffs, even when its marker is ignored", async () => {
     const repo = join(realpathSync(workspaceDir), "repo");
-    mkdirSync(repo);
+    // Not group-writable under umask 002, where the profile below it would be refused.
+    mkdirSync(repo, { mode: 0o755 });
     runFixtureGit(repo, "init", "-q", "-b", "main");
     // With the marker ignored, `git add -A` tracks the profile's other files without it.
     writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
@@ -1345,7 +1346,7 @@ console.log("written");`;
   test("git_inspect leaves out a committed browser profile once its folder is moved away, staged or not", async () => {
     const workspace = realpathSync(workspaceDir);
     const repo = join(workspace, "repo");
-    mkdirSync(repo);
+    mkdirSync(repo, { mode: 0o755 });
     runFixtureGit(repo, "init", "-q", "-b", "main");
     // An ignored marker leaves Chromium's own files as the only trace in HEAD.
     writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
@@ -1382,7 +1383,7 @@ console.log("written");`;
   test("git_inspect from a subfolder leaves out a committed profile that moved away and still inspects a sibling folder", async () => {
     const workspace = realpathSync(workspaceDir);
     const repo = join(workspace, "repo");
-    for (const folder of ["sub", "sibling"]) mkdirSync(join(repo, folder), { recursive: true });
+    for (const folder of ["sub", "sibling"]) mkdirSync(join(repo, folder), { recursive: true, mode: 0o755 });
     runFixtureGit(repo, "init", "-q", "-b", "main");
     writeFileSync(join(repo, ".gitignore"), ".gemination-browser-v1\n");
     const profile = dedicatedDirectory(join(repo, "sub", "chosen profile"), process.execPath);
