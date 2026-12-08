@@ -305,11 +305,11 @@ test.if(process.platform !== "win32" && !tempVolumeIgnoresOwnership)("a Chromium
       { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: undefined });
     return { mode: mode.toString(8), exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile") };
   };
-  // Every macOS user shares the primary group staff; elsewhere a user's own group is theirs alone.
-  const groupShared = process.platform === "darwin";
+  // Group write lets other accounts change the folder whenever they share the
+  // group or a POSIX access list grants it, and the mode cannot tell which.
   expect([0o777, 0o775, 0o1777].map(outcome)).toEqual([
     { mode: "777", exitCode: 1, refused: true },
-    { mode: "775", exitCode: groupShared ? 1 : 0, refused: groupShared },
+    { mode: "775", exitCode: 1, refused: true },
     { mode: "1777", exitCode: 0, refused: false },
   ]);
 }, 30_000);
@@ -323,6 +323,23 @@ test.if(process.platform === "darwin" && !tempVolumeIgnoresOwnership)("a Chromiu
     { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: undefined });
   expect({ exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile"), created: existsSync(join(parent, "profile")) })
     .toEqual({ exitCode: 1, refused: true, created: false });
+}, 30_000);
+
+test.if(process.platform === "darwin" && !tempVolumeIgnoresOwnership)("a Chromium gateway on macOS creates the missing folders above a new profile without the access list they would inherit", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const parent = join(root, "inheriting");
+  mkdirSync(parent);
+  // Folders created below it would let everyone add and remove their entries.
+  expect(Bun.spawnSync(["/bin/chmod", "+a", "group:everyone allow add_subdirectory,delete_child,directory_inherit,only_inherit", parent]).exitCode).toBe(0);
+  const created = join(parent, "new");
+  const served = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(created, "profile")], providerKey,
+    { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: undefined });
+  // A folder made the ordinary way inherits the entry.
+  const control = join(parent, "control");
+  mkdirSync(control);
+  const entries = (path: string) => Bun.spawnSync(["/bin/ls", "-lde", path]).stdout.toString().split("\n").slice(1).filter(Boolean).length;
+  expect({ exitCode: served.exitCode, stderr: served.stderr.toString(), created: entries(created), control: entries(control) })
+    .toEqual({ exitCode: 0, stderr: "", created: 0, control: 1 });
 }, 30_000);
 
 test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker or nested file another account owns", () => {
