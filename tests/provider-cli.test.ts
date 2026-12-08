@@ -434,7 +434,7 @@ test.if(process.platform === "darwin")("a new macOS profile is refused when a fo
     return { replaced, refusal, kept: entries(elsewhere), created: existsSync(join(elsewhere, "profile")) };
   };
   expect([attempt("mkdir"), attempt("chmod")]).toEqual(Array(2).fill({
-    replaced: true, refusal: expect.stringContaining("is a link or a mount point"), kept: 1, created: false,
+    replaced: true, refusal: expect.stringContaining("above the dedicated browser profile is a link"), kept: 1, created: false,
   }));
 }, 30_000);
 
@@ -582,7 +582,7 @@ test.if(process.platform === "win32")("a Chromium profile on Windows is refused 
   } finally {
     native.mockRestore();
   }
-  expect({ refusal, created: existsSync(join(own, "profile")) }).toEqual({ refusal: expect.stringContaining("is a link or a mount point"), created: false });
+  expect({ refusal, created: existsSync(join(own, "profile")) }).toEqual({ refusal: expect.stringContaining("above the dedicated browser profile is a link"), created: false });
 });
 
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.
@@ -633,6 +633,31 @@ test.if(process.platform === "win32")("a Chromium profile on a volume that Windo
   }
 });
 
+test.if(process.platform === "win32")("a Chromium profile on Windows is accepted while a browser's user-data folder lies on a volume that Windows cannot name", () => {
+  // A stand-in for %LOCALAPPDATA%, which holds the browsers' user-data folders, on such a volume.
+  const local = join(root, "local");
+  mkdirSync(join(local, "Google", "Chrome", "User Data"), { recursive: true });
+  const previous = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = local;
+  const realNative = realpathSync.native;
+  const native = spyOn(realpathSync, "native").mockImplementation(((path: fs.PathLike) => {
+    if (String(path).toLowerCase().startsWith(local.toLowerCase())) throw Object.assign(new Error("EISDIR: illegal operation on a directory, realpath"), { code: "EISDIR" });
+    return realNative(path);
+  }) as typeof realpathSync.native);
+  let refusal = "";
+  try {
+    dedicatedDirectory(join(root, "profile"), process.execPath);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    refusal = error.message;
+  } finally {
+    native.mockRestore();
+    if (previous === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previous;
+  }
+  expect({ refusal, created: existsSync(join(root, "profile")) }).toEqual({ refusal: "", created: true });
+});
+
 test.if(windowsAdmin)("a Chromium gateway on Windows accepts a profile at the root of a data volume that every signed-in user may modify, but not once they may remove entries in it", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
   const letter = ["V:", "W:", "X:", "Y:", "Z:"].find(drive => !existsSync(drive + "\\"));
@@ -681,7 +706,7 @@ test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile below a f
     // The owner and access list read through the mount folder are the volume root's, here made private.
     makePrivate(mount);
     const served = serveWindowsProfile(join(mount, "profile"));
-    expect({ exitCode: served.exitCode, refused: served.stderr.includes("is a link or a mount point"), created: existsSync(join(mount, "profile")), gateway: existsSync(report) ? readFileSync(report, "utf8") : undefined })
+    expect({ exitCode: served.exitCode, refused: served.stderr.includes("above the dedicated browser profile is a link"), created: existsSync(join(mount, "profile")), gateway: existsSync(report) ? readFileSync(report, "utf8") : undefined })
       .toEqual({ exitCode: 1, refused: true, created: false, gateway: undefined });
   } finally {
     Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "mountvol.exe"), mount + "\\", "/D"], { stdout: "ignore", stderr: "ignore" });
