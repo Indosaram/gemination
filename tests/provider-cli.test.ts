@@ -415,10 +415,10 @@ foreach ($rule in [System.IO.DirectoryInfo]::new($env:GEMINATION_TEST_PATH).GetA
     const lines = read.stdout.toString().split(/\r?\n/).filter(Boolean);
     const user = lines.find(line => line.startsWith("user "))?.slice(5);
     const accounts = lines.filter(line => !line.startsWith("user "));
-    return { read: read.exitCode, user: user !== undefined && accounts.includes(user), everyone: accounts.includes("S-1-1-0") };
+    return { read: read.exitCode, user: user !== undefined && accounts.includes(user), everyone: accounts.includes("S-1-1-0"), error: read.stderr.toString().trim().slice(0, 300) };
   };
   expect({ served: served.exitCode, created: access(created), control: access(control) }).toEqual({
-    served: 0, created: { read: 0, user: true, everyone: false }, control: { read: 0, user: true, everyone: true },
+    served: 0, created: { read: 0, user: true, everyone: false, error: "" }, control: { read: 0, user: true, everyone: true, error: "" },
   });
 }, 30_000);
 
