@@ -582,9 +582,14 @@ test.if(process.platform === "win32")("a Chromium profile on Windows is refused 
     const later = join(root, `later-${kind}`);
     const realNative = realpathSync.native;
     // The link appears right after Gemination names the folders on the path.
+    // Following a file link to a folder fails, so existsSync cannot tell.
+    let linked = false;
     const native = spyOn(realpathSync, "native").mockImplementation(((path: fs.PathLike) => {
       const named = realNative(path);
-      if (!existsSync(later)) symlinkSync(own, later, kind);
+      if (!linked) {
+        linked = true;
+        symlinkSync(own, later, kind);
+      }
       return named;
     }) as typeof realpathSync.native);
     let refusal = "";
