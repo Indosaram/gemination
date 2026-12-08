@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 )
 
 // modelID is the model that sends with the web mode the account's picker shows.
@@ -52,19 +53,17 @@ func (g *gateway) webModel(id string) (*webMode, bool) {
 	return nil, false
 }
 
-// rememberWebModels replaces the picker listing. A mode needs its own slug to
-// be listed. A mode whose levels were unread keeps those from the same ID and
-// label in the previous listing.
+// rememberWebModels replaces the picker listing and persists it for warm restarts.
 func (g *gateway) rememberWebModels(modes []webMode) {
 	slugs := make(map[string]int, len(modes))
 	for _, mode := range modes {
-		slugs[webModelSlug(mode.Label)]++
+		slugs[webModelSlugForMode(mode)]++
 	}
 	g.webModelsMu.Lock()
 	defer g.webModelsMu.Unlock()
 	listed := make([]listedModel, 0, len(modes))
 	for _, mode := range modes {
-		slug := webModelSlug(mode.Label)
+		slug := webModelSlugForMode(mode)
 		if slug == "" || slugs[slug] != 1 {
 			continue
 		}
@@ -79,6 +78,29 @@ func (g *gateway) rememberWebModels(modes []webMode) {
 		listed = append(listed, listedModel{id: modelID + "-" + slug, mode: mode})
 	}
 	g.webModels = listed
+	saveWebModels(g.modelsPath, listed)
+}
+
+func hasLetterOrDigit(label string) bool {
+	for _, r := range label {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func webModelSlugForMode(mode webMode) string {
+	if slug := webModelSlug(mode.Label); slug != "" {
+		return slug
+	}
+	// Non-ASCII labels (e.g. Korean UI "빠른 모드"/"사고 모드") contain letters/digits
+	// without ASCII runs; fall back to a deterministic ASCII mode ID while keeping
+	// punctuation-only placeholders excluded.
+	if hasLetterOrDigit(mode.Label) && mode.ID != "" {
+		return "mode-" + strings.ToLower(mode.ID[:min(len(mode.ID), 6)])
+	}
+	return ""
 }
 
 // webModelSlug lowercases the ASCII letters and digits of label and joins

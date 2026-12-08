@@ -18,17 +18,8 @@ export interface UndoToolDeps {
   readonly ctx: ToolContext;
   readonly maxEditableBytes: number;
   readonly isProtectedGitMetadataPath: (absPath: string) => boolean;
-  readonly writeAnn: {
-    readonly readOnlyHint: boolean;
-    readonly destructiveHint: boolean;
-    readonly idempotentHint: boolean;
-    readonly openWorldHint: boolean;
-  };
-  readonly runTool: (
-    toolName: string,
-    summary: string,
-    fn: (auditReceipt: (receipt: FileReceipt) => void) => Promise<CallToolResult> | CallToolResult,
-  ) => Promise<CallToolResult>;
+  readonly writeAnn: { readonly readOnlyHint: boolean; readonly destructiveHint: boolean; readonly idempotentHint: boolean; readonly openWorldHint: boolean };
+  readonly runTool: (toolName: string, summary: string, fn: (auditReceipt: (receipt: FileReceipt) => void) => Promise<CallToolResult> | CallToolResult) => Promise<CallToolResult>;
   readonly jsonResult: (data: unknown) => CallToolResult;
   readonly errorResult: (message: string) => CallToolResult;
 }
@@ -38,12 +29,15 @@ function resolveReceiptTarget(
   ctx: ToolContext,
   isProtected: (path: string) => boolean,
   isProtectedGitMetadataPath: (absPath: string) => boolean,
+  requireWrite: boolean,
 ): string | null {
   if (lstatSync(rawPath, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
   let safe: string;
   try {
     safe = resolveSafePath(rawPath, ctx.config.roots, ctx.defaultCwd, {
       allowMissingLeaf: true,
+      readonlyRoots: ctx.config.readonlyRoots,
+      requireWrite,
       configDir: ctx.configDir,
     });
   } catch {
@@ -55,11 +49,8 @@ function resolveReceiptTarget(
 }
 
 function collectUndoneIds(configDir: string): Set<string> {
-  const undone = new Set<string>();
-  for (const r of readRecentFileReceipts(configDir, 10_000, (entry) => entry.changed && Boolean(entry.undoneOperationId))) {
-    if (r.undoneOperationId) undone.add(r.undoneOperationId);
-  }
-  return undone;
+  const rows = readRecentFileReceipts(configDir, 10_000, (e) => e.tool === "undo_file" && Boolean(e.undoneOperationId), { crossProfile: true });
+  return new Set(rows.map((r) => r.undoneOperationId).filter((id): id is string => Boolean(id)));
 }
 
 export function registerUndoTool(deps: UndoToolDeps): void {
@@ -85,38 +76,25 @@ export function registerUndoTool(deps: UndoToolDeps): void {
         const safeFilterPath = path
           ? resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
               allowMissingLeaf: true,
+              readonlyRoots: ctx.config.readonlyRoots,
+              requireWrite: action === "restore",
               configDir: ctx.configDir,
             })
           : undefined;
-        if (safeFilterPath && !ctx.config.allowShell && isProtectedGitMetadataPath(safeFilterPath)) {
-          throw new SecurityError(
-            "Accessing Git repository metadata is blocked when shell execution is disabled (--no-shell)",
-          );
+        if (!ctx.config.allowShell && safeFilterPath && isProtectedGitMetadataPath(safeFilterPath)) {
+          throw new SecurityError("Accessing Git repository metadata is blocked when shell execution is disabled (--no-shell)");
         }
-
         const isProtected = protectedPathCheck(ctx.configDir);
-        const undoneIds = collectUndoneIds(ctx.configDir);
 
         if (action === "list") {
-          const entries = readRecentFileReceipts(
-            ctx.configDir,
-            limit,
-            (r) =>
-              r.changed &&
-              !r.duplicateOf &&
-              r.tool !== "undo_file" &&
-              !undoneIds.has(r.operationId) &&
-              (!safeFilterPath || r.path === safeFilterPath) &&
-              (!operationId || r.operationId === operationId) &&
-              resolveReceiptTarget(r.path, ctx, isProtected, isProtectedGitMetadataPath) !== null,
+          const undoneIds = collectUndoneIds(ctx.configDir);
+          const entries = readRecentFileReceipts(ctx.configDir, limit, (r) =>
+            r.changed && !r.duplicateOf && r.tool !== "undo_file" && !undoneIds.has(r.operationId) &&
+            (!safeFilterPath || r.path === safeFilterPath) && (!operationId || r.operationId === operationId) &&
+            resolveReceiptTarget(r.path, ctx, isProtected, isProtectedGitMetadataPath, false) !== null, { crossProfile: true },
           ).map((r) => ({
-            operationId: r.operationId,
-            tool: r.tool,
-            path: r.path,
-            beforeSha256: r.beforeSha256,
-            afterSha256: r.afterSha256,
-            bytes: r.bytes,
-            at: r.at,
+            operationId: r.operationId, tool: r.tool, path: r.path, beforeSha256: r.beforeSha256,
+            afterSha256: r.afterSha256, bytes: r.bytes, at: r.at,
             undoMode: r.beforeSha256 === null ? "delete_created" : "restore_snapshot",
             restorable: hasFileSnapshot(ctx.configDir, r.beforeSha256),
           }));
@@ -128,29 +106,17 @@ export function registerUndoTool(deps: UndoToolDeps): void {
         }
 
         return withFileReceiptWriter(ctx.configDir, (recordFileReceipt) => {
-          const [targetReceipt] = readRecentFileReceipts(
-            ctx.configDir,
-            1,
-            (r) =>
-              r.changed &&
-              !r.duplicateOf &&
-              (operationId
-                ? r.operationId === operationId && (!safeFilterPath || r.path === safeFilterPath)
-                : r.tool !== "undo_file" &&
-                  !undoneIds.has(r.operationId) &&
-                  (!safeFilterPath || r.path === safeFilterPath) &&
-                  resolveReceiptTarget(r.path, ctx, isProtected, isProtectedGitMetadataPath) !== null),
-          );
+          const undoneIds = collectUndoneIds(ctx.configDir);
+          const [targetReceipt] = readRecentFileReceipts(ctx.configDir, 1, (r) =>
+            r.changed && !r.duplicateOf && (operationId
+              ? r.operationId === operationId && (!safeFilterPath || r.path === safeFilterPath)
+              : r.tool !== "undo_file" && !undoneIds.has(r.operationId) && (!safeFilterPath || r.path === safeFilterPath) &&
+                resolveReceiptTarget(r.path, ctx, isProtected, isProtectedGitMetadataPath, true) !== null), { crossProfile: true });
           if (!targetReceipt) {
-            return errorResult(
-              operationId ? `No reversible file receipt found for operation ${operationId}` : "No reversible file receipt found",
-            );
+            return errorResult(operationId ? `No reversible file receipt found for operation ${operationId}` : "No reversible file receipt found");
           }
-
-          const safePath = resolveReceiptTarget(targetReceipt.path, ctx, isProtected, isProtectedGitMetadataPath);
-          if (!safePath) {
-            return errorResult("Target receipt path is protected, redirected by a symbolic link, or outside allowed workspace roots");
-          }
+          const safePath = resolveReceiptTarget(targetReceipt.path, ctx, isProtected, isProtectedGitMetadataPath, true);
+          if (!safePath) return errorResult("Target receipt path is protected, redirected by a symbolic link, or outside allowed workspace roots");
 
           const st = lstatSync(safePath, { throwIfNoEntry: false });
           if (st && (st.isSymbolicLink() || !st.isFile())) {

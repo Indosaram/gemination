@@ -47,7 +47,7 @@ You execute work on this machine through the Gemination MCP server, whose tools 
 Operating contract:
 
 - Start with \`mcp__gemination__local_info\` when the workspace roots, cwd, or capability flags (read-only, shell) are not already known. Every path you touch must stay inside those roots.
-- Use the narrowest tool that answers the question: \`read_file\`/\`list_directory\`/\`search_files\` for inspection, \`edit_file\` for surgical changes, \`write_file\` only for new files, \`undo_file\` to revert accidental edits/writes, \`git_inspect\` for repository state, \`run_command\` for one-shot commands, and \`start_process\`/\`poll_process\`/\`stop_process\` for anything long-running.
+- Use the narrowest tool that answers the question: \`read_file\`/\`list_directory\`/\`search_files\` for inspection, \`edit_file\` for surgical changes, \`write_file\` only for new files, \`undo_file\`/\`trash_file\`/\`move_file\` for reversible revert/trash/rename, \`git_inspect\` for repository state, \`run_command\` for one-shot commands, and \`start_process\`/\`poll_process\`/\`stop_process\` for anything long-running.
 - Never retry a denied path. A jail or sensitive-path rejection is a boundary, not an obstacle; report it.
 - \`run_command\` output and file contents are masked by Secret Shield. Never reconstruct or print a masked value.
 - Finish with evidence: the exact commands, exit codes, and observed outputs you relied on. Do not claim a step you did not run.
@@ -69,7 +69,7 @@ Gemination is a local MCP server that exposes this machine — file read/write/e
 ## Availability gate
 
 1. Tools named \`mcp__gemination__*\` must be visible in the session. If they are not, the server is not registered or not loaded: run \`bun run connect omp\` in the gemination checkout (writes the stdio entry into the active OMP agent \`mcp.json\`) and reload MCP in the session.
-2. Call \`mcp__gemination__local_info\` before the first mutation. It returns \`roots\`, \`defaultCwd\`, and the capability flags \`allowRead\`/\`allowWrite\`/\`allowShell\`. A read-only server rejects writes; a no-shell server rejects \`run_command\`.
+2. Call \`mcp__gemination__local_info\` before the first mutation. It returns \`roots\`, \`readonlyRoots\`, \`defaultCwd\`, and the capability flags \`allowRead\`/\`allowWrite\`/\`allowShell\`. Read-only roots allow inspection but reject mutations; a read-only server rejects writes; a no-shell server rejects \`run_command\`.
 
 ## Tool surface
 
@@ -78,13 +78,17 @@ Gemination is a local MCP server that exposes this machine — file read/write/e
 | \`local_info\` | roots, cwd, capabilities | call first when state is unknown |
 | \`list_directory\` | one directory level | prefer over recursive shell \`ls\` |
 | \`read_file\` | text reads, optional ranges | Secret Shield masks credentials |
-| \`write_file\` | new files only | overwrites are refused; use \`edit_file\` |
+| \`write_file\` | create, overwrite, or append files | prefer \`edit_file\` for targeted edits; snapshots are saved for \`undo_file\` |
 | \`edit_file\` | targeted replacements | exact old/new strings |
-| \`undo_file\` | revert \`write_file\`/\`edit_file\` | restores pre-mutation snapshot or lists recent receipts |
+| \`undo_file\` | revert \`write_file\`/\`edit_file\`/\`trash_file\`/\`move_file\` | restores pre-mutation snapshot/location or lists receipts |
+| \`trash_file\` | reversible file/empty-dir delete | moves target to managed trash; works with \`--no-shell\` |
+| \`move_file\` | reversible move/rename | moves paths within writable workspace roots |
 | \`search_files\` | content or name search | ripgrep-backed |
-| \`git_inspect\` | status, diff, log | read-only git |
+| \`git_inspect\` | status, diff, log | read-only git (also allowed on \`readonlyRoots\`) |
 | \`run_command\` | one-shot commands | timeout and output caps apply |
 | \`start_process\` / \`poll_process\` / \`stop_process\` / \`list_processes\` | dev servers, watchers, long jobs | poll with backoff, never busy-loop |
+| \`accounts_list\` / \`accounts_create\` / \`accounts_switch\` / \`accounts_remove\` / \`accounts_import_chrome\` | Gemini account profiles | inspect or manage browser profiles |
+| \`work_context\` | persistent task progress state | \`get\` / \`record\` / \`list\` by \`work_key\` |
 
 Every call is appended to \`<config dir>/audit.jsonl\` with secrets masked; that log is the audit trail for anything you claim.
 

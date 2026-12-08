@@ -45,6 +45,11 @@ type chatRequest struct {
 	MaxCompletionTokens *int            `json:"max_completion_tokens"`
 	Temperature         *float64        `json:"temperature"`
 	TopP                *float64        `json:"top_p"`
+	Seed                *int            `json:"seed"`
+	FrequencyPenalty    *float64        `json:"frequency_penalty"`
+	PresencePenalty     *float64        `json:"presence_penalty"`
+	ServiceTier         *string         `json:"service_tier"`
+	Metadata            json.RawMessage `json:"metadata"`
 }
 
 type streamOptions struct {
@@ -103,7 +108,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		tools.nonce = app.NewToolNonce()
 	}
 	results := orderToolResults(history, messages)
-	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce)
+	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce, tools.allowParallel)
 	if strings.TrimSpace(prompt) == "" {
 		return submission{}, invalidRequest("Messages must contain text or tool calls.")
 	}
@@ -138,19 +143,38 @@ func (r chatRequest) checkOptions() *apiError {
 		return reasoningUnavailable
 	case r.StreamOptions != nil && !r.Stream:
 		return invalidRequest("Stream options require stream to be true.")
-	case r.Store || r.Logprobs || r.TopLogprobs != 0:
-		return invalidRequest("Store and log probability controls are unsupported.")
-	case present(r.Audio) || present(r.Stop) || present(r.Prediction) || present(r.WebSearchOptions):
-		return invalidRequest("Audio, stop, prediction, and web search request options are unsupported.")
+	case r.Logprobs || r.TopLogprobs != 0:
+		return invalidRequest("Log probability controls are unsupported.")
+	case present(r.Audio) || present(r.Prediction) || present(r.WebSearchOptions):
+		return invalidRequest("Audio, prediction, and web search request options are unsupported.")
+	case !validStopSequences(r.Stop):
+		return invalidRequest("Stop sequences must be a string or an array of at most 4 strings.")
+	case present(r.Metadata) && !jsonObject(r.Metadata):
+		return invalidRequest("Metadata must be a JSON object.")
 	case present(r.FunctionCall) || present(r.Functions):
 		return invalidRequest("Use tools and tool_choice for function calls.")
 	case r.MaxTokens != nil && *r.MaxTokens < 1, r.MaxCompletionTokens != nil && *r.MaxCompletionTokens < 1:
 		return invalidRequest("Token limit hints must be positive integers.")
 	case r.Temperature != nil && (*r.Temperature < 0 || *r.Temperature > 2), r.TopP != nil && (*r.TopP < 0 || *r.TopP > 1):
 		return invalidRequest("Sampling hints must be within the OpenAI ranges.")
+	case r.FrequencyPenalty != nil && (*r.FrequencyPenalty < -2 || *r.FrequencyPenalty > 2),
+		r.PresencePenalty != nil && (*r.PresencePenalty < -2 || *r.PresencePenalty > 2):
+		return invalidRequest("Frequency and presence penalties must be between -2 and 2.")
 	default:
 		return nil
 	}
+}
+
+func validStopSequences(raw json.RawMessage) bool {
+	if !present(raw) {
+		return true
+	}
+	var single string
+	if strictJSON(raw, &single) == nil {
+		return true
+	}
+	var multi []string
+	return strictJSON(raw, &multi) == nil && len(multi) <= 4
 }
 
 func present(raw json.RawMessage) bool {

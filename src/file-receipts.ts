@@ -7,6 +7,7 @@ import {
   type FileReceiptRequest,
   readOperationReceiptRecords,
   readProfileReceiptRecords,
+  readWorkspaceReceiptRecords,
   withFileReceiptJournal,
 } from "./file-receipt-journal.ts";
 import { SecurityError } from "./security.ts";
@@ -142,10 +143,14 @@ export function readRecentFileReceipts(
   configDir: string,
   limit: number,
   include: (receipt: FileReceipt) => boolean = () => true,
+  options?: { readonly crossProfile?: boolean },
 ): readonly FileReceipt[] {
   if (!(limit >= 1)) return [];
   const receipts: FileReceipt[] = [];
-  for (const { request: _request, pending, profile: _profile, ...receipt } of readProfileReceiptRecords(configDir)) {
+  const source = options?.crossProfile
+    ? readWorkspaceReceiptRecords(configDir)
+    : readProfileReceiptRecords(configDir);
+  for (const { request: _request, pending, profile: _profile, ...receipt } of source) {
     if (pending || !include(receipt)) continue;
     receipts.push(receipt);
     if (receipts.length >= Math.floor(limit)) break;

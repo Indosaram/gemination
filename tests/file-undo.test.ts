@@ -118,6 +118,16 @@ describe("undo_file and recovery hints", () => {
       const listAfter = parseToolPayload(await client.callTool({ name: "undo_file", arguments: { action: "list", path: "chain.txt" } }));
       expect(listAfter.count).toBe(0);
 
+      const forcePath = join(workspaceDir, "force-chain.txt");
+      await client.callTool({ name: "write_file", arguments: { path: "force-chain.txt", content: "a\n" } });
+      await client.callTool({ name: "edit_file", arguments: { path: "force-chain.txt", target: "a", replacement: "b" } });
+      writeFileSync(forcePath, "a\n", "utf8");
+      const noopUndo = parseToolPayload(await client.callTool({ name: "undo_file", arguments: { path: "force-chain.txt", force: true } }));
+      expect(noopUndo.restored).toBe(true);
+      const delUndo = parseToolPayload(await client.callTool({ name: "undo_file", arguments: { path: "force-chain.txt" } }));
+      expect(delUndo.action).toBe("deleted_created_file");
+      expect(existsSync(forcePath)).toBe(false);
+
       mkdirSync(join(workspaceDir, "swapdir"), { recursive: true });
       mkdirSync(join(workspaceDir, "realdir"), { recursive: true });
       writeFileSync(join(workspaceDir, "realdir", "victim.txt"), "keep\n", "utf8");
@@ -185,23 +195,21 @@ describe("undo_file and recovery hints", () => {
       const gitRes = await noShell.client.callTool({ name: "undo_file", arguments: { path: ".git/config" } });
       expect(gitRes.isError).toBe(true);
       expect(String(parseToolPayload(gitRes).error)).toContain("Git");
-    } finally {
-      await noShell.close();
-    }
+    } finally { await noShell.close(); }
   });
 
-  test("includes recoveryHint when run_command hits timeout and prunes old snapshots past 64 blobs", async () => {
+  test("includes recoveryHint when run_command hits timeout and prunes old snapshots past 128 blobs", async () => {
     const file = join(workspaceDir, "prune.txt");
     const digests: string[] = [];
-    for (let i = 0; i < 66; i += 1) {
+    for (let i = 0; i < 130; i += 1) {
       const buf = Buffer.from(`snap-${i}`);
       const hex = sha256(buf);
       digests.push(hex);
       writeFileSync(file, buf);
       expect(captureFileSnapshot(configDir, file, hex, buf)).toBe(true);
     }
-    expect(readdirSync(getSnapshotDir(configDir)).length).toBe(64);
-    expect(readFileSnapshot(configDir, digests[65] ?? "")?.toString("utf8")).toBe("snap-65");
+    expect(readdirSync(getSnapshotDir(configDir)).length).toBe(128);
+    expect(readFileSnapshot(configDir, digests[129] ?? "")?.toString("utf8")).toBe("snap-129");
 
     writeFileSync(join(workspaceDir, "_hang.mjs"), "setTimeout(() => {}, 5000);", "utf8");
     const { client, close } = await connectClient();
@@ -210,8 +218,6 @@ describe("undo_file and recovery hints", () => {
       const payload = parseToolPayload(res);
       expect(payload.timedOut).toBe(true);
       expect(String(payload.recoveryHint)).toContain("start_process");
-    } finally {
-      await close();
-    }
+    } finally { await close(); }
   });
 });

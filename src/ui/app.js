@@ -207,7 +207,7 @@
       tdTool.textContent = entry.tool;
 
       const tdOk = document.createElement("td");
-      if (entry.ok && (entry.tool === "write_file" || entry.tool === "edit_file" || entry.tool === "undo_file")) {
+      if (entry.ok && ["write_file", "edit_file", "undo_file", "trash_file", "move_file"].includes(entry.tool)) {
         tdOk.textContent = "영수증 확인";
       } else {
         tdOk.className = entry.ok ? "cell-ok" : "cell-err";
@@ -408,11 +408,14 @@
         details.className = "receipt-details";
         const tool = document.createElement("span");
         tool.className = "muted-meta";
-        tool.textContent = receipt.tool === "write_file"
-          ? "파일 쓰기"
-          : receipt.tool === "undo_file"
-            ? "파일 복원"
-            : "파일 수정";
+        const toolLabels = {
+          write_file: "파일 쓰기",
+          edit_file: "파일 수정",
+          undo_file: "파일 복원",
+          trash_file: "파일 휴지통 이동",
+          move_file: "파일 이동",
+        };
+        tool.textContent = toolLabels[receipt.tool] ?? receipt.tool;
         const outcome = document.createElement("span");
         outcome.className = receipt.changed && !receipt.duplicateOf ? "status-pill is-ok" : "status-pill";
         outcome.textContent = receipt.duplicateOf ? "중복 요청" : receipt.changed ? "변경됨" : "변경 없음";

@@ -9,6 +9,7 @@ export interface GeminationConfig {
   port: number;
   host: "127.0.0.1";
   roots: string[];
+  readonlyRoots?: string[];
   publicUrl?: string;
   tunnelMode?: TunnelMode;
   tailscaleFunnelPort?: TailscaleFunnelPort;

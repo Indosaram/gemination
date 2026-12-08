@@ -40,6 +40,7 @@
     "start:quick": "bun run src/cli.ts serve --tunnel quick",
     "serve:local": "bun run src/cli.ts serve --tunnel none",
     "config": "bun run src/cli.ts config",
+    "profiles": "bun run src/cli.ts profiles",
     "service:install": "bun run src/cli.ts service install",
     "service:uninstall": "bun run src/cli.ts service uninstall",
     "service:status": "bun run src/cli.ts service status",

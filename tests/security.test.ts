@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, posix, win32 } from "node:path";
+import { normalizeWin32ComparisonPath } from "../src/canonical-path.ts";
 import { addApprovedRoot, defaultConfig, getConfigDir, loadConfig, removeApprovedRoot, saveConfig } from "../src/config.ts";
 import { AuditLogger, buildSanitizedChildEnv, canonicalizePath, checkCommandSafety, getSensitiveDeniedPaths, isPathInside, resolveSafePath, SecurityError, splitAbsolutePath } from "../src/security.ts";
 
@@ -371,6 +372,10 @@ describe("checkCommandSafety", () => {
     expect(isPathInside("/Users/alice/.ſsh/id_rsa", "/Users/alice/.ssh", "darwin", true)).toBe(true);
     expect(isPathInside("C:\\Users\\alice\\.npmrc.", "C:\\Users\\alice\\.npmrc", "win32")).toBe(true);
     expect(isPathInside("C:\\Users\\alice\\.npmrc::$DATA", "C:\\Users\\alice\\.npmrc", "win32")).toBe(true);
+    expect(normalizeWin32ComparisonPath("\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data:stream.")).toBe(
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data",
+    );
+    expect(normalizeWin32ComparisonPath("\\\\.\\UNC\\server\\share\\file.txt ")).toBe("\\\\server\\share\\file.txt");
 
     const darwinDenied = getSensitiveDeniedPaths(configDir, "darwin");
     expect(darwinDenied.some((p) => p.includes("Brave-Browser"))).toBe(true);

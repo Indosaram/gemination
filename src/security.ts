@@ -171,6 +171,42 @@ export function protectedPathCheck(configDir: string): (path: string) => boolean
 export interface ResolveSafePathOptions {
   allowMissingLeaf?: boolean;
   configDir?: string;
+  readonlyRoots?: readonly string[];
+  requireWrite?: boolean;
+}
+
+function normalizedRootLength(root: string): number {
+  const pathImpl = process.platform === "win32" ? win32 : posix;
+  const resolved = process.platform === "win32"
+    ? normalizeWin32ComparisonPath(win32.resolve(root))
+    : posix.resolve(root);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? foldForComparison(resolved).length
+    : resolved.length;
+}
+
+export function isPathWritable(
+  canonicalTarget: string,
+  writableRoots: readonly string[],
+  readonlyRoots: readonly string[] = [],
+): boolean {
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  let bestWritable = 0;
+  for (const root of writableRoots) {
+    if (isPathInside(canonicalTarget, root, process.platform, caseInsensitive)) {
+      bestWritable = Math.max(bestWritable, normalizedRootLength(root));
+    }
+  }
+  if (bestWritable === 0) return false;
+  for (const roRoot of readonlyRoots) {
+    if (
+      isPathInside(canonicalTarget, roRoot, process.platform, caseInsensitive) &&
+      normalizedRootLength(roRoot) >= bestWritable
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function resolveTargetPath(
@@ -283,7 +319,9 @@ export function resolveSafePath(
   if (inputPath.includes("\0")) {
     throw new SecurityError("Path contains NUL byte");
   }
-  if (roots.length === 0) {
+  const readonlyRoots = options.readonlyRoots ?? [];
+  const allRoots = [...roots, ...readonlyRoots];
+  if (allRoots.length === 0) {
     throw new SecurityError("No allowed workspace roots configured");
   }
 
@@ -297,7 +335,10 @@ export function resolveSafePath(
   );
 
   const configDir = options.configDir ?? join(homedir(), ".config", "gemination");
-  assertApprovedPath(canonicalTarget, { roots, deniedPaths: getSensitiveDeniedPaths(configDir) }, inputPath);
+  assertApprovedPath(canonicalTarget, { roots: allRoots, deniedPaths: getSensitiveDeniedPaths(configDir) }, inputPath);
+  if (options.requireWrite && !isPathWritable(canonicalTarget, roots, readonlyRoots)) {
+    throw new SecurityError(`Write access denied: "${inputPath}" is inside a read-only workspace root`);
+  }
 
   return canonicalTarget;
 }

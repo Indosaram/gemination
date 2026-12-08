@@ -19,6 +19,7 @@ const gatewaySettingsEnv = [
   "GEMINATION_GOOGLE_SORRY_COOLDOWN", "GEMINATION_MIN_SEND_INTERVAL",
   "GEMINATION_CONTEXT_WINDOW", "GEMINATION_MAX_OUTPUT_TOKENS",
   "GEMINATION_MAX_PROMPT_BYTES", "GEMINATION_CONTEXT_COMPACTION",
+  "GEMINATION_CONTINUATION_TTL",
 ] as const;
 
 type BrowserBinding = ChromiumBinding | {
@@ -221,4 +222,9 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
     default:
       throw new ProviderError(usage);
   }
+}
+
+if (import.meta.main) {
+  const { runCli } = await import("./cli.ts");
+  await runCli(["provider", ...process.argv.slice(2)]);
 }

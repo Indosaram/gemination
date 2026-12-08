@@ -297,7 +297,7 @@ Commands:
   provider      Serve or build the model gateway, open its login window, or register it in OMP (serve | login | build-browser | omp [base-url])
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
-  config        Inspect or modify saved settings (get | add-root | remove-root | read-only | shell | secret-shield | keep-awake | tunnel)
+  config        Inspect or modify saved settings (get | add-root | remove-root | add-readonly-root | remove-readonly-root | read-only | shell | secret-shield | keep-awake | tunnel)
   service       Manage OS background auto-start service (LaunchAgent / systemd --user / Startup VBS)
   profiles      Manage Gemini Web accounts and rotation (list | status | add | remove | use | discover | attach | open | rotate | success | failure | wait)
   init          Initialize config, workspace roots, owner approval code, and static OAuth client
@@ -331,7 +331,7 @@ Options:
   --work-key <key>              Work/project key whose context follows the account switch
   --config-dir <dir>            Override config/state directory (mutually exclusive with --profile)
   --no-shell                    Disable run_command / start_process tools
-  --read-only                   Disable write_file / edit_file / undo_file tools
+  --read-only                   Disable write_file / edit_file / undo_file / trash_file / move_file tools
   --no-secret-shield            Disable automatic masking of API keys/tokens in MCP tool output
   --no-caffeinate               Disable sleep prevention while serving (macOS/Windows/Linux)
   --no-probe                    Skip external HTTPS self-check probe after tunnel startup
@@ -565,12 +565,36 @@ function runConfigCommand(parsed: ParsedArgs): void {
       const target = rest[0];
       if (!target) throw new Error("config remove-root requires a directory path");
       const next = removeApprovedRoot(config.roots, target);
-      if (next.length === 0) {
+      if (next.length === 0 && (config.readonlyRoots?.length ?? 0) === 0) {
         throw new Error("Cannot remove the last remaining workspace root.");
       }
       config.roots = next;
       saveConfig(config, configDir);
       console.log(`Allowed roots: ${config.roots.join(", ")}`);
+      return;
+    }
+    case "add-readonly-root": {
+      const target = rest[0];
+      if (!target) throw new Error("config add-readonly-root requires a directory path");
+      const resolved = resolve(expandTilde(target));
+      if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
+        throw new Error(`Directory does not exist: ${resolved}`);
+      }
+      config.readonlyRoots = addApprovedRoot(config.readonlyRoots ?? [], resolved);
+      saveConfig(config, configDir);
+      console.log(`Read-only roots: ${(config.readonlyRoots ?? []).join(", ")}`);
+      return;
+    }
+    case "remove-readonly-root": {
+      const target = rest[0];
+      if (!target) throw new Error("config remove-readonly-root requires a directory path");
+      const next = removeApprovedRoot(config.readonlyRoots ?? [], target);
+      if (next.length === 0 && config.roots.length === 0) {
+        throw new Error("Cannot remove the last remaining workspace root.");
+      }
+      config.readonlyRoots = next;
+      saveConfig(config, configDir);
+      console.log(`Read-only roots: ${(config.readonlyRoots ?? []).join(", ")}`);
       return;
     }
     case "read-only": {
@@ -625,7 +649,7 @@ function runConfigCommand(parsed: ParsedArgs): void {
     }
     default:
       throw new Error(
-        `Unknown config action "${action}". Expected get, add-root, remove-root, read-only, shell, secret-shield, keep-awake, or tunnel.`,
+        `Unknown config action "${action}". Expected get, add-root, remove-root, add-readonly-root, remove-readonly-root, read-only, shell, secret-shield, keep-awake, or tunnel.`,
       );
   }
 }
@@ -1653,6 +1677,7 @@ function runConnectCommand(parsed: ParsedArgs): void {
     console.log("  bun run connect cursor           # Cursor IDE");
     console.log("");
     console.log("기타 MCP 클라이언트(VS Code 등)용 JSON:");
+    console.log(snippetJson.trimEnd());
     return;
   }
 
@@ -1712,7 +1737,7 @@ function runConnectCommand(parsed: ParsedArgs): void {
     } else {
       console.log("  1. 터미널에서 `gemini` 실행 후 개인 Google 계정으로 로그인");
     }
-    console.log("  3. Gemini CLI 안에서 `/mcp` 입력해 `gemination` 도구 13종 연결 확인");
+    console.log("  3. Gemini CLI 안에서 `/mcp` 입력해 `gemination` 도구 15종 연결 확인");
   }
   if (target === "omp") {
     const omp = installOmpIntegration();
@@ -1722,15 +1747,15 @@ function runConnectCommand(parsed: ParsedArgs): void {
     if (omp.skillBackupPath) console.log(`  기존 백업: ${omp.skillBackupPath}`);
     console.log("");
     console.log("다음 단계:");
-    console.log("  1. omp 세션에서 /mcp reload → `mcp__gemination__*` 도구 13종 노출 확인");
+    console.log("  1. omp 세션에서 /mcp reload → `mcp__gemination__*` 도구 15종 노출 확인");
     console.log('  2. task 도구에 agent: "gemination" 지정 → 감사·격리된 도구 표면으로 호스트 작업 위임');
-    console.log("  3. 지침: skill://agents/gemination (superkit 워크플로와 조합 방법 포함)");
+    console.log("  3. 지침: skill://gemination (superkit 워크플로와 조합 방법 포함)");
   }
   if (target === "antigravity") {
     console.log("");
     console.log("다음 단계:");
     console.log("  1. Antigravity를 완전히 종료했다가 다시 실행 (MCP 설정은 앱 시작 시 읽는다)");
-    console.log("  2. 채팅에서 gemination 도구 13종이 보이는지 확인");
+    console.log("  2. 채팅에서 gemination 도구 15종이 보이는지 확인");
     console.log("  3. 안 보이면 Antigravity 설정의 MCP 목록에서 gemination 항목을 확인");
   }
 }

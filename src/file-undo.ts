@@ -9,13 +9,14 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { getAccountsBaseDir } from "./accounts.ts";
 import { ensureDirSecure } from "./config.ts";
 import { sha256 } from "./file-receipts.ts";
 
 const SNAPSHOT_DIRNAME = "file-snapshots";
 const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024;
-const MAX_SNAPSHOT_COUNT = 64;
+const MAX_SNAPSHOT_COUNT = 128;
 const MAX_SNAPSHOT_TOTAL_BYTES = 64 * 1024 * 1024;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
@@ -26,7 +27,7 @@ interface SnapshotEntry {
 }
 
 export function getSnapshotDir(configDir: string): string {
-  return join(resolve(configDir), SNAPSHOT_DIRNAME);
+  return join(getAccountsBaseDir(configDir), SNAPSHOT_DIRNAME);
 }
 
 function pruneSnapshots(dir: string, keepPath?: string): void {

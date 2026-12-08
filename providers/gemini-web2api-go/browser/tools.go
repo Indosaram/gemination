@@ -60,9 +60,6 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 		if tool.Type != "function" || !toolNamePattern.MatchString(fn.Name) || !validToolSchema(fn.Parameters) {
 			return toolPolicy{}, invalidRequest("Tools need a function name and bounded JSON object parameters.")
 		}
-		if fn.Strict {
-			return toolPolicy{}, invalidRequest("Strict tool schemas are unsupported.")
-		}
 		if _, duplicate := policy.allowed[fn.Name]; duplicate {
 			return toolPolicy{}, invalidRequest("Tool names must be unique.")
 		}

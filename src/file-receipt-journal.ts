@@ -15,7 +15,7 @@ const READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const receiptSchema = z.object({
   operationId: z.string().min(1),
-  tool: z.enum(["write_file", "edit_file", "undo_file"]),
+  tool: z.enum(["write_file", "edit_file", "undo_file", "trash_file", "move_file"]),
   path: z.string().refine(isAbsolute),
   beforeSha256: sha256Schema.nullable(),
   afterSha256: sha256Schema.nullable(),
@@ -149,7 +149,11 @@ export function* readProfileReceiptRecords(configDir: string): Generator<FileRec
   if (profile !== null) yield* readRecords(configDir);
 }
 
-export function* readOperationReceiptRecords(baseDir: string, path: string): Generator<FileReceiptRecord, void> {
+export function* readWorkspaceReceiptRecords(configDir: string): Generator<FileReceiptRecord, void> {
+  yield* readOperationReceiptRecords(getAccountsBaseDir(configDir));
+}
+
+export function* readOperationReceiptRecords(baseDir: string, path?: string): Generator<FileReceiptRecord, void> {
   const shared = readRecords(baseDir, path);
   const legacy = new Map<typeof shared, FileReceiptRecord>();
   try {

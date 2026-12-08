@@ -23,6 +23,7 @@ import {
 import { captureFileSnapshot } from "./file-undo.ts";
 import { openApprovedGitRepository } from "./git-inspection.ts";
 import { registerUndoTool } from "./tools-undo.ts";
+import { registerLifecycleTools } from "./tools-lifecycle.ts";
 import {
   killProcessGracefully,
   resolveShellCommand,
@@ -477,6 +478,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           arch: arch(),
           osRelease: release(),
           roots: ctx.config.roots,
+          readonlyRoots: ctx.config.readonlyRoots ?? [],
           defaultCwd: ctx.defaultCwd,
           capabilities: {
             allowRead: true,
@@ -505,6 +507,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
     ({ path, recursive, maxDepth, includeHidden, limit }) =>
       runTool("list_directory", `list ${path ?? "."}`, () => {
         const targetDir = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
         const st = statSync(targetDir);
@@ -573,6 +576,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
     ({ path, startLine, endLine, maxBytes }) =>
       runTool("read_file", `read ${path}`, () => {
         const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
         const st = statSync(target);
@@ -632,6 +636,8 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         return withFileReceiptWriter(ctx.configDir, (recordFileReceipt, findDuplicate) => {
           const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
             allowMissingLeaf: true,
+            readonlyRoots: ctx.config.readonlyRoots,
+            requireWrite: true,
             configDir: ctx.configDir,
           });
           if (!ctx.config.allowShell && isProtectedGitMetadataPath(target)) {
@@ -691,6 +697,8 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         }
         return withFileReceiptWriter(ctx.configDir, (recordFileReceipt, findDuplicate) => {
           const safePath = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+            readonlyRoots: ctx.config.readonlyRoots,
+            requireWrite: true,
             configDir: ctx.configDir,
           });
           if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
@@ -773,6 +781,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           return errorResult("Pattern exceeds maximum length of 512 characters");
         }
         const searchRoot = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
         const isProtected = protectedPathCheck(ctx.configDir);
@@ -865,6 +874,8 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         }
         checkCommandSafety(command);
         const safeCwd = resolveSafePath(cwd ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
+          requireWrite: true,
           configDir: ctx.configDir,
         });
         const effectiveTimeout = Math.min(
@@ -902,6 +913,8 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
         }
         checkCommandSafety(command);
         const safeCwd = resolveSafePath(cwd ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
+          requireWrite: true,
           configDir: ctx.configDir,
         });
         const info = ctx.processManager.start(command, safeCwd);
@@ -969,6 +982,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
     ({ path, action, limit, staged }) =>
       runTool("git_inspect", `git ${action} ${path ?? "."}`, async () => {
         const repoDir = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
         const git = await openWorkspaceGit(repoDir, ctx, 15_000);
@@ -1084,7 +1098,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
       }),
   );
 
-  registerUndoTool({
+  const lifecycleDeps = {
     server,
     ctx,
     maxEditableBytes: MAX_EDITABLE_FILE_BYTES,
@@ -1093,7 +1107,9 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
     runTool,
     jsonResult,
     errorResult,
-  });
+  };
+  registerUndoTool(lifecycleDeps);
+  registerLifecycleTools(lifecycleDeps);
 
   return server;
 }

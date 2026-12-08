@@ -39,7 +39,10 @@ type RunSubprocess = (
 ) => Promise<GitCommandResult & { readonly stdoutTruncated: boolean; readonly timedOut: boolean }>;
 
 type GitInspectionOptions = {
-  readonly config: Pick<GeminationConfig, "roots" | "maxOutputBytes">;
+  readonly config: Pick<
+    GeminationConfig,
+    "roots" | "readonlyRoots" | "maxOutputBytes"
+  >;
   readonly configDir: string;
   readonly timeoutMs: number;
 };
@@ -134,7 +137,10 @@ export async function openApprovedGitRepository(
   const directories = new Set([cwd, worktree, gitDir, commonDir, objects]);
   const verifyRepository = (): string[] => {
     const deniedPaths = getSensitiveDeniedPaths(options.configDir);
-    const policy = { roots: options.config.roots, deniedPaths };
+    const policy = {
+      roots: [...options.config.roots, ...(options.config.readonlyRoots ?? [])],
+      deniedPaths,
+    };
     try {
       for (const directory of directories) {
         if (canonicalizePath(directory) !== directory || !statSync(directory).isDirectory()) {

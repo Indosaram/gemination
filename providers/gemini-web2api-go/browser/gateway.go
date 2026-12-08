@@ -26,9 +26,11 @@ type gateway struct {
 	limits            modelLimits
 	maxPromptBytes    int
 	compactionEnabled bool
+	continuationTTL   time.Duration
 	now               func() time.Time
 	sorryPath         string
 	continuationPath  string
+	modelsPath        string
 	active            chan struct{}
 	// The fields below belong to the request that holds active.
 	receipts           continuationCache
@@ -44,18 +46,13 @@ type gateway struct {
 
 func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, now func() time.Time) *gateway {
 	contPath := continuationStorePath(settings.traffic.stateDir, driver.accountLock)
+	modelsPath := modelsStorePath(settings.traffic.stateDir, driver.accountLock)
 	return &gateway{
-		keyDigest:         sha256.Sum256([]byte(apiKey)),
-		driver:            driver,
-		policy:            settings.traffic,
-		limits:            settings.limits,
-		maxPromptBytes:    settings.maxPromptBytes,
-		compactionEnabled: settings.compactionEnabled,
-		now:               now,
-		sorryPath:         googleCooldownPath(settings.traffic.stateDir),
-		continuationPath:  contPath,
-		receipts:          loadContinuationCache(contPath, now()),
-		active:            make(chan struct{}, 1),
+		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits,
+		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
+		continuationTTL: settings.continuationTTL, now: now,
+		sorryPath: googleCooldownPath(settings.traffic.stateDir), continuationPath: contPath, modelsPath: modelsPath,
+		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
 	}
 }
 
@@ -75,21 +72,27 @@ func (g *gateway) handler() http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /v1/models", g.authenticated(g.listModels))
+	mux.HandleFunc("GET /v1/models/{id}", g.authenticated(g.getModel))
 	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.complete))
 	return mux
 }
 
 func (g *gateway) fitPrompt(request submission, rawPrompt string, receipt *continuationReceipt) (string, *continuationReceipt, compactionResult, *apiError) {
-	if len(rawPrompt) <= g.maxPromptBytes {
+	nativeOverflow := g.compactionEnabled && receipt != nil && receipt.promptBytes > 0 && receipt.promptBytes+len(rawPrompt) > g.limits.nativeContextBytes()
+	if len(rawPrompt) <= g.maxPromptBytes && !nativeOverflow {
 		return rawPrompt, receipt, compactionResult{}, nil
 	}
 	if g.compactionEnabled {
-		if compacted, ok := compactSubmission(request, g.maxPromptBytes); ok {
-			if receipt != nil && g.receipts.consume(receipt.key) {
-				saveContinuationCache(g.continuationPath, g.receipts, g.now())
-			}
+		targetBytes := g.maxPromptBytes
+		if nativeOverflow {
+			targetBytes = min(g.maxPromptBytes, max(1024, (g.limits.nativeContextBytes()*2)/3))
+		}
+		if compacted, ok := compactSubmission(request, targetBytes); ok {
 			return compacted.prompt, nil, compacted, nil
 		}
+	}
+	if len(rawPrompt) <= g.maxPromptBytes {
+		return rawPrompt, receipt, compactionResult{}, nil
 	}
 	return "", nil, compactionResult{}, promptTooLongError(g.maxPromptBytes)
 }
@@ -147,14 +150,20 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer lease.Close()
+	var priorReceipt *continuationReceipt
 	if g.continuationPath != "" {
 		g.receipts = loadContinuationCache(g.continuationPath, g.now())
-		selected, receipt = request.selectPrompt(g.receipts, choice, g.now())
-		prompt, receipt, compacted, problem = g.fitPrompt(request, selected, receipt)
+		selected, priorReceipt = request.selectPrompt(g.receipts, choice, g.now())
+		prompt, receipt, compacted, problem = g.fitPrompt(request, selected, priorReceipt)
 		if problem != nil {
 			writeAPIError(w, problem)
 			return
 		}
+	} else {
+		priorReceipt = receipt
+	}
+	if priorReceipt != nil && receipt == nil && g.receipts.consume(priorReceipt.key) {
+		saveContinuationCache(g.continuationPath, g.receipts, g.now())
 	}
 	var continuation *browserContinuation
 	priorPromptBytes := 0
@@ -255,7 +264,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	if !parsed.hasRejectionNote {
 		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
 		replyHash := sha256.Sum256([]byte(reply.text))
-		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, effectivePromptBytes+completionBytes, g.now()) {
+		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, effectivePromptBytes+completionBytes, g.continuationTTL, g.now()) {
 			saveContinuationCache(g.continuationPath, g.receipts, g.now())
 		}
 	}

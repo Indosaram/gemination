@@ -17,7 +17,7 @@ Gemination은 한국 리전에서 아래 두 가지 연결 방식을 제공합�
 
 1. **한국 리전 즉시 연동 — `stdio` MCP + 1클릭 클라이언트 등록 (`bun run connect`)**:
    - 외부 HTTPS 터널(Tailscale/Cloudflare)이나 웹 '맞춤 앱' 설정 없이 로컬 **Gemini CLI (`@google/gemini-cli`)**, **Claude Desktop**, **Cursor**, **Oh My Pi (omp)**, VS Code / Antigravity 등에 바로 연동됩니다.
-   - 특히 Google 공식 **Gemini CLI**는 **한국 개인 Google 계정 로그인**으로 13개 로컬 MCP 도구를 리전 제한 없이 즉시 사용할 수 있습니다.
+   - 특히 Google 공식 **Gemini CLI**는 **한국 개인 Google 계정 로그인**으로 15개 로컬 MCP 도구를 리전 제한 없이 즉시 사용할 수 있습니다.
    ```sh
    npm install -g @google/gemini-cli   # (미설치 시)
    bun run connect gemini-cli           # ~/.gemini/settings.json 자동 등록 (Studio UI에서도 1클릭 가능)
@@ -152,16 +152,18 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 
 ---
 
-## 제공 MCP 도구 (13종)
+## 제공 MCP 도구 (15종)
 
 | 도구 | 설명 | 권한 |
 | --- | --- | --- |
-| `local_info` | 호스트 OS/아키텍처, 허용 루트, 기능 플래그, 실행 중 프로세스 수 조회 | 읽기 |
+| `local_info` | 호스트 OS/아키텍처, 허용 루트(`roots`/`readonlyRoots`), 기능 플래그, 실행 중 프로세스 수 조회 | 읽기 |
 | `list_directory` | 허용된 루트 내 디렉터리 목록 조회 (`recursive`, `maxDepth`, `limit`) | 읽기 |
 | `read_file` | UTF-8 텍스트 파일 줄 범위 읽기 (바이너리·초대형 파일 자동 차단) | 읽기 |
 | `write_file` | 파일 생성, 덮어쓰기, 이어쓰기 (`--read-only` 시 차단) | 쓰기 |
 | `edit_file` | 정확한 텍스트 블록 치환 (`replaceAll` 지원) | 쓰기 |
-| `undo_file` | `write_file`·`edit_file` 변경 전 스냅샷 복원·생성 파일 삭제 취소 및 영수증 조회 | 쓰기 |
+| `undo_file` | `write_file`·`edit_file`·`trash_file`·`move_file` 변경 전 스냅샷 복원·생성 파일 삭제 취소 및 영수증 조회 | 쓰기 |
+| `trash_file` | 셸(`--no-shell`) 없이도 기존 파일을 스냅샷 백업 + 영수증 기록 후 안전 삭제 (`undo_file` 복구 가능) | 쓰기 |
+| `move_file` | 셸(`--no-shell`) 없이 허용된 쓰기 루트 내 파일 이동/이름 변경 (이동 전 스냅샷 자동 보관) | 쓰기 |
 | `search_files` | `rg` 기반(미설치 시 순수 TS 폴백) 본문/파일명 검색 | 읽기 |
 | `run_command` | 허용 루트 내 셸 명령 실행 (타임아웃·출력 바이트 제한) | 실행 |
 | `start_process` | 장기 실행 빌드/테스트/서버를 백그라운드 프로세스로 시작 | 실행 |
@@ -170,7 +172,7 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 | `list_processes` | 현재 세션에서 실행한 백그라운드 프로세스 목록 | 읽기 |
 | `git_inspect` | `status`, `diff`, `log`, `branch` 읽기 전용 점검 | 읽기 |
 
-계정 로테이션 도구 3종이 추가로 제공됩니다(위 13종의 입출력 계약은 그대로):
+계정 로테이션 도구 3종이 추가로 제공됩니다(위 15종의 입출력 계약은 그대로):
 
 | 도구 | 설명 | 권한 |
 | --- | --- | --- |
@@ -209,7 +211,8 @@ bun run start:quick                               # 선택창 없이 Cloudflare 
 bun run serve:local                               # 터널 없이 로컬(127.0.0.1)만 실행
 bun run config get                                # 현재 설정 JSON 조회
 bun run config read-only on                       # 안전 모드(쓰기 차단) 전환
-bun run config add-root ~/MyProject               # 허용 폴더 추가
+bun run config add-root ~/MyProject               # 쓰기 허용 폴더 추가
+bun run config add-readonly-root ~/ReferenceRepos  # 읽기 전용 참조 폴더 추가 (상위 읽기/하위 쓰기 계층화 가능)
 bun run service:install                           # OS 로그인 시 백그라운드 자동 시작 등록 (LaunchAgent / systemd / Startup)
 bun run service:status                            # 백그라운드 서비스 및 실행 상태 확인
 bun run service:uninstall                         # 백그라운드 자동 시작 해제
@@ -376,7 +379,7 @@ curl --fail --silent --show-error \
 
 | 대상 | 경로 | 역할 |
 | --- | --- | --- |
-| MCP 서버 | `~/.omp/agent/mcp.json` (`mcpServers.gemination`, `type: "stdio"`) | `mcp__gemination__*` 도구 13종 |
+| MCP 서버 | `~/.omp/agent/mcp.json` (`mcpServers.gemination`, `type: "stdio"`) | `mcp__gemination__*` 도구 15종 + 로테이션 3종 |
 | 서브에이전트 | `~/.omp/agent/agents/gemination.md` | `agent: "gemination"`으로 호스트 작업 위임 (읽기 도구 + MCP만, 자체 spawn 없음) |
 | 지침 카테고리 | `~/.agents/skills/gemination/SKILL.md` | `skill://gemination` / `/skill:gemination` — 도구 계약, 위임 형식, omp-superkit 조합, 모델 프롬프트 register |
 
@@ -402,7 +405,7 @@ bun run connect status     # omp: 등록됨 (최신) 확인
 | --- | --- |
 | 설정 파일 | `~/.gemini/config/mcp_config.json` (`mcpServers.gemination`) |
 | 읽는 시점 | **앱 시작 시** — 등록 후 Antigravity를 완전히 종료했다가 다시 실행해야 도구가 나타납니다 |
-| 확인 | 채팅에서 gemination 도구 13종(`local_info`, `read_file`, `undo_file`, `run_command`, `git_inspect` 등) 노출 |
+| 확인 | 채팅에서 gemination 도구 15종(`local_info`, `read_file`, `undo_file`, `trash_file`, `move_file`, `run_command`, `git_inspect` 등) + 로테이션 3종 노출 |
 
 주의할 점:
 

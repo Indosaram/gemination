@@ -13,7 +13,7 @@ func TestContinuationEvictsTheOldestOfSixtyFiveToolTurns(t *testing.T) {
 		cache.remember(continuationReceipt{
 			key:                 continuationKey{i},
 			browserContinuation: browserContinuation{browserConversation: browserConversation{ID: strconv.Itoa(int(i)), Turns: 1}},
-		}, now)
+		}, defaultContinuationTTL, now)
 	}
 	if cache.find(continuationKey{0}, now) != nil {
 		t.Fatal("the oldest receipt survived capacity eviction")

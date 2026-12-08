@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -18,6 +19,7 @@ const (
 	maxConfigurablePromptBytes   = 4 << 20
 	maxPromptBytesEnv            = "GEMINATION_MAX_PROMPT_BYTES"
 	contextCompactionEnv         = "GEMINATION_CONTEXT_COMPACTION"
+	continuationTTLEnv           = "GEMINATION_CONTINUATION_TTL"
 )
 
 type modelLimits struct {
@@ -25,11 +27,19 @@ type modelLimits struct {
 	outputTokens  uint64
 }
 
+// nativeContextBytes triggers proactive thread rollover at ~85% of the active
+// context window (3.5 UTF-8 bytes/token) so native Gemini chats compact cleanly.
+func (m modelLimits) nativeContextBytes() int {
+	capped := min(m.contextWindow, uint64(1<<20))
+	return max(256, int((capped*7*17)/40))
+}
+
 type gatewaySettings struct {
 	traffic           trafficPolicy
 	limits            modelLimits
 	maxPromptBytes    int
 	compactionEnabled bool
+	continuationTTL   time.Duration
 }
 
 func gatewaySettingsFromEnv() (gatewaySettings, error) {
@@ -53,11 +63,16 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	if err != nil {
 		return gatewaySettings{}, err
 	}
+	ttl, err := continuationTTLFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
 	return gatewaySettings{
 		traffic:           traffic,
 		limits:            modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
 		maxPromptBytes:    maxPrompt,
 		compactionEnabled: compaction,
+		continuationTTL:   ttl,
 	}, nil
 }
 
@@ -95,4 +110,16 @@ func compactionFromEnv() (bool, error) {
 	default:
 		return false, errors.New(contextCompactionEnv + " must be auto or off")
 	}
+}
+
+func continuationTTLFromEnv() (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(continuationTTLEnv))
+	if value == "" {
+		return defaultContinuationTTL, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 30*time.Second || d > 24*time.Hour {
+		return 0, errors.New(continuationTTLEnv + " must be a duration between 30s and 24h")
+	}
+	return d, nil
 }

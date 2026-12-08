@@ -10,11 +10,16 @@ import (
 )
 
 type requestMessage struct {
-	Role       string         `json:"role"`
-	Content    any            `json:"content"`
-	Name       string         `json:"name"`
-	ToolCalls  []app.ToolCall `json:"tool_calls"`
-	ToolCallID string         `json:"tool_call_id"`
+	Role             string          `json:"role"`
+	Content          any             `json:"content"`
+	Name             string          `json:"name"`
+	Refusal          *string         `json:"refusal"`
+	Annotations      json.RawMessage `json:"annotations"`
+	ReasoningContent *string         `json:"reasoning_content"`
+	Audio            json.RawMessage `json:"audio"`
+	FunctionCall     json.RawMessage `json:"function_call"`
+	ToolCalls        []app.ToolCall  `json:"tool_calls"`
+	ToolCallID       string          `json:"tool_call_id"`
 }
 
 func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
@@ -25,9 +30,18 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 	pending := make(map[string]string)
 	hasInput := false
 	for i, message := range messages {
+		if present(message.Audio) {
+			return nil, invalidRequest("Audio message payloads are unsupported.")
+		}
+		if present(message.FunctionCall) {
+			return nil, invalidRequest("Use tool_calls instead of deprecated function_call.")
+		}
 		text, ok := textContent(message.Content)
-		if !ok || (message.Content == nil && (message.Role != "assistant" || len(message.ToolCalls) == 0)) {
+		if !ok || (message.Content == nil && message.Refusal == nil && (message.Role != "assistant" || len(message.ToolCalls) == 0)) {
 			return nil, invalidRequest("Message content must be text or text parts. Tool-calling assistants may omit it.")
+		}
+		if text == "" && message.Refusal != nil {
+			text = *message.Refusal
 		}
 		if message.Name != "" && !toolNamePattern.MatchString(message.Name) {
 			return nil, invalidRequest("Invalid message participant name.")
@@ -64,10 +78,20 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 		}
 		// Keep the client role, name and IDs for receipt identity, before the formatter folds them.
 		messages[i].Content = text
+		messages[i].Refusal = nil
+		messages[i].Annotations = nil
+		messages[i].ReasoningContent = nil
+		messages[i].Audio = nil
+		messages[i].FunctionCall = nil
 		formatted = append(formatted, entry)
 	}
 	if !hasInput {
 		return nil, invalidRequest("Messages must contain text or tool calls.")
+	}
+	if last := messages[len(messages)-1]; last.Role == "user" {
+		if text, ok := last.Content.(string); !ok || strings.TrimSpace(text) == "" {
+			return nil, invalidRequest("Trailing user message must contain non-whitespace text.")
+		}
 	}
 	return formatted, nil
 }
@@ -139,7 +163,11 @@ func textContent(content any) (string, bool) {
 		parts := make([]string, 0, len(value))
 		for _, value := range value {
 			part, ok := value.(map[string]any)
-			if !ok || len(part) != 2 || (part["type"] != "text" && part["type"] != "input_text") {
+			if !ok {
+				return "", false
+			}
+			partType, _ := part["type"].(string)
+			if partType != "text" && partType != "input_text" && partType != "output_text" {
 				return "", false
 			}
 			text, ok := part["text"].(string)

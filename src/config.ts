@@ -118,6 +118,7 @@ export function defaultConfig(): GeminationConfig {
     port: DEFAULT_PORT,
     host: "127.0.0.1",
     roots: normalizeRoots([process.cwd()]),
+    readonlyRoots: [],
     allowShell: true,
     allowWrite: true,
     shieldSecrets: true,
@@ -157,6 +158,7 @@ export function loadConfig(configDir?: string): GeminationConfig {
     ? raw.port
     : base.port;
   const roots = Array.isArray(raw.roots) ? pinnedRoots(raw.roots) : raw.roots === undefined ? base.roots : [];
+  const readonlyRoots = Array.isArray(raw.readonlyRoots) ? pinnedRoots(raw.readonlyRoots) : [];
   const commandTimeoutMs = typeof raw.commandTimeoutMs === "number" && raw.commandTimeoutMs > 0
     ? Math.min(raw.commandTimeoutMs, MAX_COMMAND_TIMEOUT_MS)
     : base.commandTimeoutMs;
@@ -170,6 +172,7 @@ export function loadConfig(configDir?: string): GeminationConfig {
     port,
     host: "127.0.0.1",
     roots,
+    readonlyRoots,
     publicUrl: typeof raw.publicUrl === "string" && raw.publicUrl.trim() ? raw.publicUrl.trim().replace(/\/+$/, "") : undefined,
     tunnelMode,
     tailscaleFunnelPort,
@@ -191,6 +194,7 @@ export function saveConfig(config: GeminationConfig, configDir?: string): string
     ...config,
     host: "127.0.0.1",
     roots: pinnedRoots(config.roots),
+    readonlyRoots: pinnedRoots(config.readonlyRoots ?? []),
     publicUrl: config.publicUrl ? config.publicUrl.trim().replace(/\/+$/, "") : undefined,
     tunnelMode: parseTunnelMode(config.tunnelMode),
     tailscaleFunnelPort: parseTailscaleFunnelPort(config.tailscaleFunnelPort),

@@ -12,7 +12,7 @@ import (
 
 const (
 	maxContinuationReceipts = 64
-	continuationTTL         = 10 * time.Minute
+	defaultContinuationTTL  = 10 * time.Minute
 )
 
 type continuationKey [sha256.Size]byte
@@ -43,7 +43,7 @@ func (cache *continuationCache) consume(key continuationKey) bool {
 	return len(*cache) != before
 }
 
-func (cache *continuationCache) remember(entry continuationReceipt, now time.Time) bool {
+func (cache *continuationCache) remember(entry continuationReceipt, ttl time.Duration, now time.Time) bool {
 	conflict := false
 	*cache = slices.DeleteFunc(*cache, func(old continuationReceipt) bool {
 		if !now.Before(old.expires) {
@@ -62,21 +62,29 @@ func (cache *continuationCache) remember(entry continuationReceipt, now time.Tim
 	if len(*cache) == maxContinuationReceipts {
 		*cache = slices.Delete(*cache, 0, 1)
 	}
-	entry.expires = now.Add(continuationTTL)
+	if ttl <= 0 {
+		ttl = defaultContinuationTTL
+	}
+	entry.expires = now.Add(ttl)
 	*cache = append(*cache, entry)
 	return true
 }
 
-// Bind even unrecognized client settings (including user and session identifiers).
-// The delivery format can change independently of the conversation.
+// Bind persistent conversation settings (model, tools, user) while ignoring
+// per-request sampling/storage/token-limit hints that commonly vary between SDK calls.
 func continuationScope(body []byte) (continuationKey, bool) {
 	fields, ok := receiptObject(body, true)
 	if !ok {
 		return continuationKey{}, false
 	}
-	delete(fields, "messages")
-	delete(fields, "stream")
-	delete(fields, "stream_options")
+	for _, key := range []string{
+		"messages", "stream", "stream_options",
+		"max_tokens", "max_completion_tokens", "temperature", "top_p",
+		"stop", "store", "n", "seed",
+		"frequency_penalty", "presence_penalty", "metadata", "service_tier",
+	} {
+		delete(fields, key)
+	}
 	encoded, err := json.Marshal(fields)
 	return sha256.Sum256(encoded), err == nil
 }
@@ -160,7 +168,7 @@ func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, n
 		if receipt == nil {
 			return s.prompt, nil
 		}
-		return app.FormatContinuationPrompt(s.results, s.tools.choice, s.tools.nonce), receipt
+		return app.FormatContinuationPrompt(s.results, s.tools.choice, s.tools.nonce, s.tools.allowParallel), receipt
 	}
 	delta := s.trailingFollowUp()
 	if len(delta) == 0 {
@@ -175,10 +183,10 @@ func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, n
 	if receipt == nil {
 		return s.prompt, nil
 	}
-	return app.FormatContinuationPrompt(delta, s.tools.choice, s.tools.nonce), receipt
+	return app.FormatContinuationPrompt(delta, s.tools.choice, s.tools.nonce, s.tools.allowParallel), receipt
 }
 
-func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, nextPromptBytes int, now time.Time) bool {
+func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, nextPromptBytes int, ttl time.Duration, now time.Time) bool {
 	if !s.trackConversation || len(s.history) == 0 || conversation == nil || conversation.Turns >= maxConversationTurns {
 		return false
 	}
@@ -195,5 +203,5 @@ func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, 
 		browserContinuation: browserContinuation{
 			browserConversation: *conversation, ReplyHash: hex.EncodeToString(replyHash[:]),
 		},
-	}, now)
+	}, ttl, now)
 }

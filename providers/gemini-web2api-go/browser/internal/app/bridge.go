@@ -9,19 +9,19 @@ package app
 
 import "net/http"
 
-func FormatPrompt(messages, tools []map[string]any, toolChoice any, nonce string) string {
-	return buildPrompt(messages, tools, toolChoice, nonce)
+func FormatPrompt(messages, tools []map[string]any, toolChoice any, nonce string, allowParallel bool) string {
+	return buildPrompt(messages, tools, toolChoice, nonce, allowParallel)
 }
 
 // FormatContinuationPrompt sends only the delta messages for a verified native
 // conversation turn, omitting tool instructions on tool-free turns.
-func FormatContinuationPrompt(messages []map[string]any, toolChoice any, nonce string) string {
+func FormatContinuationPrompt(messages []map[string]any, toolChoice any, nonce string, allowParallel bool) string {
 	mode, forced := parseToolChoice(toolChoice)
-	results := buildPrompt(messages, nil, nil, "")
+	results := buildPrompt(messages, nil, nil, "", false)
 	if nonce == "" {
 		return results
 	}
-	return results + "\n\n" + toolCallInstructions(mode, forced, nonce)
+	return results + "\n\n" + toolCallInstructions(mode, forced, nonce, allowParallel)
 }
 
 // ParseToolCalls returns the reply text without the tool calls bound to nonce.

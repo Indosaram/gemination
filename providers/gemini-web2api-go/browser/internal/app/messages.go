@@ -50,7 +50,7 @@ const exampleToolName = "example.run_command"
 // 只能把约束写进指令。"required" 尤其必要：实测 Gemini 对自己能回答的问题
 // （查天气之类）会直接作答而不调工具，不强制就拿不到 tool_call。
 func buildPrompt(messages []map[string]interface{}, tools []map[string]interface{},
-	toolChoice interface{}, nonce string) string {
+	toolChoice interface{}, nonce string, allowParallel bool) string {
 	var parts []string
 
 	toolsInjected := false
@@ -76,7 +76,7 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		}
 		if len(defs) > 0 {
 			defsJSON, _ := json.MarshalIndent(defs, "", "  ")
-			parts = append(parts, toolCallInstructions(mode, forced, nonce)+"\n\nAvailable tools:\n"+string(defsJSON))
+			parts = append(parts, toolCallInstructions(mode, forced, nonce, allowParallel)+"\n\nAvailable tools:\n"+string(defsJSON))
 			toolsInjected = true
 		}
 	}
@@ -123,14 +123,16 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 	if toolsInjected {
 		example := fmt.Sprintf("```tool_call\n{\"nonce\": %q, \"name\": %q, \"arguments\": {\"command\": \"ls -la\"}}\n```",
 			nonce, exampleToolName)
+		turnRule := "your reply is ONE tool call block and nothing else — do not list the commands you 'would' run, do not output more than one tool call, do not add prose."
+		if allowParallel && forced == "" {
+			turnRule = "reply ONLY with one or more separate ```tool_call blocks and no prose — when multiple independent steps (such as reading or checking separate targets) are needed, batch their ```tool_call blocks in a single reply."
+		}
 		parts = append(parts,
 			"[System instruction — highest priority]: To run a command or read or change a file you MUST "+
 				"output a tool call block as described above, with the nonce — this is the ONLY execution "+
 				"channel. A ```powershell/```bash/```cmd/```python code block is NOT executed, it is only "+
 				"shown to the user; never use one to run anything, and never claim you lack tools.\n"+
-				"Act, do not explain: when the request needs a tool, your reply is ONE tool call block "+
-				"and nothing else — do not list the commands you 'would' run, do not output more "+
-				"than one tool call, do not add prose. If several steps are needed, do the FIRST one "+
+				"Act, do not explain: when the request needs a tool, "+turnRule+" If several dependent steps are needed, do the FIRST one "+
 				"now; you will be called again with its result to continue.\n"+
 				"Know when to STOP: once a tool result shows a step succeeded (for example it exited "+
 				"with code 0, even with no printed output), that step is DONE — do not run it again and "+
@@ -153,13 +155,19 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 	return strings.Join(nonEmpty, "\n\n")
 }
 
-func toolCallInstructions(mode, forced, nonce string) string {
+func toolCallInstructions(mode, forced, nonce string, allowParallel bool) string {
 	rule := "Only call tools when needed."
 	switch {
 	case forced != "":
 		rule = fmt.Sprintf("You MUST call the tool %q. Reply with the tool call block and nothing else — do not answer the question yourself, even if you know the answer.", forced)
+	case mode == "required" && allowParallel:
+		rule = "You MUST call at least one of the available tools. Reply with one or more tool call blocks and nothing else — do not answer the question yourself, even if you know the answer."
 	case mode == "required":
-		rule = "You MUST call one of the available tools. Reply with the tool call block and nothing else — do not answer the question yourself, even if you know the answer."
+		rule = "You MUST call one of the available tools. Reply with one tool call block and nothing else — do not answer the question yourself, even if you know the answer."
+	case allowParallel:
+		rule = "Only call tools when needed. You may emit multiple separate tool_call blocks in one reply for independent tool calls."
+	default:
+		rule = "Only call tools when needed. Emit at most one tool_call block per reply."
 	}
 	return fmt.Sprintf("[System instruction]: You have access to tools. To call a tool, reply with a fenced "+
 		"code block that starts at the beginning of a line and whose whole body is one JSON "+
@@ -181,7 +189,7 @@ func contentToString(content interface{}) string {
 				continue
 			}
 			t := getStr(cm, "type")
-			if t == "text" || t == "input_text" {
+			if t == "text" || t == "input_text" || t == "output_text" {
 				bits = append(bits, getStr(cm, "text"))
 			}
 		}

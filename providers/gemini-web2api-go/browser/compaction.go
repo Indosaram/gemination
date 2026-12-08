@@ -2,6 +2,7 @@ package main
 
 import (
 	"maps"
+	"slices"
 
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
 )
@@ -117,20 +118,22 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 
 	verbatimHead := s.formatted[units[0].start:units[headEnd-1].end]
 	memoryBudgets := []int{min(24<<10, max(1024, maxBytes/6)), 2048, 768, 384}
+	if res, ok := searchCompactedTail(s, verbatimHead, units, headEnd, tailStart, maxBytes, memoryBudgets); ok { return res, true }
+	if shrunkHead, ok := shrinkPinnedUserHead(s, units, headEnd, maxBytes); ok {
+		if res, ok := searchCompactedTail(s, shrunkHead, units, headEnd, tailStart, maxBytes, []int{2048, 768, 384}); ok { return res, true }
+		if res, ok := shrinkTrailingToolOutputs(s, shrunkHead, units, headEnd, maxBytes); ok { return res, true }
+	}
+	if res, ok := shrinkTrailingToolOutputs(s, verbatimHead, units, headEnd, maxBytes); ok { return res, true }
+	return compactionResult{}, false
+}
+
+func searchCompactedTail(s submission, head []map[string]any, units []turnUnit, headEnd, tailStart, maxBytes int, memoryBudgets []int) (compactionResult, bool) {
 	for ; tailStart < len(units); tailStart++ {
 		if tailStart <= headEnd {
 			continue
 		}
 		for _, memBudget := range memoryBudgets {
-			if res, ok := formatCompactedCandidate(s, verbatimHead, units, headEnd, tailStart, memBudget, maxBytes); ok {
-				return res, true
-			}
-		}
-	}
-
-	if shrunkHead, ok := shrinkPinnedUserHead(s, units, headEnd, maxBytes); ok {
-		for _, memBudget := range []int{768, 384} {
-			if res, ok := formatCompactedCandidate(s, shrunkHead, units, headEnd, len(units)-1, memBudget, maxBytes); ok {
+			if res, ok := formatCompactedCandidate(s, head, units, headEnd, tailStart, memBudget, maxBytes, nil); ok {
 				return res, true
 			}
 		}
@@ -138,44 +141,67 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 	return compactionResult{}, false
 }
 
-func formatCompactedCandidate(s submission, head []map[string]any, units []turnUnit, headEnd, tailStart, memBudget, maxBytes int) (compactionResult, bool) {
+func shrinkTrailingToolOutputs(s submission, head []map[string]any, units []turnUnit, headEnd, maxBytes int) (compactionResult, bool) {
+	last := units[len(units)-1]
+	if len(units)-1 <= headEnd || last.end <= last.start {
+		return compactionResult{}, false
+	}
+	tail := make([]map[string]any, 0, last.end-last.start)
+	for _, msg := range s.formatted[last.start:last.end] {
+		tail = append(tail, maps.Clone(msg))
+	}
+	orig := make([]string, len(tail))
+	toolCount := 0
+	for i, cloned := range tail {
+		if cloned["role"] == "tool" {
+			toolCount++
+			orig[i], _ = cloned["content"].(string)
+		}
+	}
+	if toolCount == 0 {
+		return compactionResult{}, false
+	}
+	for _, capBytes := range []int{max(256, maxBytes/(4*toolCount)), 256, 128} {
+		for i, cloned := range tail {
+			if cloned["role"] == "tool" && len(orig[i]) > capBytes {
+				cloned["content"] = truncateUTF8Prefix(orig[i], capBytes) + "\n...[tool output truncated]"
+			}
+		}
+		if res, ok := formatCompactedCandidate(s, head, units, headEnd, len(units)-1, 384, maxBytes, tail); ok {
+			return res, true
+		}
+	}
+	return compactionResult{}, false
+}
+
+func formatCompactedCandidate(s submission, head []map[string]any, units []turnUnit, headEnd, tailStart, memBudget, maxBytes int, tailOverride []map[string]any) (compactionResult, bool) {
 	middleStart := units[headEnd].start
 	middleEnd := units[tailStart-1].end
 	memory := buildContextMemory(s.history[middleStart:middleEnd], tailStart-headEnd, memBudget)
 	compacted := make([]map[string]any, 0, len(head)+1+len(s.formatted)-units[tailStart].start)
 	compacted = append(compacted, head...)
 	compacted = append(compacted, map[string]any{"role": "system", "content": memory})
-	for _, u := range units[tailStart:] {
-		compacted = append(compacted, s.formatted[u.start:u.end]...)
+	if tailOverride != nil {
+		compacted = append(compacted, tailOverride...)
+	} else {
+		for _, u := range units[tailStart:] {
+			compacted = append(compacted, s.formatted[u.start:u.end]...)
+		}
 	}
-	prompt := app.FormatPrompt(compacted, s.tools.definitions, s.tools.choice, s.tools.nonce)
+	prompt := app.FormatPrompt(compacted, s.tools.definitions, s.tools.choice, s.tools.nonce, s.tools.allowParallel)
 	if len(prompt) > maxBytes {
 		return compactionResult{}, false
 	}
-	return compactionResult{
-		prompt:            prompt,
-		compactedTurns:    tailStart - headEnd,
-		compactedMessages: middleEnd - middleStart,
-	}, true
+	return compactionResult{prompt: prompt, compactedTurns: tailStart - headEnd, compactedMessages: middleEnd - middleStart}, true
 }
 
 func shrinkPinnedUserHead(s submission, units []turnUnit, headEnd, maxBytes int) ([]map[string]any, bool) {
-	if headEnd <= 0 {
-		return nil, false
-	}
+	if headEnd <= 0 || s.history[units[headEnd-1].start].Role != "user" { return nil, false }
 	userIdx := units[headEnd-1].start
-	if s.history[userIdx].Role != "user" {
-		return nil, false
-	}
 	capBytes := max(256, maxBytes/6)
 	raw, ok := s.formatted[userIdx]["content"].(string)
-	if !ok || len(raw) <= capBytes {
-		return nil, false
-	}
-	head := make([]map[string]any, 0, units[headEnd-1].end-units[0].start)
-	for _, msg := range s.formatted[units[0].start:units[headEnd-1].end] {
-		head = append(head, msg)
-	}
+	if !ok || len(raw) <= capBytes { return nil, false }
+	head := slices.Clone(s.formatted[units[0].start:units[headEnd-1].end])
 	cloned := maps.Clone(s.formatted[userIdx])
 	cloned["content"] = truncateUTF8Prefix(raw, capBytes) + "\n...[initial message truncated]"
 	head[len(head)-1] = cloned
