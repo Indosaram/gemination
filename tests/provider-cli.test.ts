@@ -393,17 +393,21 @@ test.if(process.platform === "darwin" && !tempVolumeIgnoresOwnership)("a Chromiu
 
 // Until it is private, each folder made above a new profile carries the
 // access list of the folder above it, which may let another account replace
-// what the folder holds.
-test.if(process.platform === "darwin")("a new macOS profile is refused when a folder made above it is replaced by a link, right after it is made or while the folders above it are made private, and the link's target keeps its access list", () => {
+// what the folder holds, or open the folder itself to everyone.
+test.if(process.platform === "darwin")("a new macOS profile is refused when another account replaces a folder made above it with a link or opens one to everyone, and no folder a link leads to loses its access list", () => {
   const realMkdir = fs.mkdirSync;
   const realSpawn = Bun.spawnSync;
   const entries = (path: string) => Bun.spawnSync(["/bin/ls", "-lde", path]).stdout.toString().split("\n").slice(1).filter(Boolean).length;
-  const attempt = (step: "mkdir" | "chmod") => {
+  // mkdir: the folder is replaced right after it is made. chmod: it is
+  // replaced once the folders above it start to become private. widen: the
+  // folder above it is opened to everyone before its list is gone, and the
+  // folder is replaced on its own turn.
+  const attempt = (step: "mkdir" | "chmod" | "widen") => {
     const base = join(root, step);
     const elsewhere = join(base, "elsewhere");
-    mkdirSync(elsewhere, { recursive: true });
-    // An entry the user set on a folder of their own.
-    expect(Bun.spawnSync(["/bin/chmod", "+a", "group:everyone allow list,search", elsewhere]).exitCode).toBe(0);
+    // Folders of the user's own, each with an entry the user set.
+    mkdirSync(join(elsewhere, "deepest"), { recursive: true });
+    for (const folder of [elsewhere, join(elsewhere, "deepest")]) expect(Bun.spawnSync(["/bin/chmod", "+a", "group:everyone allow list,search", folder]).exitCode).toBe(0);
     const made = join(base, "new", "deeper");
     let replaced = false;
     const replace = () => {
@@ -412,18 +416,23 @@ test.if(process.platform === "darwin")("a new macOS profile is refused when a fo
       renameSync(made, join(base, "moved"));
       symlinkSync(elsewhere, made);
     };
+    let chmods = 0;
     const mkdir = spyOn(fs, "mkdirSync").mockImplementation((path, options) => {
       const result = realMkdir(path, options);
       if (step === "mkdir" && typeof options === "object" && options?.recursive) replace();
       return result;
     });
     const spawn = spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) => {
-      if (step === "chmod" && args[0][0] === "/bin/chmod") replace();
+      if (args[0][0] === "/bin/chmod") {
+        chmods++;
+        if (step === "widen" && chmods === 1) chmodSync(join(base, "new"), 0o777);
+        if ((step === "chmod" && chmods === 1) || (step === "widen" && chmods === 2)) replace();
+      }
       return realSpawn(...args);
     }) as typeof Bun.spawnSync);
     let refusal = "";
     try {
-      dedicatedDirectory(join(made, "profile"), process.execPath);
+      dedicatedDirectory(join(made, "deepest", "profile"), process.execPath);
     } catch (error) {
       if (!(error instanceof Error)) throw error;
       refusal = error.message;
@@ -431,11 +440,12 @@ test.if(process.platform === "darwin")("a new macOS profile is refused when a fo
       mkdir.mockRestore();
       spawn.mockRestore();
     }
-    return { replaced, refusal, kept: entries(elsewhere), created: existsSync(join(elsewhere, "profile")) };
+    return { refusal, kept: [entries(elsewhere), entries(join(elsewhere, "deepest"))], created: existsSync(join(elsewhere, "deepest", "profile")) };
   };
-  expect([attempt("mkdir"), attempt("chmod")]).toEqual(Array(2).fill({
-    replaced: true, refusal: expect.stringContaining("above the dedicated browser profile is a link"), kept: 1, created: false,
-  }));
+  const linked = { refusal: expect.stringContaining("above the dedicated browser profile is a link"), kept: [1, 1], created: false };
+  expect([attempt("mkdir"), attempt("chmod"), attempt("widen")]).toEqual([
+    linked, linked, { refusal: expect.stringContaining("can change a folder above the dedicated browser profile"), kept: [1, 1], created: false },
+  ]);
 }, 30_000);
 
 test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker or nested file another account owns", () => {
@@ -562,27 +572,53 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows checks the 
   expect(readFileSync(report, "utf8")).toBe(join(own, "profile"));
 }, 30_000);
 
-test.if(process.platform === "win32")("a Chromium profile on Windows is refused below a junction that appears after its path was named, and nothing is made where the junction leads", () => {
-  const own = join(root, "own");
-  mkdirSync(own);
-  const later = join(root, "later");
-  const realNative = realpathSync.native;
-  // The junction appears right after Gemination names the folders on the path.
-  const native = spyOn(realpathSync, "native").mockImplementation(((path: fs.PathLike) => {
-    const named = realNative(path);
-    if (!existsSync(later)) symlinkSync(own, later, "junction");
-    return named;
-  }) as typeof realpathSync.native);
+test.if(process.platform === "win32")("a Chromium profile on Windows is refused below a junction or a file symbolic link that appears after its path was named, and nothing is made where it leads", () => {
+  // A symbolic link of file type does not read as a folder. Creating one
+  // needs the elevation that CI has; a junction needs none.
+  const kinds = windowsAdmin ? ["junction", "file"] as const : ["junction"] as const;
+  const attempt = (kind: "junction" | "file") => {
+    const own = join(root, `own-${kind}`);
+    mkdirSync(own);
+    const later = join(root, `later-${kind}`);
+    const realNative = realpathSync.native;
+    // The link appears right after Gemination names the folders on the path.
+    const native = spyOn(realpathSync, "native").mockImplementation(((path: fs.PathLike) => {
+      const named = realNative(path);
+      if (!existsSync(later)) symlinkSync(own, later, kind);
+      return named;
+    }) as typeof realpathSync.native);
+    let refusal = "";
+    try {
+      dedicatedDirectory(join(later, "profile"), process.execPath);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      refusal = error.message;
+    } finally {
+      native.mockRestore();
+    }
+    return { refusal, created: existsSync(join(own, "profile")) };
+  };
+  expect(kinds.map(attempt)).toEqual(kinds.map(() => ({ refusal: expect.stringContaining("above the dedicated browser profile is a link"), created: false })));
+});
+
+test.if(process.platform === "win32")("a new Windows profile is refused when nothing is left at its path by the closing check", () => {
+  const profile = join(root, "profile");
+  const realWrite = fs.writeFileSync;
+  // The profile moves away right after its marker is written.
+  const write = spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+    realWrite(file, data, options);
+    if (String(file).startsWith(profile + sep)) renameSync(profile, join(root, "moved"));
+  });
   let refusal = "";
   try {
-    dedicatedDirectory(join(later, "profile"), process.execPath);
+    dedicatedDirectory(profile, process.execPath);
   } catch (error) {
     if (!(error instanceof Error)) throw error;
     refusal = error.message;
   } finally {
-    native.mockRestore();
+    write.mockRestore();
   }
-  expect({ refusal, created: existsSync(join(own, "profile")) }).toEqual({ refusal: expect.stringContaining("above the dedicated browser profile is a link"), created: false });
+  expect(refusal).toContain("Could not verify the owner");
 });
 
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.
