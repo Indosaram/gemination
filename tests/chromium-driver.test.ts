@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -9,6 +9,7 @@ import { ChromiumSession } from "../src/chromium-driver.ts";
 import { ChromiumTab } from "../src/cdp-tab.ts";
 import { family, findChromium } from "../src/chromium-settings.ts";
 import { runDriver } from "../src/page-driver.ts";
+import { pipeShowing } from "./helpers/fake-cdp-pipe.ts";
 import { removeMockCliDir } from "./helpers/mock-cli.ts";
 
 const html = await Bun.file(join(import.meta.dir, "fixtures/chromium-chat.html")).text();
@@ -25,7 +26,7 @@ function fixtureLaunch(binary: string, dir: string, headless: boolean) {
     executable = join(dir, "fixture-browser");
     writeFileSync(executable, `#!/bin/sh\nexec '${binary.replaceAll("'", "'\\''")}' --use-mock-keychain '--host-resolver-rules=MAP * ~NOTFOUND' "$@"\n`, { mode: 0o700 });
   }
-  return { executable, profileDir: join(dir, "profile"), headless };
+  return { executable, profileDir: join(dir, "profile"), headless, requireOwned: false };
 }
 
 // Fulfill *every* page request locally before DNS/TLS, including redirects
@@ -56,6 +57,38 @@ function interceptLocalPages(screen: Screen = "chat") {
   });
   return { events, [Symbol.dispose]: () => intercept.mockRestore() };
 }
+
+// The executable is no browser: had the session launched it, the driver would
+// report browser_launch_failed instead.
+test("a Chromium session refuses an unclaimed profile when the driver connects", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-profile-"));
+  const profileDir = join(dir, "profile");
+  mkdirSync(profileDir);
+  writeFileSync(join(profileDir, "left by another browser"), "");
+  const session = new ChromiumSession({ executable: process.execPath, profileDir, headless: true, requireOwned: false }, email);
+  try {
+    const request = { prompt: "must not send", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") };
+    await expect(runDriver(request, AbortSignal.timeout(10_000), session)).rejects.toMatchObject({ message: "browser_profile_refused", exitCode: 78 });
+  } finally { await removeMockCliDir(dir); }
+});
+
+test("a Chromium session reports Google's refusal that its page program confirmed when a tab then reads a sign-in screen", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-precedence-"));
+  const blank = { loaderId: "blank", url: "about:blank" };
+  const { pipe } = pipeShowing([blank, blank, { loaderId: "committed", url: "https://gemini.google.com/app" }], () => ({ loginRequired: true }));
+  const launch = spyOn(CdpPipe, "launch").mockResolvedValue(pipe);
+  const session = new ChromiumSession({ executable: process.execPath, profileDir: join(dir, "profile"), headless: true, requireOwned: false }, email);
+  const options = { signal: AbortSignal.timeout(10_000), timeout: 10_000 };
+  try {
+    await session.connect(options);
+    // aside-page.js exposes its own confirmation as gemination.googleSorry.
+    const program = 'globalThis.gemination = { googleSorry: true }; const tab = await openTab("https://gemini.google.com/app"); await tab.evaluate(() => 1, undefined);';
+    await expect(session.repl(program, options)).rejects.toMatchObject({ message: "google_sorry", exitCode: 75 });
+  } finally {
+    launch.mockRestore();
+    await removeMockCliDir(dir);
+  }
+}, 30_000);
 
 const required = process.env.GEMINATION_TEST_BROWSERS;
 const kinds = required ? required.split(",").map(value => family.parse(value)) : family.options.filter(kind => kind !== "ego-lite" && findChromium({ kind }));

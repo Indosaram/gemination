@@ -118,7 +118,7 @@ export class ChromiumTab {
       if (result.exceptionDetails) throw new BrowserDriverError("browser_session_failed");
       const read = z.object({ value: z.unknown().optional(), loginRequired: z.literal(true).optional(), mismatch: z.literal(true).optional() }).parse(result.result.value);
       if (read.mismatch) throw new BrowserDriverError("account_mismatch");
-      if (read.loginRequired) { this.account.refusal.reason = "browser_login_required"; this.available(); }
+      if (read.loginRequired) { this.account.refusal.reason ??= "browser_login_required"; this.available(); }
       return read.value;
     } finally {
       if (element && !this.closed) await this.send("Runtime.releaseObject", { objectId: element });

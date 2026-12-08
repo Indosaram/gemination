@@ -35,6 +35,9 @@ const (
 	driverScriptsBlockedExit       = 67
 	driverLaunchExit               = 69
 	driverLoginExit                = 77
+	// driverProfileExit is the driver's exit status when the dedicated
+	// profile failed its ownership and privacy check; no browser started.
+	driverProfileExit = 78
 )
 
 var inheritedDriverEnv = [...]string{
@@ -104,6 +107,7 @@ var (
 	errDriverBusy                 = errors.New("the account is processing another request")
 	errDriverLaunch               = errors.New("unable to launch the dedicated browser")
 	errDriverLogin                = errors.New("the dedicated browser requires sign-in or verification")
+	errDriverProfile              = errors.New("the dedicated browser profile failed its privacy check")
 )
 
 // webMode is a Gemini web mode as the account's model picker lists it. Thinking
@@ -234,6 +238,8 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		return driverReply{}, errDriverLaunch
 	case errors.As(err, &exit) && exit.ExitCode() == driverLoginExit:
 		return driverReply{}, errDriverLogin
+	case errors.As(err, &exit) && exit.ExitCode() == driverProfileExit:
+		return driverReply{}, errDriverProfile
 	case err != nil:
 		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
 	case writeErr != nil:
