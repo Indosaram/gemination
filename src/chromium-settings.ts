@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
-import { canonicalizePath, getErrnoCode } from "./canonical-path.ts";
+import { canonicalizePath, foldForComparison, getErrnoCode } from "./canonical-path.ts";
 import { ProviderError } from "./provider-release.ts";
 
 const standardFamilies = ["chrome", "edge", "brave", "chromium"] as const;
@@ -57,33 +57,35 @@ export function findChromium(binary: { readonly kind?: ChromiumFamily; readonly 
   return null;
 }
 
-export function chromiumUserDataRoots(): string[] {
+export function chromiumUserDataRoots(targetPlatform: string = process.platform): string[] {
   const home = homedir();
-  if (process.platform === "darwin") {
+  if (targetPlatform === "darwin") {
     const support = join(home, "Library", "Application Support");
     return [
       join(support, "Google", "Chrome"),
+      join(support, "Google", "Chrome Canary"),
       join(support, "Chromium"),
       join(support, "BraveSoftware", "Brave-Browser"),
       join(support, "Microsoft Edge"),
     ];
   }
-  if (process.platform === "win32") {
-    const local = process.env.LOCALAPPDATA ?? join(home, "AppData", "Local");
+  if (targetPlatform === "win32") {
+    const local = process.env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
     return [
       join(local, "Google", "Chrome", "User Data"),
+      join(local, "Google", "Chrome SxS", "User Data"),
       join(local, "Chromium", "User Data"),
       join(local, "BraveSoftware", "Brave-Browser", "User Data"),
       join(local, "Microsoft", "Edge", "User Data"),
     ];
   }
-  const config = process.env.XDG_CONFIG_HOME ?? join(home, ".config");
-  return [
+  const roots = [process.env.XDG_CONFIG_HOME?.trim(), join(home, ".config")].filter((dir): dir is string => Boolean(dir));
+  return [...new Set(roots.flatMap((config) => [
     join(config, "google-chrome"),
     join(config, "chromium"),
     join(config, "BraveSoftware", "Brave-Browser"),
     join(config, "microsoft-edge"),
-  ];
+  ]))];
 }
 
 export function egoUserDataDir(platform: string = process.platform): string | undefined {
@@ -308,7 +310,17 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   const egoRoot = egoUserDataDir();
   if (egoRoot) normalRoots.push(egoRoot);
   for (const normal of normalRoots) {
-    const rel = relative(canonical(normal), dir);
+    const canonicalNormal = canonical(normal);
+    if (process.platform === "win32" || process.platform === "darwin") {
+      const foldedDir = foldForComparison(dir);
+      const foldedNormal = foldForComparison(canonicalNormal);
+      const prefix = foldedNormal.endsWith(sep) ? foldedNormal : foldedNormal + sep;
+      if (foldedDir === foldedNormal || foldedDir.startsWith(prefix)) {
+        throw new ProviderError("Refusing the browser's normal user-data directory. Choose a separate dedicated directory.");
+      }
+      continue;
+    }
+    const rel = relative(canonicalNormal, dir);
     if (rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep))) {
       throw new ProviderError("Refusing the browser's normal user-data directory. Choose a separate dedicated directory.");
     }

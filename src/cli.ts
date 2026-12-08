@@ -331,7 +331,7 @@ Options:
   --work-key <key>              Work/project key whose context follows the account switch
   --config-dir <dir>            Override config/state directory (mutually exclusive with --profile)
   --no-shell                    Disable run_command / start_process tools
-  --read-only                   Disable write_file / edit_file tools
+  --read-only                   Disable write_file / edit_file / undo_file tools
   --no-secret-shield            Disable automatic masking of API keys/tokens in MCP tool output
   --no-caffeinate               Disable sleep prevention while serving (macOS/Windows/Linux)
   --no-probe                    Skip external HTTPS self-check probe after tunnel startup
@@ -1712,7 +1712,7 @@ function runConnectCommand(parsed: ParsedArgs): void {
     } else {
       console.log("  1. 터미널에서 `gemini` 실행 후 개인 Google 계정으로 로그인");
     }
-    console.log("  3. Gemini CLI 안에서 `/mcp` 입력해 `gemination` 도구 12종 연결 확인");
+    console.log("  3. Gemini CLI 안에서 `/mcp` 입력해 `gemination` 도구 13종 연결 확인");
   }
   if (target === "omp") {
     const omp = installOmpIntegration();
@@ -1722,7 +1722,7 @@ function runConnectCommand(parsed: ParsedArgs): void {
     if (omp.skillBackupPath) console.log(`  기존 백업: ${omp.skillBackupPath}`);
     console.log("");
     console.log("다음 단계:");
-    console.log("  1. omp 세션에서 /mcp reload → `mcp__gemination__*` 도구 12종 노출 확인");
+    console.log("  1. omp 세션에서 /mcp reload → `mcp__gemination__*` 도구 13종 노출 확인");
     console.log('  2. task 도구에 agent: "gemination" 지정 → 감사·격리된 도구 표면으로 호스트 작업 위임');
     console.log("  3. 지침: skill://agents/gemination (superkit 워크플로와 조합 방법 포함)");
   }
@@ -1730,7 +1730,7 @@ function runConnectCommand(parsed: ParsedArgs): void {
     console.log("");
     console.log("다음 단계:");
     console.log("  1. Antigravity를 완전히 종료했다가 다시 실행 (MCP 설정은 앱 시작 시 읽는다)");
-    console.log("  2. 채팅에서 gemination 도구 12종이 보이는지 확인");
+    console.log("  2. 채팅에서 gemination 도구 13종이 보이는지 확인");
     console.log("  3. 안 보이면 Antigravity 설정의 MCP 목록에서 gemination 항목을 확인");
   }
 }

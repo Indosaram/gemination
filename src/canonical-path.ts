@@ -35,7 +35,7 @@ export function getErrnoCode(err: unknown): string | undefined {
  * matching against the denied list, letting a protected directory through.
  */
 export function foldForComparison(name: string): string {
-  return name.normalize("NFC").toLowerCase();
+  return name.normalize("NFC").toUpperCase().toLowerCase();
 }
 
 /**

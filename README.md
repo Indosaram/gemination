@@ -17,7 +17,7 @@ Gemination은 한국 리전에서 아래 두 가지 연결 방식을 제공합�
 
 1. **한국 리전 즉시 연동 — `stdio` MCP + 1클릭 클라이언트 등록 (`bun run connect`)**:
    - 외부 HTTPS 터널(Tailscale/Cloudflare)이나 웹 '맞춤 앱' 설정 없이 로컬 **Gemini CLI (`@google/gemini-cli`)**, **Claude Desktop**, **Cursor**, **Oh My Pi (omp)**, VS Code / Antigravity 등에 바로 연동됩니다.
-   - 특히 Google 공식 **Gemini CLI**는 **한국 개인 Google 계정 로그인**으로 12개 로컬 MCP 도구를 리전 제한 없이 즉시 사용할 수 있습니다.
+   - 특히 Google 공식 **Gemini CLI**는 **한국 개인 Google 계정 로그인**으로 13개 로컬 MCP 도구를 리전 제한 없이 즉시 사용할 수 있습니다.
    ```sh
    npm install -g @google/gemini-cli   # (미설치 시)
    bun run connect gemini-cli           # ~/.gemini/settings.json 자동 등록 (Studio UI에서도 1클릭 가능)
@@ -152,7 +152,7 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 
 ---
 
-## 제공 MCP 도구 (12종)
+## 제공 MCP 도구 (13종)
 
 | 도구 | 설명 | 권한 |
 | --- | --- | --- |
@@ -161,6 +161,7 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 | `read_file` | UTF-8 텍스트 파일 줄 범위 읽기 (바이너리·초대형 파일 자동 차단) | 읽기 |
 | `write_file` | 파일 생성, 덮어쓰기, 이어쓰기 (`--read-only` 시 차단) | 쓰기 |
 | `edit_file` | 정확한 텍스트 블록 치환 (`replaceAll` 지원) | 쓰기 |
+| `undo_file` | `write_file`·`edit_file` 변경 전 스냅샷 복원·생성 파일 삭제 취소 및 영수증 조회 | 쓰기 |
 | `search_files` | `rg` 기반(미설치 시 순수 TS 폴백) 본문/파일명 검색 | 읽기 |
 | `run_command` | 허용 루트 내 셸 명령 실행 (타임아웃·출력 바이트 제한) | 실행 |
 | `start_process` | 장기 실행 빌드/테스트/서버를 백그라운드 프로세스로 시작 | 실행 |
@@ -169,7 +170,7 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 | `list_processes` | 현재 세션에서 실행한 백그라운드 프로세스 목록 | 읽기 |
 | `git_inspect` | `status`, `diff`, `log`, `branch` 읽기 전용 점검 | 읽기 |
 
-계정 로테이션 도구 3종이 추가로 제공됩니다(위 12종의 입출력 계약은 그대로):
+계정 로테이션 도구 3종이 추가로 제공됩니다(위 13종의 입출력 계약은 그대로):
 
 | 도구 | 설명 | 권한 |
 | --- | --- | --- |

@@ -19,8 +19,9 @@ type continuationKey [sha256.Size]byte
 
 type continuationReceipt struct {
 	browserContinuation
-	key     continuationKey
-	expires time.Time
+	key         continuationKey
+	promptBytes int
+	expires     time.Time
 }
 
 // Only the holder of the gateway's active slot reads or changes these receipts.
@@ -177,7 +178,7 @@ func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, n
 	return app.FormatContinuationPrompt(delta, s.tools.choice, s.tools.nonce), receipt
 }
 
-func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, now time.Time) bool {
+func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, nextPromptBytes int, now time.Time) bool {
 	if !s.trackConversation || len(s.history) == 0 || conversation == nil || conversation.Turns >= maxConversationTurns {
 		return false
 	}
@@ -188,7 +189,11 @@ func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, 
 	if !ok {
 		return false
 	}
-	return cache.remember(continuationReceipt{key: key, browserContinuation: browserContinuation{
-		browserConversation: *conversation, ReplyHash: hex.EncodeToString(replyHash[:]),
-	}}, now)
+	return cache.remember(continuationReceipt{
+		key:         key,
+		promptBytes: nextPromptBytes,
+		browserContinuation: browserContinuation{
+			browserConversation: *conversation, ReplyHash: hex.EncodeToString(replyHash[:]),
+		},
+	}, now)
 }

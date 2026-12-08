@@ -615,10 +615,12 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
             return a.name.localeCompare(b.name);
           });
+          const isProtected = protectedPathCheck(options.configDir);
           const entries: Array<{ name: string; path: string; type: "directory" | "file"; size?: number }> = [];
           for (const entry of rawEntries) {
             if (entry.name === ".git" || entry.name === "node_modules") continue;
             const full = join(directory, entry.name);
+            if (isProtected(full)) continue;
             let kind: "directory" | "file" = "file";
             let size: number | undefined;
             try {
@@ -878,7 +880,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           // account registry cannot disagree about which Google account is active.
           const account = snapshot.selected ?? snapshot.active;
           try {
-            if (account) {
+            if (mode !== "default" && account) {
               const opened = openAccountBrowser(getAccountsBaseDir(options.configDir), account, urlParam);
               if (opened.opened) return localJson({ ok: true, ...opened, account });
             }

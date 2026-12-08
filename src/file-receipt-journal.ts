@@ -15,13 +15,14 @@ const READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const receiptSchema = z.object({
   operationId: z.string().min(1),
-  tool: z.enum(["write_file", "edit_file"]),
+  tool: z.enum(["write_file", "edit_file", "undo_file"]),
   path: z.string().refine(isAbsolute),
   beforeSha256: sha256Schema.nullable(),
-  afterSha256: sha256Schema,
+  afterSha256: sha256Schema.nullable(),
   bytes: z.int().nonnegative(),
   changed: z.boolean(),
   duplicateOf: z.string().min(1).optional(),
+  undoneOperationId: z.string().min(1).optional(),
   at: z.iso.datetime(),
 });
 const requestSchema = z.discriminatedUnion("kind", [

@@ -113,7 +113,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		prompt:            prompt,
 		stream:            request.Stream,
 		includeUsage:      request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
-		trackConversation: scopeOK && (len(tools.allowed) > 0 || hasSessionScope(data) || len(history) > 1),
+		trackConversation: scopeOK && len(history) > 0,
 		tools:             tools,
 		effort:            request.ReasoningEffort,
 		history:           history,
@@ -122,19 +122,6 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		results:           results,
 	}
 	return s, nil
-}
-
-func hasSessionScope(body []byte) bool {
-	fields, ok := receiptObject(body, true)
-	if !ok {
-		return false
-	}
-	for _, key := range []string{"prompt_cache_key", "user"} {
-		if value, exists := fields[key].(string); exists && strings.TrimSpace(value) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 func (r chatRequest) checkOptions() *apiError {

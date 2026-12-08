@@ -1,12 +1,12 @@
-import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import {
   type FileReceipt,
+  hashFileStat,
   readRecentFileReceipts,
-  sha256,
   withFileReceiptWriter,
 } from "./file-receipts.ts";
 import { captureFileSnapshot, hasFileSnapshot, readFileSnapshot } from "./file-undo.ts";
@@ -33,15 +33,33 @@ export interface UndoToolDeps {
   readonly errorResult: (message: string) => CallToolResult;
 }
 
-function tryResolveSafe(targetPath: string, ctx: ToolContext): string | null {
+function resolveReceiptTarget(
+  rawPath: string,
+  ctx: ToolContext,
+  isProtected: (path: string) => boolean,
+  isProtectedGitMetadataPath: (absPath: string) => boolean,
+): string | null {
+  if (lstatSync(rawPath, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
+  let safe: string;
   try {
-    return resolveSafePath(targetPath, ctx.config.roots, ctx.defaultCwd, {
+    safe = resolveSafePath(rawPath, ctx.config.roots, ctx.defaultCwd, {
       allowMissingLeaf: true,
       configDir: ctx.configDir,
     });
   } catch {
     return null;
   }
+  if (safe !== rawPath || isProtected(safe)) return null;
+  if (!ctx.config.allowShell && isProtectedGitMetadataPath(safe)) return null;
+  return safe;
+}
+
+function collectUndoneIds(configDir: string): Set<string> {
+  const undone = new Set<string>();
+  for (const r of readRecentFileReceipts(configDir, 10_000, (entry) => entry.changed && Boolean(entry.undoneOperationId))) {
+    if (r.undoneOperationId) undone.add(r.undoneOperationId);
+  }
+  return undone;
 }
 
 export function registerUndoTool(deps: UndoToolDeps): void {
@@ -76,19 +94,21 @@ export function registerUndoTool(deps: UndoToolDeps): void {
           );
         }
 
+        const isProtected = protectedPathCheck(ctx.configDir);
+        const undoneIds = collectUndoneIds(ctx.configDir);
+
         if (action === "list") {
-          const isProtected = protectedPathCheck(ctx.configDir);
           const entries = readRecentFileReceipts(
             ctx.configDir,
             limit,
             (r) =>
               r.changed &&
               !r.duplicateOf &&
+              r.tool !== "undo_file" &&
+              !undoneIds.has(r.operationId) &&
               (!safeFilterPath || r.path === safeFilterPath) &&
               (!operationId || r.operationId === operationId) &&
-              !isProtected(r.path) &&
-              (ctx.config.allowShell || !isProtectedGitMetadataPath(r.path)) &&
-              tryResolveSafe(r.path, ctx) !== null,
+              resolveReceiptTarget(r.path, ctx, isProtected, isProtectedGitMetadataPath) !== null,
           ).map((r) => ({
             operationId: r.operationId,
             tool: r.tool,
@@ -114,74 +134,62 @@ export function registerUndoTool(deps: UndoToolDeps): void {
             (r) =>
               r.changed &&
               !r.duplicateOf &&
-              (!operationId || r.operationId === operationId) &&
-              (safeFilterPath ? r.path === safeFilterPath : Boolean(operationId) || tryResolveSafe(r.path, ctx) !== null),
+              (operationId
+                ? r.operationId === operationId && (!safeFilterPath || r.path === safeFilterPath)
+                : r.tool !== "undo_file" &&
+                  !undoneIds.has(r.operationId) &&
+                  (!safeFilterPath || r.path === safeFilterPath) &&
+                  resolveReceiptTarget(r.path, ctx, isProtected, isProtectedGitMetadataPath) !== null),
           );
           if (!targetReceipt) {
             return errorResult(
-              operationId
-                ? `No reversible file receipt found for operation ${operationId}`
-                : "No reversible file receipt found",
+              operationId ? `No reversible file receipt found for operation ${operationId}` : "No reversible file receipt found",
             );
           }
 
-          const safePath = resolveSafePath(targetReceipt.path, ctx.config.roots, ctx.defaultCwd, {
-            allowMissingLeaf: true,
-            configDir: ctx.configDir,
-          });
-          if (!ctx.config.allowShell && isProtectedGitMetadataPath(safePath)) {
-            throw new SecurityError(
-              "Modifying Git repository metadata is blocked when shell execution is disabled (--no-shell)",
-            );
+          const safePath = resolveReceiptTarget(targetReceipt.path, ctx, isProtected, isProtectedGitMetadataPath);
+          if (!safePath) {
+            return errorResult("Target receipt path is protected, redirected by a symbolic link, or outside allowed workspace roots");
           }
 
           const st = lstatSync(safePath, { throwIfNoEntry: false });
           if (st && (st.isSymbolicLink() || !st.isFile())) {
             return errorResult(`Not a regular file: ${safePath}`);
           }
-          if (st && st.size > maxEditableBytes) {
-            return errorResult(`File too large (${st.size} bytes; max ${maxEditableBytes}): ${safePath}`);
-          }
-          const currentBytes = st ? readFileSync(safePath) : null;
-          const currentSha256 = currentBytes ? sha256(currentBytes) : null;
+          const currentSha256 = st ? (hashFileStat(safePath)?.sha256 ?? null) : null;
           if (!force && currentSha256 !== targetReceipt.afterSha256) {
             return errorResult(
               `File modified or missing since operation ${targetReceipt.operationId}; inspect ${safePath} or pass force=true to overwrite`,
             );
           }
-
-          if (targetReceipt.beforeSha256 === null) {
-            if (st) unlinkSync(safePath);
-            return jsonResult({
-              path: safePath,
-              action: "deleted_created_file",
-              restored: Boolean(st),
-              undoneOperationId: targetReceipt.operationId,
-            });
+          if (st && st.size <= maxEditableBytes && currentSha256) {
+            captureFileSnapshot(ctx.configDir, safePath, currentSha256);
           }
 
-          const snapshot = readFileSnapshot(ctx.configDir, targetReceipt.beforeSha256);
-          if (!snapshot) {
+          const snapshot = targetReceipt.beforeSha256 === null ? null : readFileSnapshot(ctx.configDir, targetReceipt.beforeSha256);
+          if (targetReceipt.beforeSha256 !== null && !snapshot) {
             return errorResult(
               `Pre-mutation snapshot for operation ${targetReceipt.operationId} is unavailable (expired or predates snapshot capture)`,
             );
           }
-          captureFileSnapshot(ctx.configDir, safePath, currentSha256, currentBytes ?? undefined);
-          const changed = currentSha256 !== targetReceipt.beforeSha256;
-          const mutate = changed
-            ? () => {
-                mkdirSync(dirname(safePath), { recursive: true });
-                writeFileSync(safePath, snapshot);
-              }
-            : undefined;
+          const changed = targetReceipt.beforeSha256 === null ? Boolean(st) : currentSha256 !== targetReceipt.beforeSha256;
+          const mutate = !changed
+            ? undefined
+            : snapshot
+              ? () => {
+                  mkdirSync(dirname(safePath), { recursive: true });
+                  writeFileSync(safePath, snapshot);
+                }
+              : () => unlinkSync(safePath);
           const receipt = recordFileReceipt(
             {
-              tool: "write_file",
+              tool: "undo_file",
               path: safePath,
               beforeSha256: currentSha256,
               afterSha256: targetReceipt.beforeSha256,
-              bytes: snapshot.byteLength,
+              bytes: snapshot?.byteLength ?? 0,
               changed,
+              undoneOperationId: targetReceipt.operationId,
             },
             undefined,
             mutate,
@@ -189,10 +197,10 @@ export function registerUndoTool(deps: UndoToolDeps): void {
           auditReceipt(receipt);
           return jsonResult({
             path: safePath,
-            action: "restored_snapshot",
-            restored: true,
+            action: targetReceipt.beforeSha256 === null ? "deleted_created_file" : "restored_snapshot",
+            restored: changed || snapshot !== null,
             undoneOperationId: targetReceipt.operationId,
-            bytesRestored: snapshot.byteLength,
+            ...(snapshot ? { bytesRestored: snapshot.byteLength } : {}),
             receipt,
           });
         });

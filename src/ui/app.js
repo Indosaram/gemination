@@ -207,7 +207,7 @@
       tdTool.textContent = entry.tool;
 
       const tdOk = document.createElement("td");
-      if (entry.ok && (entry.tool === "write_file" || entry.tool === "edit_file")) {
+      if (entry.ok && (entry.tool === "write_file" || entry.tool === "edit_file" || entry.tool === "undo_file")) {
         tdOk.textContent = "영수증 확인";
       } else {
         tdOk.className = entry.ok ? "cell-ok" : "cell-err";
@@ -408,14 +408,18 @@
         details.className = "receipt-details";
         const tool = document.createElement("span");
         tool.className = "muted-meta";
-        tool.textContent = receipt.tool === "write_file" ? "파일 쓰기" : "파일 수정";
+        tool.textContent = receipt.tool === "write_file"
+          ? "파일 쓰기"
+          : receipt.tool === "undo_file"
+            ? "파일 복원"
+            : "파일 수정";
         const outcome = document.createElement("span");
         outcome.className = receipt.changed && !receipt.duplicateOf ? "status-pill is-ok" : "status-pill";
         outcome.textContent = receipt.duplicateOf ? "중복 요청" : receipt.changed ? "변경됨" : "변경 없음";
         const sha = document.createElement("code");
         sha.className = "muted-meta";
-        sha.textContent = `SHA-256 ${receipt.afterSha256.slice(0, 12)}`;
-        sha.title = receipt.afterSha256;
+        sha.textContent = receipt.afterSha256 ? `SHA-256 ${receipt.afterSha256.slice(0, 12)}` : "생성 취소 (삭제됨)";
+        sha.title = receipt.afterSha256 || "";
         const time = document.createElement("time");
         time.className = "muted-meta";
         time.dateTime = receipt.at;

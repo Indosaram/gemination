@@ -14,11 +14,12 @@ import (
 )
 
 type persistedReceipt struct {
-	KeyHex    string `json:"keyHex"`
-	ID        string `json:"id"`
-	Turns     int    `json:"turns"`
-	ReplyHash string `json:"replyHash"`
-	Expires   string `json:"expires"`
+	KeyHex      string `json:"keyHex"`
+	ID          string `json:"id"`
+	Turns       int    `json:"turns"`
+	ReplyHash   string `json:"replyHash"`
+	PromptBytes int    `json:"promptBytes,omitempty"`
+	Expires     string `json:"expires"`
 }
 
 // continuationStorePath stores only salted cryptographic hashes and opaque
@@ -66,8 +67,9 @@ func loadContinuationCache(path string, now time.Time) continuationCache {
 				browserConversation: browserConversation{ID: record.ID, Turns: record.Turns},
 				ReplyHash:           record.ReplyHash,
 			},
-			key:     key,
-			expires: expires,
+			key:         key,
+			promptBytes: record.PromptBytes,
+			expires:     expires,
 		})
 	}
 	if len(cache) > maxContinuationReceipts {
@@ -86,11 +88,12 @@ func saveContinuationCache(path string, cache continuationCache, now time.Time) 
 			continue
 		}
 		records = append(records, persistedReceipt{
-			KeyHex:    hex.EncodeToString(entry.key[:]),
-			ID:        entry.ID,
-			Turns:     entry.Turns,
-			ReplyHash: entry.ReplyHash,
-			Expires:   entry.expires.UTC().Format(time.RFC3339Nano),
+			KeyHex:      hex.EncodeToString(entry.key[:]),
+			ID:          entry.ID,
+			Turns:       entry.Turns,
+			ReplyHash:   entry.ReplyHash,
+			PromptBytes: entry.promptBytes,
+			Expires:     entry.expires.UTC().Format(time.RFC3339Nano),
 		})
 	}
 	if err := writeJSONAtomic(path, records); err != nil {
@@ -129,9 +132,23 @@ func writeJSONAtomic(path string, value any) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameWithRetry(tmpName, path); err != nil {
 		return fmt.Errorf("publish state file: %w", err)
 	}
 	cleanup = false
 	return nil
+}
+
+func renameWithRetry(src, dst string) error {
+	var err error
+	for attempt := range 4 {
+		err = os.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
+		if attempt < 3 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	return err
 }

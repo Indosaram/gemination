@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rename
 import { homedir, tmpdir } from "node:os";
 import { basename, join, posix, win32 } from "node:path";
 import { addApprovedRoot, defaultConfig, getConfigDir, loadConfig, removeApprovedRoot, saveConfig } from "../src/config.ts";
-import { AuditLogger, buildSanitizedChildEnv, canonicalizePath, checkCommandSafety, isPathInside, resolveSafePath, SecurityError, splitAbsolutePath } from "../src/security.ts";
+import { AuditLogger, buildSanitizedChildEnv, canonicalizePath, checkCommandSafety, getSensitiveDeniedPaths, isPathInside, resolveSafePath, SecurityError, splitAbsolutePath } from "../src/security.ts";
 
 let workspaceDir: string;
 let outsideDir: string;
@@ -367,6 +367,26 @@ describe("checkCommandSafety", () => {
         resolveSafePath(join(home, ".NPMRC"), [home], home, { allowMissingLeaf: true, configDir }),
       ).toThrow(SecurityError);
     }
+
+    expect(isPathInside("/Users/alice/.ſsh/id_rsa", "/Users/alice/.ssh", "darwin", true)).toBe(true);
+    expect(isPathInside("C:\\Users\\alice\\.npmrc.", "C:\\Users\\alice\\.npmrc", "win32")).toBe(true);
+    expect(isPathInside("C:\\Users\\alice\\.npmrc::$DATA", "C:\\Users\\alice\\.npmrc", "win32")).toBe(true);
+
+    const darwinDenied = getSensitiveDeniedPaths(configDir, "darwin");
+    expect(darwinDenied.some((p) => p.includes("Brave-Browser"))).toBe(true);
+    expect(darwinDenied.some((p) => p.includes("Microsoft Edge"))).toBe(true);
+    expect(darwinDenied.some((p) => p.includes("Chrome Canary"))).toBe(true);
+    expect(darwinDenied.some((p) => p.endsWith("Safari"))).toBe(true);
+    expect(darwinDenied.some((p) => p.endsWith(join("gemination")))).toBe(true);
+
+    const winDenied = getSensitiveDeniedPaths(configDir, "win32");
+    expect(winDenied.some((p) => p.includes("Chromium"))).toBe(true);
+    expect(winDenied.some((p) => p.includes("Chrome SxS"))).toBe(true);
+
+    const linuxDenied = getSensitiveDeniedPaths(configDir, "linux");
+    expect(linuxDenied.some((p) => p.includes("Brave-Browser"))).toBe(true);
+    expect(linuxDenied.some((p) => p.includes("microsoft-edge"))).toBe(true);
+    expect(linuxDenied.some((p) => p.endsWith(join("state", "gemination")) || p.endsWith("gemination"))).toBe(true);
   });
 });
 

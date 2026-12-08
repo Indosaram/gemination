@@ -1,6 +1,8 @@
 package main
 
 import (
+	"maps"
+
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
 )
 
@@ -26,16 +28,18 @@ func partitionTurnUnits(history []requestMessage) []turnUnit {
 			for _, call := range msg.ToolCalls {
 				pending[call.ID] = struct{}{}
 			}
-			end := i + 1
-			for end < len(history) && len(pending) > 0 {
+			lastToolEnd := i + 1
+			for end := i + 1; end < len(history) && len(pending) > 0; end++ {
 				if history[end].Role == "tool" {
-					delete(pending, history[end].ToolCallID)
+					if _, matched := pending[history[end].ToolCallID]; matched {
+						delete(pending, history[end].ToolCallID)
+						lastToolEnd = end + 1
+					}
 				}
-				end++
 			}
-			if len(pending) == 0 {
-				units = append(units, turnUnit{start: i, end: end})
-				i = end
+			if lastToolEnd > i+1 {
+				units = append(units, turnUnit{start: i, end: lastToolEnd})
+				i = lastToolEnd
 				continue
 			}
 		}
@@ -111,32 +115,69 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 		keptBytes += nextBytes
 	}
 
+	verbatimHead := s.formatted[units[0].start:units[headEnd-1].end]
 	memoryBudgets := []int{min(24<<10, max(1024, maxBytes/6)), 2048, 768, 384}
 	for ; tailStart < len(units); tailStart++ {
 		if tailStart <= headEnd {
 			continue
 		}
-		middleStart := units[headEnd].start
-		middleEnd := units[tailStart-1].end
 		for _, memBudget := range memoryBudgets {
-			memory := buildContextMemory(s.history[middleStart:middleEnd], tailStart-headEnd, memBudget)
-			compacted := make([]map[string]any, 0, len(s.formatted))
-			for _, u := range units[:headEnd] {
-				compacted = append(compacted, s.formatted[u.start:u.end]...)
+			if res, ok := formatCompactedCandidate(s, verbatimHead, units, headEnd, tailStart, memBudget, maxBytes); ok {
+				return res, true
 			}
-			compacted = append(compacted, map[string]any{"role": "system", "content": memory})
-			for _, u := range units[tailStart:] {
-				compacted = append(compacted, s.formatted[u.start:u.end]...)
-			}
-			prompt := app.FormatPrompt(compacted, s.tools.definitions, s.tools.choice, s.tools.nonce)
-			if len(prompt) <= maxBytes {
-				return compactionResult{
-					prompt:            prompt,
-					compactedTurns:    tailStart - headEnd,
-					compactedMessages: middleEnd - middleStart,
-				}, true
+		}
+	}
+
+	if shrunkHead, ok := shrinkPinnedUserHead(s, units, headEnd, maxBytes); ok {
+		for _, memBudget := range []int{768, 384} {
+			if res, ok := formatCompactedCandidate(s, shrunkHead, units, headEnd, len(units)-1, memBudget, maxBytes); ok {
+				return res, true
 			}
 		}
 	}
 	return compactionResult{}, false
+}
+
+func formatCompactedCandidate(s submission, head []map[string]any, units []turnUnit, headEnd, tailStart, memBudget, maxBytes int) (compactionResult, bool) {
+	middleStart := units[headEnd].start
+	middleEnd := units[tailStart-1].end
+	memory := buildContextMemory(s.history[middleStart:middleEnd], tailStart-headEnd, memBudget)
+	compacted := make([]map[string]any, 0, len(head)+1+len(s.formatted)-units[tailStart].start)
+	compacted = append(compacted, head...)
+	compacted = append(compacted, map[string]any{"role": "system", "content": memory})
+	for _, u := range units[tailStart:] {
+		compacted = append(compacted, s.formatted[u.start:u.end]...)
+	}
+	prompt := app.FormatPrompt(compacted, s.tools.definitions, s.tools.choice, s.tools.nonce)
+	if len(prompt) > maxBytes {
+		return compactionResult{}, false
+	}
+	return compactionResult{
+		prompt:            prompt,
+		compactedTurns:    tailStart - headEnd,
+		compactedMessages: middleEnd - middleStart,
+	}, true
+}
+
+func shrinkPinnedUserHead(s submission, units []turnUnit, headEnd, maxBytes int) ([]map[string]any, bool) {
+	if headEnd <= 0 {
+		return nil, false
+	}
+	userIdx := units[headEnd-1].start
+	if s.history[userIdx].Role != "user" {
+		return nil, false
+	}
+	capBytes := max(256, maxBytes/6)
+	raw, ok := s.formatted[userIdx]["content"].(string)
+	if !ok || len(raw) <= capBytes {
+		return nil, false
+	}
+	head := make([]map[string]any, 0, units[headEnd-1].end-units[0].start)
+	for _, msg := range s.formatted[units[0].start:units[headEnd-1].end] {
+		head = append(head, msg)
+	}
+	cloned := maps.Clone(s.formatted[userIdx])
+	cloned["content"] = truncateUTF8Prefix(raw, capBytes) + "\n...[initial message truncated]"
+	head[len(head)-1] = cloned
+	return head, true
 }

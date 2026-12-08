@@ -9,8 +9,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
-import { getAccountsBaseDir } from "./accounts.ts";
+import { join, resolve } from "node:path";
 import { ensureDirSecure } from "./config.ts";
 import { sha256 } from "./file-receipts.ts";
 
@@ -27,7 +26,7 @@ interface SnapshotEntry {
 }
 
 export function getSnapshotDir(configDir: string): string {
-  return join(getAccountsBaseDir(configDir), SNAPSHOT_DIRNAME);
+  return join(resolve(configDir), SNAPSHOT_DIRNAME);
 }
 
 function pruneSnapshots(dir: string, keepPath?: string): void {
@@ -49,7 +48,11 @@ function pruneSnapshots(dir: string, keepPath?: string): void {
     const entry = entries[idx];
     if (!entry) continue;
     if (idx >= MAX_SNAPSHOT_COUNT || keptBytes + entry.size > MAX_SNAPSHOT_TOTAL_BYTES) {
-      rmSync(entry.path, { force: true });
+      try {
+        rmSync(entry.path, { force: true });
+      } catch {
+        // Ignore transient OS locks on older snapshot blobs.
+      }
       continue;
     }
     keptBytes += entry.size;
@@ -94,7 +97,7 @@ export function captureFileSnapshot(
     renameSync(tmp, dest);
   } catch (err) {
     rmSync(tmp, { force: true });
-    if (existsSync(dest)) return true;
+    if (hasFileSnapshot(configDir, beforeSha256)) return true;
     throw err;
   }
   pruneSnapshots(dir, dest);

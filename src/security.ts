@@ -17,7 +17,7 @@ import {
   splitAbsolutePath,
   type OnDiskNameCache,
 } from "./canonical-path.ts";
-import { dedicatedProfileCheck, egoUserDataDir } from "./chromium-settings.ts";
+import { chromiumUserDataRoots, dedicatedProfileCheck, egoUserDataDir } from "./chromium-settings.ts";
 import { ensureDirSecure, expandTilde } from "./config.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 import { SecurityError } from "./security-error.ts";
@@ -81,6 +81,14 @@ function tryLstat(target: string): Stats | null {
   }
 }
 
+function normalizeWin32ComparisonPath(resolvedPath: string): string {
+  const { root, segments } = splitAbsolutePath(resolvedPath, win32);
+  const cleaned = segments
+    .map((segment) => segment.replace(/:.*$/, "").replace(/[. ]+$/, ""))
+    .filter(Boolean);
+  return `${root}${cleaned.join(win32.sep)}`;
+}
+
 export function isPathInside(
   candidate: string,
   parent: string,
@@ -90,6 +98,10 @@ export function isPathInside(
   const pathImpl = targetPlatform === "win32" ? win32 : posix;
   let normCandidate = pathImpl.resolve(candidate);
   let normParent = pathImpl.resolve(parent);
+  if (targetPlatform === "win32") {
+    normCandidate = normalizeWin32ComparisonPath(normCandidate);
+    normParent = normalizeWin32ComparisonPath(normParent);
+  }
   if (caseInsensitive) {
     normCandidate = foldForComparison(normCandidate);
     normParent = foldForComparison(normParent);
@@ -104,6 +116,7 @@ export function getSensitiveDeniedPaths(
   targetPlatform: string = process.platform,
 ): string[] {
   const home = homedir();
+  const stateHome = process.env.XDG_STATE_HOME?.trim() || join(home, ".local", "state");
   const candidates = [
     join(home, ".ssh"),
     join(home, ".gnupg"),
@@ -111,6 +124,7 @@ export function getSensitiveDeniedPaths(
     join(home, ".config", "gh"),
     join(home, ".config", "gcloud"),
     join(home, ".config", "gemination"),
+    join(stateHome, "gemination"),
     join(home, ".kube"),
     join(home, ".docker"),
     join(home, ".npmrc"),
@@ -118,6 +132,7 @@ export function getSensitiveDeniedPaths(
     join(home, ".git-credentials"),
     configDir,
     getAccountsBaseDir(configDir),
+    ...chromiumUserDataRoots(targetPlatform),
   ];
   const dedicatedProfile = process.env.GEMINATION_BROWSER_PROFILE_DIR;
   if (dedicatedProfile && isAbsolute(dedicatedProfile)) candidates.push(dedicatedProfile);
@@ -127,24 +142,18 @@ export function getSensitiveDeniedPaths(
   if (targetPlatform === "darwin") {
     candidates.push(
       join(home, "Library", "Keychains"),
-      join(home, "Library", "Application Support", "Google", "Chrome"),
+      join(home, "Library", "Safari"),
       "/etc/shadow",
       "/etc/sudoers",
     );
   } else if (targetPlatform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
     const appData = process.env.APPDATA?.trim() || join(home, "AppData", "Roaming");
     candidates.push(
-      join(localAppData, "Google", "Chrome", "User Data"),
-      join(localAppData, "Microsoft", "Edge", "User Data"),
-      join(localAppData, "BraveSoftware", "Brave-Browser", "User Data"),
       join(appData, "gemination"),
       "C:\\Windows\\System32\\config",
     );
   } else {
     candidates.push(
-      join(home, ".config", "google-chrome"),
-      join(home, ".config", "chromium"),
       join(home, ".local", "share", "keyrings"),
       "/etc/shadow",
       "/etc/sudoers",
@@ -179,6 +188,13 @@ function resolveTargetPath(
 ): string {
   if (depth > MAX_SYMLINK_HOPS) {
     throw new SecurityError(`Too many symbolic links while resolving path: ${originalInput}`);
+  }
+  if (process.platform === "win32") {
+    for (const seg of splitAbsolutePath(absoluteTarget, win32).segments) {
+      if (seg.includes(":") || /[. ]$/.test(seg)) {
+        throw new SecurityError(`Invalid Windows path segment in ${originalInput}`);
+      }
+    }
   }
 
   const directStat = tryLstat(absoluteTarget);

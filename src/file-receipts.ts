@@ -60,6 +60,12 @@ function hashFile(path: string): { readonly hash: Hash; readonly bytes: number }
   }
 }
 
+export function hashFileStat(path: string): { readonly sha256: string; readonly bytes: number } | null {
+  const existing = hashFile(path);
+  if (!existing) return null;
+  return { sha256: existing.hash.digest("hex"), bytes: existing.bytes };
+}
+
 export function fingerprintFileWrite(path: string, content: Uint8Array, append: boolean): FileWriteFingerprint {
   const contentSha256 = sha256(content);
   const existing = hashFile(path);
@@ -119,7 +125,7 @@ function recordFileReceipt(
     journal.append({ ...withRequest({ ...recorded, operationId, at: new Date().toISOString() }), pending: true });
     mutate();
     // Another writer outside this lock may have changed the file meanwhile; then the pending record stays.
-    if (hashFile(effect.path)?.hash.digest("hex") !== effect.afterSha256) {
+    if ((hashFile(effect.path)?.hash.digest("hex") ?? null) !== effect.afterSha256) {
       throw new Error(
         `${effect.path} changed while this write was in progress; check the file and overwrite it with write_file before changing it again`,
       );

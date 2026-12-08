@@ -3,7 +3,7 @@ import { CdpPipe } from "./cdp-pipe.ts";
 import { ChromiumLocator } from "./cdp-locator.ts";
 import { BrowserDriverError } from "./page-driver.ts";
 
-const frame = z.object({ id: z.string(), parentId: z.string().optional(), url: z.string(), urlFragment: z.string().optional() });
+const frame = z.object({ id: z.string(), parentId: z.string().optional(), loaderId: z.string().optional(), url: z.string(), urlFragment: z.string().optional() });
 const objectId = z.object({ objectId: z.string() });
 const evaluation = z.object({ result: z.object({ value: z.unknown() }), exceptionDetails: z.unknown().optional() });
 const accessibilityNodes = z.object({ nodes: z.array(z.object({ ignored: z.boolean(), name: z.object({ value: z.string() }).optional(), backendDOMNodeId: z.number().optional() })) });
@@ -23,6 +23,7 @@ type BrowserAccount = { readonly email: string; readonly refusal: Refusal };
 export class ChromiumTab {
   private address = "about:blank";
   private frameId = "";
+  private loaderId = "";
   private context?: Promise<number>;
   private listeners: (() => void)[] = [];
   private closed = false;
@@ -33,18 +34,22 @@ export class ChromiumTab {
     const tab = new ChromiumTab(pipe, targetId, sessionId, account);
     tab.listeners.push(tab.on("Page.frameNavigated", data => {
       const { frame: current } = z.object({ frame }).parse(data);
-      if (!current.parentId) {
-        tab.frameId = current.id;
-        tab.context = undefined;
-        tab.observe(current.url + (current.urlFragment ?? ""));
-      }
+      if (!current.parentId) tab.syncFrame(current);
     }), tab.on("Page.navigatedWithinDocument", data => {
       const { frameId, url } = z.object({ frameId: z.string(), url: z.string() }).parse(data);
       if (frameId === tab.frameId) tab.observe(url);
     }));
     await tab.send("Page.enable");
-    tab.frameId = (await tab.mainFrame()).id;
+    tab.syncFrame(await tab.mainFrame());
     return tab;
+  }
+  private syncFrame(current: { readonly id: string; readonly loaderId?: string; readonly url: string; readonly urlFragment?: string }) {
+    if (current.id !== this.frameId || (current.loaderId && current.loaderId !== this.loaderId)) {
+      this.frameId = current.id;
+      if (current.loaderId) this.loaderId = current.loaderId;
+      this.context = undefined;
+    }
+    this.observe(current.url + (current.urlFragment ?? ""));
   }
   // The main frame, with the loader of the document it has committed.
   private async mainFrame() {
@@ -82,7 +87,7 @@ export class ChromiumTab {
       await Bun.sleep(25);
       current = await this.mainFrame();
     }
-    this.observe(current.url + (current.urlFragment ?? ""));
+    this.syncFrame(current);
     this.available();
   }
   async snapshot() {

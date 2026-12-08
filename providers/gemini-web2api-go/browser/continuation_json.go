@@ -42,7 +42,7 @@ func receiptValue(d *json.Decoder, foldKeys bool) (any, bool) {
 				return nil, false
 			}
 			seen[name] = true
-			object[key], ok = receiptValue(d, foldKeys)
+			object[name], ok = receiptValue(d, foldKeys)
 			if !ok {
 				return nil, false
 			}

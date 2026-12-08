@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -98,18 +98,38 @@ describe("undo_file and recovery hints", () => {
     }
   });
 
-  test("deletes newly created file when undoing a creation receipt", async () => {
+  test("deletes created file on multi-step backward undo and blocks post-receipt symlink swaps", async () => {
     const { client, close } = await connectClient();
     try {
-      const createdPath = join(workspaceDir, "fresh.txt");
-      await client.callTool({ name: "write_file", arguments: { path: "fresh.txt", content: "hello\n" } });
-      expect(existsSync(createdPath)).toBe(true);
+      const chainPath = join(workspaceDir, "chain.txt");
+      await client.callTool({ name: "write_file", arguments: { path: "chain.txt", content: "v1\n" } });
+      await client.callTool({ name: "edit_file", arguments: { path: "chain.txt", target: "v1", replacement: "v2" } });
+      expect(readFileSync(chainPath, "utf8")).toBe("v2\n");
 
-      const res = await client.callTool({ name: "undo_file", arguments: { path: "fresh.txt" } });
-      const payload = parseToolPayload(res);
-      expect(payload.action).toBe("deleted_created_file");
-      expect(payload.restored).toBe(true);
-      expect(existsSync(createdPath)).toBe(false);
+      const firstUndo = parseToolPayload(await client.callTool({ name: "undo_file", arguments: { path: "chain.txt" } }));
+      expect(firstUndo.action).toBe("restored_snapshot");
+      expect(readFileSync(chainPath, "utf8")).toBe("v1\n");
+
+      const secondUndo = parseToolPayload(await client.callTool({ name: "undo_file", arguments: { path: "chain.txt" } }));
+      expect(secondUndo.action).toBe("deleted_created_file");
+      expect(secondUndo.restored).toBe(true);
+      expect(existsSync(chainPath)).toBe(false);
+
+      const listAfter = parseToolPayload(await client.callTool({ name: "undo_file", arguments: { action: "list", path: "chain.txt" } }));
+      expect(listAfter.count).toBe(0);
+
+      mkdirSync(join(workspaceDir, "swapdir"), { recursive: true });
+      mkdirSync(join(workspaceDir, "realdir"), { recursive: true });
+      writeFileSync(join(workspaceDir, "realdir", "victim.txt"), "keep\n", "utf8");
+      const swapWrite = parseToolPayload(await client.callTool({ name: "write_file", arguments: { path: "swapdir/victim.txt", content: "temp\n" } }));
+      const swapReceipt = jsonObjectSchema.parse(swapWrite.receipt);
+      const swapOpId = String(swapReceipt.operationId);
+      rmSync(join(workspaceDir, "swapdir"), { recursive: true, force: true });
+      symlinkSync(join(workspaceDir, "realdir"), join(workspaceDir, "swapdir"), process.platform === "win32" ? "junction" : "dir");
+
+      const swapped = await client.callTool({ name: "undo_file", arguments: { operationId: swapOpId, force: true } });
+      expect(swapped.isError).toBe(true);
+      expect(readFileSync(join(workspaceDir, "realdir", "victim.txt"), "utf8")).toBe("keep\n");
     } finally {
       await close();
     }

@@ -79,16 +79,19 @@ func (g *gateway) handler() http.Handler {
 	return mux
 }
 
-func (g *gateway) fitPrompt(request submission, rawPrompt string, receipt *continuationReceipt) (string, compactionResult, *apiError) {
+func (g *gateway) fitPrompt(request submission, rawPrompt string, receipt *continuationReceipt) (string, *continuationReceipt, compactionResult, *apiError) {
 	if len(rawPrompt) <= g.maxPromptBytes {
-		return rawPrompt, compactionResult{}, nil
+		return rawPrompt, receipt, compactionResult{}, nil
 	}
-	if receipt == nil && g.compactionEnabled {
+	if g.compactionEnabled {
 		if compacted, ok := compactSubmission(request, g.maxPromptBytes); ok {
-			return compacted.prompt, compacted, nil
+			if receipt != nil && g.receipts.consume(receipt.key) {
+				saveContinuationCache(g.continuationPath, g.receipts, g.now())
+			}
+			return compacted.prompt, nil, compacted, nil
 		}
 	}
-	return "", compactionResult{}, promptTooLongError(g.maxPromptBytes)
+	return "", nil, compactionResult{}, promptTooLongError(g.maxPromptBytes)
 }
 
 func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
@@ -115,8 +118,11 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, browserBusy)
 		return
 	}
+	if g.continuationPath != "" {
+		g.receipts = loadContinuationCache(g.continuationPath, g.now())
+	}
 	selected, receipt := request.selectPrompt(g.receipts, choice, g.now())
-	prompt, compacted, problem := g.fitPrompt(request, selected, receipt)
+	prompt, receipt, compacted, problem := g.fitPrompt(request, selected, receipt)
 	if problem != nil {
 		writeAPIError(w, problem)
 		return
@@ -141,15 +147,26 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer lease.Close()
+	if g.continuationPath != "" {
+		g.receipts = loadContinuationCache(g.continuationPath, g.now())
+		selected, receipt = request.selectPrompt(g.receipts, choice, g.now())
+		prompt, receipt, compacted, problem = g.fitPrompt(request, selected, receipt)
+		if problem != nil {
+			writeAPIError(w, problem)
+			return
+		}
+	}
 	var continuation *browserContinuation
+	priorPromptBytes := 0
 	if receipt != nil {
 		if g.now().Before(receipt.expires) {
 			continuation = &receipt.browserContinuation
+			priorPromptBytes = receipt.promptBytes
 		} else {
 			// The spacing wait can outlive the receipt.
 			receipt = nil
 			compacted = compactionResult{}
-			prompt, compacted, problem = g.fitPrompt(request, request.prompt, nil)
+			prompt, _, compacted, problem = g.fitPrompt(request, request.prompt, nil)
 			if problem != nil {
 				writeAPIError(w, problem)
 				return
@@ -223,12 +240,22 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
 		return
 	}
+	effectivePromptBytes := len(prompt)
+	if continuation != nil {
+		if priorPromptBytes > 0 {
+			effectivePromptBytes = priorPromptBytes + len(prompt)
+		} else {
+			effectivePromptBytes = max(len(request.prompt), len(prompt))
+		}
+	}
+	msg := completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
+	usage, completionBytes := estimateCompletionUsage(effectivePromptBytes, msg)
 	// A rejection note exists only in the public transcript. Replay that transcript
 	// on the next request so Gemini sees which calls did not run.
 	if !parsed.hasRejectionNote {
 		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
 		replyHash := sha256.Sum256([]byte(reply.text))
-		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, g.now()) {
+		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, effectivePromptBytes+completionBytes, g.now()) {
 			saveContinuationCache(g.continuationPath, g.receipts, g.now())
 		}
 	}
@@ -240,41 +267,5 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	if compacted.compactedTurns > 0 {
 		w.Header().Set("X-Gemination-Compacted-Turns", strconv.Itoa(compacted.compactedTurns))
 	}
-	msg := completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
-	usage := estimateCompletionUsage(prompt, msg)
 	writeCompletion(w, request.stream, request.includeUsage, request.model, msg, usage)
-}
-
-var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_error", "google_sorry_cooldown", "Google reported unusual traffic from this network; no account sends until the cooldown ends."}
-
-// refuseDuringCooldown answers 429 without reaching Gemini while the network
-// or the account cools down.
-func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
-	if wait := g.googleCooldown(); wait > 0 {
-		refuseRetry(w, wait)
-		writeAPIError(w, googleSorryCooldown)
-		return true
-	}
-	if wait := g.errorCooldownUntil.Sub(g.now()); wait > 0 {
-		refuseRetry(w, wait)
-		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "gemini_error_cooldown", "Gemini ended consecutive turns with an error message; the account is cooling down."})
-		return true
-	}
-	return false
-}
-
-// holdUntil keeps the request from Gemini until the time until. It reports
-// false when the client went away or a cooldown began meanwhile, because
-// another gateway on this machine may have met Google's page.
-func (g *gateway) holdUntil(w http.ResponseWriter, r *http.Request, until time.Time) bool {
-	wait := until.Sub(g.now())
-	if wait <= 0 {
-		return true
-	}
-	select {
-	case <-time.After(wait):
-	case <-r.Context().Done():
-		return false
-	}
-	return !g.refuseDuringCooldown(w)
 }
