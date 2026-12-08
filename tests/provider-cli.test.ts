@@ -400,10 +400,18 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows creates the
   const created = join(base, "new");
   const served = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(created, "profile")], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
   const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const accounts = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-Command",
-    "(Get-Acl -LiteralPath $env:GEMINATION_TEST_PATH).Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }"],
-  { env: { ...process.env, GEMINATION_TEST_PATH: created }, stdout: "pipe", stderr: "ignore" }).stdout.toString().split(/\r?\n/).filter(Boolean);
-  expect({ exitCode: served.exitCode, everyone: accounts.includes("S-1-1-0") }).toEqual({ exitCode: 0, everyone: false });
+  const listAccess = Buffer.from(`$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.SecurityIdentifier]
+'user ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+foreach ($rule in (Get-Acl -LiteralPath $env:GEMINATION_TEST_PATH).GetAccessRules($true, $true, $sid)) { $rule.IdentityReference.Value }`, "utf16le").toString("base64");
+  const read = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", listAccess],
+    { env: { ...process.env, GEMINATION_TEST_PATH: created }, stdout: "pipe", stderr: "pipe" });
+  const lines = read.stdout.toString().split(/\r?\n/).filter(Boolean);
+  const user = lines.find(line => line.startsWith("user "))?.slice(5);
+  const accounts = lines.filter(line => !line.startsWith("user "));
+  // The list must show the user's own entry, so an unreadable list cannot pass.
+  expect({ exitCode: served.exitCode, read: read.exitCode, listsUser: user !== undefined && accounts.includes(user) }).toEqual({ exitCode: 0, read: 0, listsUser: true });
+  expect(accounts).not.toContain("S-1-1-0");
 }, 30_000);
 
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
