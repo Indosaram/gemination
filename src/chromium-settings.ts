@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync, type Stats } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 import { canonicalizePath, foldForComparison, getErrnoCode, normalizeWin32ComparisonPath } from "./canonical-path.ts";
@@ -173,6 +173,8 @@ const checkTooSlow = "Checking the files of the dedicated browser profile took l
 const parentShared = "Other users can change a folder above the dedicated browser profile. Choose a location whose folders only you can change.";
 const sharedVolume = "The dedicated browser profile is on a volume that ignores ownership, so every user of this Mac can open it. Choose a volume that keeps ownership; see GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION in the README for a Mac that only you use.";
 const unverifiedVolume = "Could not verify that the volume of the dedicated browser profile keeps ownership.";
+const networkFolder = "Keep the dedicated browser profile on a drive of this computer, not in a network folder.";
+const missingDrive = "The drive of the dedicated browser profile does not exist. Choose a folder on a drive of this computer.";
 const unsafeLocationWarning = "Warning: GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION=1 skips the checks that keep other users of this Mac from opening or replacing the dedicated browser profile: that its volume keeps ownership and that no other user can change a folder above it. Use it only on a Mac that no one else uses.";
 const unsafeLocationSetting = z.enum(["", "1"]).optional();
 
@@ -195,7 +197,9 @@ type ProfileAccess = "check" | "claim" | "create";
 // read at its target and which the walk never follows. No other account may
 // add, remove or rename entries in a parent or change its access list; at a
 // volume root, where every signed-in user may create folders, it may only add
-// them. A claim replaces the profile's access list with full control for the
+// them. The path names the folder that Windows opens (see dedicatedDirectory),
+// so its root is a volume root, not a folder that a drive letter stands for.
+// A claim replaces the profile's access list with full control for the
 // user, Administrators and SYSTEM, as Windows protects a user profile folder;
 // a new profile and each missing parent are created with that list, so no
 // other account can open them in between. Exit 3: another owner; 4: another
@@ -363,17 +367,25 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   if (unsafeProfileLocation() && process.platform === "darwin") console.warn(unsafeLocationWarning);
   // macOS app-data protection can refuse to open another browser's folder
   // (EPERM) while its name still reads; a folder that is no link then
-  // resolves through its parent.
+  // resolves through its parent. Windows names the folder that it opens
+  // through a junction, or a drive letter that subst or a network mapping
+  // made: by the drive letter of its volume, or in a network share by its UNC
+  // path. A missing drive ends at its root.
   const canonical = (dir: string): string => {
-    if (!existsSync(dir)) return join(canonical(dirname(dir)), basename(dir));
+    if (!existsSync(dir)) return dirname(dir) === dir ? dir : join(canonical(dirname(dir)), basename(dir));
     try {
-      return canonicalizePath(dir);
+      return process.platform === "win32" ? realpathSync.native(dir) : canonicalizePath(dir);
     } catch (error) {
       if (getErrnoCode(error) !== "EPERM" || lstatSync(dir).isSymbolicLink() || dirname(dir) === dir) throw error;
       return join(canonical(dirname(dir)), basename(dir));
     }
   };
   const dir = canonical(resolve(path));
+  if (process.platform === "win32") {
+    // The computer that holds a network folder decides who may change it.
+    if (dir.startsWith("\\\\")) throw new ProviderError(networkFolder);
+    if (!existsSync(parse(dir).root)) throw new ProviderError(missingDrive);
+  }
   // Never create or claim a directory *inside* a daily browser profile,
   // including nonstandard roots and their numbered profiles. Names only.
   if (dir === canonical(homedir()) || dirname(dir) === dir) throw new ProviderError("Choose a new dedicated directory, not a home or volume root.");
