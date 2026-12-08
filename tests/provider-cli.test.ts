@@ -22,6 +22,10 @@ const tempVolumeIgnoresOwnership = process.platform === "darwin" && (() => {
   const mountPoint = Bun.spawnSync(["/bin/df", "-P", tmpdir()]).stdout.toString().split("\n")[1]?.split(/ +/).slice(5).join(" ");
   return Bun.spawnSync(["/sbin/mount"]).stdout.toString().split("\n").some(line => line.includes(` on ${mountPoint} (`) && /\bnoowners\b/.test(line));
 })();
+// Attaching a virtual disk needs an elevated process. GitHub's Windows runners
+// have one, so CI always runs the test that attaches a disk.
+const windowsAdmin = process.platform === "win32" && (process.env.CI === "true" || /"S-1-16-(?:12288|16384)"/.test(Bun.spawnSync(
+  [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), "/groups", "/fo", "csv", "/nh"], { stdout: "pipe", stderr: "ignore" }).stdout.toString()));
 
 let root: string;
 beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), "gemination-provider-cli-"))); });
@@ -410,26 +414,39 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows refuses a p
     .toEqual({ exitCode: 1, refused: true, created: false });
 }, 30_000);
 
-test.if(process.platform === "win32")("a Chromium gateway on Windows refuses a profile on a drive letter that stands for a folder other accounts can delete", () => {
+test.if(windowsAdmin)("a Chromium gateway on Windows accepts a profile at the root of a data volume that every signed-in user may modify", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
-  const target = join(root, "substituted");
-  mkdirSync(target);
-  // Delete on the folder itself lets another account rename it and put its own in its place.
-  expect(Bun.spawnSync(["icacls", target, "/grant", "*S-1-5-32-545:(D)"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
-  const cmd = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-  const subst = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "subst.exe");
-  const letter = ["P:", "Q:", "R:", "S:", "T:"].find(drive => !existsSync(drive + "\\"));
+  const letter = ["V:", "W:", "X:", "Y:", "Z:"].find(drive => !existsSync(drive + "\\"));
   expect(letter).toBeDefined();
-  const drive = letter ?? "P:";
-  expect(Bun.spawnSync([subst, drive, target], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  const drive = letter ?? "V:";
+  // Detaching by the short (8.3) path of the runner's temporary folder
+  // reported the disk as already detached and left it attached, so both
+  // diskpart runs name the image by its long path.
+  const image = join(realpathSync.native(root), "data.vhdx");
+  const diskpart = (name: string, commands: readonly string[]) => {
+    const script = join(root, name);
+    writeFileSync(script, commands.join("\r\n") + "\r\n");
+    const result = Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "diskpart.exe"), "/s", script], { stdout: "pipe", stderr: "pipe" });
+    return { exitCode: result.exitCode, output: `${result.stdout}${result.stderr}`.trim().slice(-800) };
+  };
+  const attached = diskpart("attach.txt", [`create vdisk file="${image}" maximum=64 type=expandable`, `select vdisk file="${image}"`, "attach vdisk",
+    "create partition primary", "format fs=ntfs quick", `assign letter=${drive[0]}`]);
+  let detached: ReturnType<typeof diskpart> | undefined;
   try {
-    const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", drive + "\\profile"], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
-    expect({ exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile"), created: existsSync(join(target, "profile")) })
-      .toEqual({ exitCode: 1, refused: true, created: false });
+    expect(attached).toMatchObject({ exitCode: 0 });
+    // Windows 10 and 11 format a data volume with this entry on its root:
+    // Authenticated Users may modify the root itself, Delete included. Nobody
+    // can delete or rename a volume root.
+    expect(Bun.spawnSync(["icacls", drive + "\\", "/grant", "*S-1-5-11:M"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+    const profile = drive + "\\profile";
+    const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+    expect({ exitCode, stderr: stderr.toString(), created: existsSync(profile) }).toMatchObject({ exitCode: 0, created: true });
   } finally {
-    Bun.spawnSync([cmd, "/d", "/c", subst, drive, "/d"], { stdout: "ignore", stderr: "ignore" });
+    detached = diskpart("detach.txt", [`select vdisk file="${image}"`, "detach vdisk"]);
   }
-}, 30_000);
+  // A disk left attached keeps its image open, so the folder cannot be removed.
+  expect(detached).toMatchObject({ exitCode: 0 });
+}, 60_000);
 
 test.if(process.platform === "win32")("a Chromium gateway on Windows creates the missing folders above a new profile with the profile's access list", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");

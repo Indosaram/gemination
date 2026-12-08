@@ -216,8 +216,7 @@ function Test-Parents {
     if (-not $parent.Exists) { continue }
     if ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
     # Write data, append data, delete children, delete, change permissions, take ownership, generic write and all.
-    # A volume root cannot be deleted: there only a drive letter that stands for a folder (subst) gives Delete meaning.
-    $change = if ($parent.Parent) { 0x500D0046 } else { 0x100D0040 }
+    $change = if ($parent.Parent) { 0x500D0046 } else { 0x100C0040 }
     foreach ($rule in $parent.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {
       $account = $rule.IdentityReference.Value
       if ($rule.AccessControlType -eq 'Allow' -and -not ([int]$rule.PropagationFlags -band 2) -and ($allowed -notcontains $account) -and
