@@ -56,3 +56,25 @@ func TestChromiumDriverKeepsAccountLeaseAndScopesChildEnvironment(t *testing.T) 
 		})
 	}
 }
+
+func TestChromiumDriverReceivesOnlyAnExplicitUnsafeProfileLocation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GEMINATION_BROWSER", "chrome")
+	t.Setenv("GEMINATION_CHROME_BIN", filepath.Join(dir, "chrome"))
+	t.Setenv("GEMINATION_BROWSER_PROFILE_DIR", filepath.Join(dir, "dedicated"))
+	t.Setenv("GEMINATION_BROWSER_HEADLESS", "0")
+	t.Setenv("GEMINATION_ASIDE_PROFILE", "")
+	const setting = "GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION"
+	tests := []struct {
+		value     string
+		forwarded bool
+		refused   bool
+	}{{"", false, false}, {"1", true, false}, {"yes", false, true}}
+	for _, test := range tests {
+		t.Setenv(setting, test.value)
+		env, err := driverBindingEnv()
+		if (err != nil) != test.refused || slices.Contains(env, setting+"=1") != test.forwarded {
+			t.Fatalf("%s=%q: driver environment %q, error %v", setting, test.value, env, err)
+		}
+	}
+}
