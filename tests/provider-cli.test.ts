@@ -410,6 +410,27 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows refuses a p
     .toEqual({ exitCode: 1, refused: true, created: false });
 }, 30_000);
 
+test.if(process.platform === "win32")("a Chromium gateway on Windows refuses a profile on a drive letter that stands for a folder other accounts can delete", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const target = join(root, "substituted");
+  mkdirSync(target);
+  // Delete on the folder itself lets another account rename it and put its own in its place.
+  expect(Bun.spawnSync(["icacls", target, "/grant", "*S-1-5-32-545:(D)"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  const cmd = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+  const subst = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "subst.exe");
+  const letter = ["P:", "Q:", "R:", "S:", "T:"].find(drive => !existsSync(drive + "\\"));
+  expect(letter).toBeDefined();
+  const drive = letter ?? "P:";
+  expect(Bun.spawnSync([subst, drive, target], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  try {
+    const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", drive + "\\profile"], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+    expect({ exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile"), created: existsSync(join(target, "profile")) })
+      .toEqual({ exitCode: 1, refused: true, created: false });
+  } finally {
+    Bun.spawnSync([cmd, "/d", "/c", subst, drive, "/d"], { stdout: "ignore", stderr: "ignore" });
+  }
+}, 30_000);
+
 test.if(process.platform === "win32")("a Chromium gateway on Windows creates the missing folders above a new profile with the profile's access list", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
   const base = join(root, "base");
