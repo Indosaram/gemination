@@ -211,8 +211,9 @@ type ProfileAccess = "check" | "claim" | "create";
 // other account can open them in between. Exit 3: another owner; 4: another
 // account can open the profile; 5: the profile to create exists, or the one to
 // claim is missing; 6: another account can change a parent; 7: a link in the
-// profile; 8: a parent that is a reparse point; 9: a parent that is no folder
-// or is gone after Create made it, or a profile to check that is gone.
+// profile; 8: a parent that is a reparse point; 9: a parent that is no folder,
+// or is missing although the profile exists or Create made it, or a profile
+// to check that is gone.
 // CREATOR OWNER and OWNER RIGHTS stand for the trusted owner; app container
 // SIDs (S-1-15-) for the user's sandboxed processes. Encoded, so no
 // command-line quoting reaches it.
@@ -224,7 +225,8 @@ $allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 $access = $env:GEMINATION_PROFILE_ACCESS
 $dir = [System.IO.DirectoryInfo]::new($env:GEMINATION_PROFILE_PATH)
 # Attributes are the entry's own, not those of where a link leads, and -1 for
-# a missing name; once Create has run ($made), every parent exists.
+# a missing name. Only a run that has yet to create the profile may skip one:
+# once the profile exists or Create has run ($made), every parent exists.
 function Test-Parents($made) {
   for ($parent = $dir.Parent; $parent; $parent = $parent.Parent) {
     $attributes = [int]$parent.Attributes
