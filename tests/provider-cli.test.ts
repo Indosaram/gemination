@@ -275,8 +275,9 @@ test("a Chromium gateway passes an explicit unsafe profile location setting to i
   const allowed = serve("1").exitCode;
   const forwarded = readFileSync(report, "utf8");
   rmSync(report);
-  const misspelled = serve("yes").exitCode;
-  expect({ allowed, forwarded, misspelled, started: existsSync(report) }).toEqual({ allowed: 0, forwarded: "1", misspelled: 1, started: false });
+  const misspelled = serve("yes");
+  expect({ allowed, forwarded, misspelled: { exitCode: misspelled.exitCode, refused: misspelled.stderr.toString().includes("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION must be 1 or unset") }, started: existsSync(report) })
+    .toEqual({ allowed: 0, forwarded: "1", misspelled: { exitCode: 1, refused: true }, started: false });
 }, 30_000);
 
 test.if(tempVolumeIgnoresOwnership)("a Chromium gateway refuses a profile on a volume that ignores ownership unless a single-user Mac allows it", () => {
