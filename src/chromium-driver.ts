@@ -1,9 +1,31 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createContext, Script } from "node:vm";
+import { z } from "zod";
 import { CdpPipe, type ChromiumLaunch } from "./cdp-pipe.ts";
 import { ChromiumTab, type Refusal } from "./cdp-tab.ts";
 import { chromiumBinding, dedicatedDirectory } from "./chromium-settings.ts";
 import { BrowserDriverError, driverMain, pageFailure, type BrowserSession, type ReplOptions } from "./page-driver.ts";
+import { ProviderError } from "./provider-release.ts";
+
+// The profile a session checks and opens. ego lite opens only a profile that
+// 'provider login' prepared.
+export type ChromiumProfile = ChromiumLaunch & { readonly requireOwned: boolean };
+// Exit status for a refused profile; the gateway answers 503 browser_profile_refused.
+const profileRefusedExit = 78;
+// The page program's own confirmation of Google's refusal, such as a
+// challenge in the document that no tab address shows.
+const programSorry = z.object({ googleSorry: z.literal(true) });
+
+// Each refusal names its remedy when the gateway starts. A request reports one
+// code, and no browser starts.
+function checkedProfile({ profileDir, executable, requireOwned }: ChromiumProfile): string {
+  try {
+    return dedicatedDirectory(profileDir, executable, { requireOwned });
+  } catch (error) {
+    if (error instanceof ProviderError) throw new BrowserDriverError("browser_profile_refused", profileRefusedExit);
+    throw error;
+  }
+}
 
 // The shared program runs on the host, not in the web page. Only its explicit
 // document functions cross the private pipe. Page consoles, dialogs and target
@@ -24,9 +46,18 @@ export class ChromiumSession implements BrowserSession {
     },
     closeTab: (tab: ChromiumTab) => tab.close(), snapshot: (tab: ChromiumTab) => tab.snapshot(),
   });
-  constructor(private readonly launch: ChromiumLaunch, readonly email: string, readonly modeId?: string) {}
+  constructor(private readonly profile: ChromiumProfile, readonly email: string, readonly modeId?: string) {}
+  // The check runs within the driver's deadline: on Windows it reads every
+  // entry of the profile.
   async connect({ signal }: ReplOptions) {
-    this.pipe = await CdpPipe.launch(this.launch, signal);
+    this.pipe = await CdpPipe.launch({ ...this.profile, profileDir: checkedProfile(this.profile) }, signal);
+  }
+  // A refusal that a tab latched ends the session. Google's refusal outranks a
+  // sign-in screen, as in ChromiumTab: only google_sorry starts the shared
+  // network cooldown.
+  private throwIfRefused() {
+    const { reason } = this.refusal;
+    if (reason) throw pageFailure(programSorry.safeParse(this.realm.gemination).success ? "google_sorry" : reason);
   }
   async repl(code: string, { signal }: ReplOptions): Promise<string[]> {
     signal.throwIfAborted();
@@ -37,10 +68,10 @@ export class ChromiumSession implements BrowserSession {
     try {
       const script = new Script(`(async () => {\n${code}\n})()`, { filename: "gemination-page-session" });
       await Promise.race([this.output.run(lines, () => script.runInContext(this.realm)), stop.promise]);
-      if (this.refusal.reason) throw pageFailure(this.refusal.reason);
+      this.throwIfRefused();
       return lines;
     } catch (error) {
-      if (this.refusal.reason) throw pageFailure(this.refusal.reason);
+      this.throwIfRefused();
       signal.throwIfAborted();
       if (error instanceof BrowserDriverError) throw error;
       throw pageFailure(error instanceof Error ? error.message : undefined);
@@ -50,12 +81,14 @@ export class ChromiumSession implements BrowserSession {
   }
   async close() {
     try { await this.pipe?.close(); }
-    finally { if (this.refusal.reason) throw pageFailure(this.refusal.reason); }
+    finally { this.throwIfRefused(); }
   }
 }
 
 if (import.meta.main) await driverMain(() => {
   const env = chromiumBinding.parse(process.env);
-  const profileDir = dedicatedDirectory(env.GEMINATION_BROWSER_PROFILE_DIR, env.GEMINATION_CHROME_BIN, { requireOwned: env.GEMINATION_BROWSER === "ego-lite" });
-  return new ChromiumSession({ executable: env.GEMINATION_CHROME_BIN, profileDir, headless: env.GEMINATION_BROWSER_HEADLESS === "1" }, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID);
+  return new ChromiumSession({
+    executable: env.GEMINATION_CHROME_BIN, profileDir: env.GEMINATION_BROWSER_PROFILE_DIR,
+    headless: env.GEMINATION_BROWSER_HEADLESS === "1", requireOwned: env.GEMINATION_BROWSER === "ego-lite",
+  }, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID);
 });

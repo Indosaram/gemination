@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
+import { browserEnvironment } from "../src/aside-environment.ts";
 import { GATEWAY_VERSION } from "../src/provider-release.ts";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
@@ -15,12 +16,18 @@ const browserBinding = {
   GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
 } as const;
 const providerKey = "local-test-key";
+// A temporary folder on a volume that ignores ownership (an external disk
+// set to ignore it) stops every location check at that volume.
+const tempVolumeIgnoresOwnership = process.platform === "darwin" && (() => {
+  const mountPoint = Bun.spawnSync(["/bin/df", "-P", tmpdir()]).stdout.toString().split("\n")[1]?.split(/ +/).slice(5).join(" ");
+  return Bun.spawnSync(["/sbin/mount"]).stdout.toString().split("\n").some(line => line.includes(` on ${mountPoint} (`) && /\bnoowners\b/.test(line));
+})();
 
 let root: string;
 beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), "gemination-provider-cli-"))); });
 afterEach(() => removeMockCliDir(root));
 
-function run(args: readonly string[], key = "", env: Readonly<Record<string, string>> = {}) {
+function run(args: readonly string[], key = "", env: Readonly<Record<string, string | undefined>> = {}) {
   return Bun.spawnSync([process.execPath, "--no-env-file", "run", "provider", ...args, "--config-dir", root], {
     cwd: repo,
     env: {
@@ -32,6 +39,9 @@ function run(args: readonly string[], key = "", env: Readonly<Record<string, str
       PI_CODING_AGENT_DIR: root,
       API_KEY: "unrelated-application-key",
       GEMINATION_PROVIDER_API_KEY: key,
+      // A test Mac that only one person uses may keep its temporary folders
+      // on such a volume; the location tests below set this themselves.
+      GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: process.env.GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION,
       ...env,
     },
     stdout: "pipe", stderr: "pipe",
@@ -258,6 +268,63 @@ test.if(process.platform === "darwin")("a Chromium gateway removes a macOS acces
   expect(existsSync(report)).toBe(false);
 }, 30_000);
 
+test("a Chromium gateway passes an explicit unsafe profile location setting to its driver and refuses any other value", () => {
+  const report = join(root, "setting.txt");
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, `require('node:fs').writeFileSync(${JSON.stringify(report)}, process.env.GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION ?? "unset");`);
+  const serve = (value: string) => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(root, "dedicated")], providerKey,
+    { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: value });
+  const allowed = serve("1").exitCode;
+  const forwarded = readFileSync(report, "utf8");
+  rmSync(report);
+  const misspelled = serve("yes");
+  expect({ allowed, forwarded, misspelled: { exitCode: misspelled.exitCode, refused: misspelled.stderr.toString().includes("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION must be 1 or unset") }, started: existsSync(report) })
+    .toEqual({ allowed: 0, forwarded: "1", misspelled: { exitCode: 1, refused: true }, started: false });
+}, 30_000);
+
+test.if(tempVolumeIgnoresOwnership)("a Chromium gateway refuses a profile on a volume that ignores ownership unless a single-user Mac allows it", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const profile = join(root, "profile");
+  const serve = (allow?: string) => {
+    const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey,
+      { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: allow });
+    return { exitCode, refused: stderr.toString().includes("ignores ownership"), warned: stderr.toString().includes("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION=1"), created: existsSync(profile) };
+  };
+  expect([serve(), serve("1")]).toEqual([
+    { exitCode: 1, refused: true, warned: false, created: false },
+    { exitCode: 0, refused: false, warned: true, created: true },
+  ]);
+}, 30_000);
+
+test.if(process.platform !== "win32" && !tempVolumeIgnoresOwnership)("a Chromium gateway refuses a profile below a folder that other users can write unless the folder is sticky", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const parent = join(root, "shared");
+  mkdirSync(parent);
+  const outcome = (mode: number) => {
+    chmodSync(parent, mode);
+    const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(parent, "profile")], providerKey,
+      { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: undefined });
+    return { mode: mode.toString(8), exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile") };
+  };
+  // Every macOS user shares the primary group staff; elsewhere a user's own group is theirs alone.
+  const groupShared = process.platform === "darwin";
+  expect([0o777, 0o775, 0o1777].map(outcome)).toEqual([
+    { mode: "777", exitCode: 1, refused: true },
+    { mode: "775", exitCode: groupShared ? 1 : 0, refused: groupShared },
+    { mode: "1777", exitCode: 0, refused: false },
+  ]);
+}, 30_000);
+
+test.if(process.platform === "darwin" && !tempVolumeIgnoresOwnership)("a Chromium gateway refuses a profile below a folder whose macOS access list lets other users add or remove entries", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const parent = join(root, "shared");
+  mkdirSync(parent);
+  expect(Bun.spawnSync(["/bin/chmod", "+a", "group:everyone allow add_subdirectory,delete_child", parent]).exitCode).toBe(0);
+  const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(parent, "profile")], providerKey,
+    { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: undefined });
+  expect({ exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile"), created: existsSync(join(parent, "profile")) })
+    .toEqual({ exitCode: 1, refused: true, created: false });
+}, 30_000);
+
 test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker or nested file another account owns", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
   const serve = (profile: string) => run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", profile], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
@@ -314,6 +381,46 @@ test.if(process.platform === "win32")("a Chromium gateway checks every entry of 
   const checked = serve();
   expect({ exitCode: checked.exitCode, stderr: checked.stderr.toString() }).toMatchObject({ exitCode: 0 });
 }, 60_000);
+
+test.if(process.platform === "win32")("a Chromium gateway on Windows refuses a profile below a folder that other accounts can change", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const parent = join(root, "shared");
+  mkdirSync(parent);
+  // BUILTIN\Users may add, remove and rename entries.
+  expect(Bun.spawnSync(["icacls", parent, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  const { exitCode, stderr } = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(parent, "profile")], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  expect({ exitCode, refused: stderr.toString().includes("a folder above the dedicated browser profile"), created: existsSync(join(parent, "profile")) })
+    .toEqual({ exitCode: 1, refused: true, created: false });
+}, 30_000);
+
+test.if(process.platform === "win32")("a Chromium gateway on Windows creates the missing folders above a new profile with the profile's access list", () => {
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
+  const base = join(root, "base");
+  mkdirSync(base);
+  // Folders created in base would let Everyone change them, as new folders in a volume root let every signed-in user.
+  expect(Bun.spawnSync(["icacls", base, "/grant", "*S-1-1-0:(OI)(CI)(IO)M"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  const created = join(base, "new");
+  const served = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(created, "profile")], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  // A folder made the ordinary way inherits base's entry for Everyone.
+  const control = join(base, "control");
+  mkdirSync(control);
+  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const listAccess = Buffer.from(`$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.SecurityIdentifier]
+'user ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+foreach ($rule in [System.IO.DirectoryInfo]::new($env:GEMINATION_TEST_PATH).GetAccessControl('Access').GetAccessRules($true, $true, $sid)) { $rule.IdentityReference.Value }`, "utf16le").toString("base64");
+  const access = (path: string) => {
+    const read = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", listAccess],
+      { env: { ...browserEnvironment(), GEMINATION_TEST_PATH: path }, stdout: "pipe", stderr: "pipe" });
+    const lines = read.stdout.toString().split(/\r?\n/).filter(Boolean);
+    const user = lines.find(line => line.startsWith("user "))?.slice(5);
+    const accounts = lines.filter(line => !line.startsWith("user "));
+    return { read: read.exitCode, user: user !== undefined && accounts.includes(user), everyone: accounts.includes("S-1-1-0"), error: read.stderr.toString().trim().slice(0, 300) };
+  };
+  expect({ served: served.exitCode, created: access(created), control: access(control) }).toEqual({
+    served: 0, created: { read: 0, user: true, everyone: false, error: "" }, control: { read: 0, user: true, everyone: true, error: "" },
+  });
+}, 30_000);
 
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
   const platform = process.platform;

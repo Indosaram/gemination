@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { asideBinding, browserEnvironment, selectEnvironment } from "./aside-environment.ts";
-import { browserKind, type BrowserOptions, type ChromiumBinding, chromiumBinding, chromiumOptions, dedicatedDirectory } from "./chromium-settings.ts";
+import { browserKind, type BrowserOptions, type ChromiumBinding, chromiumBinding, chromiumOptions, dedicatedDirectory, unsafeProfileLocation } from "./chromium-settings.ts";
 import { openGeminiLoginWindow } from "./browser-launcher.ts";
 import { ensureDirSecure, resolveConfigDir } from "./config.ts";
 import { ensureGatewayBinary, ProviderError } from "./provider-release.ts";
@@ -59,7 +59,9 @@ function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBindin
     const browser = chromiumOptions(dir, options);
     const binding = chromiumBinding.safeParse({ GEMINATION_BROWSER: kind, GEMINATION_CHROME_BIN: browser.executable,
       GEMINATION_BROWSER_PROFILE_DIR: browser.profileDir, GEMINATION_BROWSER_HEADLESS: browser.headless,
-      GEMINATION_GOOGLE_ACCOUNT: account, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID });
+      GEMINATION_GOOGLE_ACCOUNT: account, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID,
+      // The driver repeats the profile check on every request with the same setting.
+      ...(unsafeProfileLocation() ? { GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: "1" } : {}) });
     if (!binding.success) throw new ProviderError("Invalid Chromium binding. Check GEMINATION_ASIDE_MODE_ID and the dedicated browser settings.");
     return { ...binding.data, GEMINATION_BROWSER_PROFILE_DIR: dedicatedDirectory(browser.profileDir, browser.executable, { requireOwned: kind === "ego-lite" }) };
   }

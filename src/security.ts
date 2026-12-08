@@ -14,6 +14,7 @@ import {
   canonicalizePath,
   foldForComparison,
   getErrnoCode,
+  normalizeWin32ComparisonPath,
   splitAbsolutePath,
   type OnDiskNameCache,
 } from "./canonical-path.ts";
@@ -25,7 +26,7 @@ import type { AuditEntry } from "./types.ts";
 
 const MAX_SYMLINK_HOPS = 16;
 
-export { canonicalizePath, SecurityError, splitAbsolutePath };
+export { canonicalizePath, normalizeWin32ComparisonPath, SecurityError, splitAbsolutePath };
 
 export function resolvePosixShell(): string {
   const candidates = [process.env.SHELL?.trim(), "/bin/zsh", "/bin/bash", "/bin/sh"];
@@ -81,14 +82,6 @@ function tryLstat(target: string): Stats | null {
   }
 }
 
-function normalizeWin32ComparisonPath(resolvedPath: string): string {
-  const { root, segments } = splitAbsolutePath(resolvedPath, win32);
-  const cleaned = segments
-    .map((segment) => segment.replace(/:.*$/, "").replace(/[. ]+$/, ""))
-    .filter(Boolean);
-  return `${root}${cleaned.join(win32.sep)}`;
-}
-
 export function isPathInside(
   candidate: string,
   parent: string,
@@ -96,12 +89,12 @@ export function isPathInside(
   caseInsensitive: boolean = targetPlatform === "win32",
 ): boolean {
   const pathImpl = targetPlatform === "win32" ? win32 : posix;
-  let normCandidate = pathImpl.resolve(candidate);
-  let normParent = pathImpl.resolve(parent);
-  if (targetPlatform === "win32") {
-    normCandidate = normalizeWin32ComparisonPath(normCandidate);
-    normParent = normalizeWin32ComparisonPath(normParent);
-  }
+  let normCandidate = targetPlatform === "win32"
+    ? normalizeWin32ComparisonPath(pathImpl.resolve(candidate))
+    : pathImpl.resolve(candidate);
+  let normParent = targetPlatform === "win32"
+    ? normalizeWin32ComparisonPath(pathImpl.resolve(parent))
+    : pathImpl.resolve(parent);
   if (caseInsensitive) {
     normCandidate = foldForComparison(normCandidate);
     normParent = foldForComparison(normParent);

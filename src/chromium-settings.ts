@@ -1,9 +1,9 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync, type Stats } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
-import { canonicalizePath, foldForComparison, getErrnoCode } from "./canonical-path.ts";
+import { canonicalizePath, foldForComparison, getErrnoCode, normalizeWin32ComparisonPath } from "./canonical-path.ts";
 import { ProviderError } from "./provider-release.ts";
 
 const standardFamilies = ["chrome", "edge", "brave", "chromium"] as const;
@@ -20,6 +20,7 @@ export const chromiumBinding = asideBinding.pick({ GEMINATION_GOOGLE_ACCOUNT: tr
   GEMINATION_CHROME_BIN: z.string().refine(isAbsolute),
   GEMINATION_BROWSER_PROFILE_DIR: z.string().refine(isAbsolute),
   GEMINATION_BROWSER_HEADLESS: z.enum(["0", "1"]),
+  GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: z.literal("1").optional(),
 });
 export type ChromiumBinding = z.infer<typeof chromiumBinding>;
 const browsers = {
@@ -169,6 +170,20 @@ const linkInside = "The dedicated browser profile holds a link to another locati
 const cannotKeepPrivate = "The dedicated browser profile directory must stay private to you. Choose a volume that keeps file permissions.";
 const attachRefusal = "Refusing to attach to an existing browser profile. Use a new directory and log in there once.";
 const checkTooSlow = "Checking the files of the dedicated browser profile took longer than 30 seconds. Use a new directory and log in there once.";
+const parentShared = "Other users can change a folder above the dedicated browser profile. Choose a location whose folders only you can change.";
+const sharedVolume = "The dedicated browser profile is on a volume that ignores ownership, so every user of this Mac can open it. Choose a volume that keeps ownership; see GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION in the README for a Mac that only you use.";
+const unverifiedVolume = "Could not verify that the volume of the dedicated browser profile keeps ownership.";
+const unsafeLocationWarning = "Warning: GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION=1 skips the checks that keep other users of this Mac from opening or replacing the dedicated browser profile: that its volume keeps ownership and that no other user can change a folder above it. Use it only on a Mac that no one else uses.";
+const unsafeLocationSetting = z.enum(["", "1"]).optional();
+
+// A Mac that only its owner uses may keep the profile on a volume that ignores
+// ownership, or below folders that others could change. Only 1 turns this on,
+// and only macOS applies it.
+export function unsafeProfileLocation(): boolean {
+  const setting = unsafeLocationSetting.safeParse(process.env.GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION);
+  if (!setting.success) throw new ProviderError("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION must be 1 or unset.");
+  return setting.data === "1";
+}
 // check: an existing profile, or the parents of a missing one; claim: an
 // existing empty profile (on Windows only the legacy one); create: a new
 // profile, made private as it is created.
@@ -177,12 +192,15 @@ type ProfileAccess = "check" | "claim" | "create";
 // Administrators (what an elevated process creates), SYSTEM or TrustedInstaller,
 // and every entry in the profile at any depth, the marker included, to the
 // user, Administrators or SYSTEM; no entry is a link, whose owner Windows would
-// read at its target and which the walk never follows. A claim replaces the
-// profile's access list with full control
-// for the user, Administrators and SYSTEM, as Windows protects a user profile
-// folder; a new profile is created with that list, so no other account can
-// open it in between. Exit 3: another owner; 4: another account can open it;
-// 5: the profile to create exists, or the one to claim is missing; 7: a link.
+// read at its target and which the walk never follows. No other account may
+// add, remove or rename entries in a parent or change its access list; at a
+// volume root, where every signed-in user may create folders, it may only add
+// them. A claim replaces the profile's access list with full control for the
+// user, Administrators and SYSTEM, as Windows protects a user profile folder;
+// a new profile and each missing parent are created with that list, so no
+// other account can open them in between. Exit 3: another owner; 4: another
+// account can open the profile; 5: the profile to create exists, or the one to
+// claim is missing; 6: another account can change a parent; 7: a link.
 // CREATOR OWNER and OWNER RIGHTS stand for the trusted owner; app container
 // SIDs (S-1-15-) for the user's sandboxed processes. Encoded, so no
 // command-line quoting reaches it.
@@ -190,11 +208,24 @@ const windowsPrivacyCheck = Buffer.from(`$ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.SecurityIdentifier]
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $owners = @($user, 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 $access = $env:GEMINATION_PROFILE_ACCESS
 $dir = [System.IO.DirectoryInfo]::new($env:GEMINATION_PROFILE_PATH)
-for ($parent = $dir; $parent; $parent = $parent.Parent) {
-  if ($parent.Exists -and ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value)) { exit 3 }
+function Test-Parents {
+  for ($parent = $dir.Parent; $parent; $parent = $parent.Parent) {
+    if (-not $parent.Exists) { continue }
+    if ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
+    # Write data, append data, delete children, delete, change permissions, take ownership, generic write and all.
+    $change = if ($parent.Parent) { 0x500D0046 } else { 0x100C0040 }
+    foreach ($rule in $parent.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {
+      $account = $rule.IdentityReference.Value
+      if ($rule.AccessControlType -eq 'Allow' -and -not ([int]$rule.PropagationFlags -band 2) -and ($allowed -notcontains $account) -and
+          -not $account.StartsWith('S-1-15-') -and ([int]$rule.FileSystemRights -band $change)) { exit 6 }
+    }
+  }
 }
+if ($dir.Exists -and ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value)) { exit 3 }
+Test-Parents
 if ($access -eq 'check' -and -not $dir.Exists) { exit 0 }
 if (($access -eq 'create' -and $dir.Exists) -or ($access -eq 'claim' -and -not $dir.Exists)) { exit 5 }
 if ($access -ne 'check') {
@@ -203,9 +234,12 @@ if ($access -ne 'check') {
   foreach ($account in $owners[0..2]) {
     $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid::new($account), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
   }
+  # Create also makes each missing parent, with the same list.
   if ($access -eq 'create') { $dir.Create($acl) } else { $dir.SetAccessControl($acl) }
   # Creating a folder that another account made meanwhile changes nothing.
   if ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
+  # A parent that another account made meanwhile.
+  Test-Parents
 }
 $pending = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
 $pending.Push($dir)
@@ -216,7 +250,6 @@ while ($pending.Count -gt 0) {
     if ($entry -is [System.IO.DirectoryInfo]) { $pending.Push($entry) }
   }
 }
-$allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 foreach ($rule in $dir.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {
   $account = $rule.IdentityReference.Value
   if ($rule.AccessControlType -eq 'Allow' -and ($allowed -notcontains $account) -and -not $account.StartsWith('S-1-15-')) { exit 4 }
@@ -224,18 +257,49 @@ foreach ($rule in $dir.GetAccessControl('Access').GetAccessRules($true, $true, $
 
 // macOS access-control entries grant access that the mode bits do not show,
 // and a new folder inherits them from its parent. `ls -e` lists each entry as
-// ` <n>: <who> [inherited] allow|deny <rights>`.
-function macAccessListAllows(dir: string): boolean {
+// ` <n>: <who> [inherited] allow|deny <rights>`; these are the allow entries.
+function macAccessEntries(dir: string): { readonly who: string; readonly rights: readonly string[] }[] {
   const listed = Bun.spawnSync(["/bin/ls", "-lde", dir], { env: {}, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
   if (listed.exitCode !== 0) throw new ProviderError(unverifiedOwner);
-  return /^ *\d+: .* allow /m.test(listed.stdout.toString());
+  return [...listed.stdout.toString().matchAll(/^ *\d+: (.+?) (?:inherited )?allow (\S+)/gm)].map(([, who = "", rights = ""]) => ({ who, rights: rights.split(",") }));
+}
+
+// Rights that let another account add, remove or rename entries in a folder,
+// or change who may.
+const changeRights = ["add_file", "add_subdirectory", "delete_child", "delete", "writesecurity", "chown"];
+
+// Another account that can add, remove or rename entries in a folder above the
+// profile could replace the profile. In a sticky folder only an entry's owner
+// can remove or rename it. Every macOS user has the primary group staff;
+// elsewhere a user's own primary group is theirs alone.
+function othersCanChange(path: string, stat: Stats): boolean {
+  const groupCanWrite = (stat.mode & 0o020) !== 0 && (process.platform === "darwin" || stat.gid !== process.getgid?.());
+  if ((stat.mode & 0o1000) === 0 && ((stat.mode & 0o002) !== 0 || groupCanWrite)) return true;
+  if (process.platform !== "darwin") return false;
+  const self = `user:${userInfo().username}`;
+  return macAccessEntries(path).some(({ who, rights }) => who !== self && !rights.includes("only_inherit") && rights.some(right => changeRights.includes(right)));
+}
+
+// macOS reports each file on a volume that ignores ownership as owned by
+// whoever asks, so no owner or mode check holds there.
+function volumeKeepsOwnership(path: string): boolean {
+  const read = (argv: string[]) => Bun.spawnSync(argv, { env: {}, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 10_000 });
+  const df = read(["/bin/df", "-P", path]);
+  const device = df.exitCode === 0 ? df.stdout.toString().split("\n")[1]?.split(" ")[0] : undefined;
+  if (!device?.startsWith("/dev/")) throw new ProviderError(unverifiedVolume);
+  const info = read(["/usr/sbin/diskutil", "info", "-plist", device]);
+  const enabled = info.exitCode === 0 ? /<key>GlobalPermissionsEnabled<\/key>\s*<(true|false)\/>/.exec(info.stdout.toString())?.[1] : undefined;
+  if (enabled === undefined) throw new ProviderError(unverifiedVolume);
+  return enabled === "true";
 }
 
 // Another local user must not prepare, read or replace the profile that will
 // hold the signed-in session. The profile and each parent are the user's (on
 // POSIX a parent may be root's, and root's shared folders need the sticky
-// bit). A claim makes an existing profile private; a new one is made private
-// before anything is written to it. A missing profile checks only its parents.
+// bit), no other user can change a folder above it, and on macOS its volume
+// keeps ownership. A claim makes an existing profile private; a new one is
+// made private before anything is written to it. A missing profile checks
+// only its parents.
 function keepPrivate(dir: string, access: ProfileAccess): void {
   if (process.platform === "win32") {
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -254,9 +318,16 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
     if (exitCode === 3) throw new ProviderError(otherOwner);
     if (exitCode === 4) throw new ProviderError(access === "check" ? openToOthers : cannotKeepPrivate);
     if (exitCode === 5 && access === "create") throw new ProviderError(attachRefusal);
+    if (exitCode === 6) throw new ProviderError(parentShared);
     if (exitCode === 7) throw new ProviderError(linkInside);
     if (exitCode !== 0) throw new ProviderError(unverifiedOwner);
     return;
+  }
+  const checkLocation = !(process.platform === "darwin" && unsafeProfileLocation());
+  if (checkLocation && process.platform === "darwin") {
+    let nearest = dir;
+    while (!existsSync(nearest)) nearest = dirname(nearest);
+    if (!volumeKeepsOwnership(nearest)) throw new ProviderError(sharedVolume);
   }
   if (access === "create") {
     try {
@@ -273,6 +344,7 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
     if (stat && stat.uid !== uid && (path === dir || stat.uid !== 0 || ((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0))) {
       throw new ProviderError(otherOwner);
     }
+    if (stat && checkLocation && path !== dir && othersCanChange(path, stat)) throw new ProviderError(parentShared);
     if (dirname(path) === path) break;
   }
   if (!existsSync(dir)) return;
@@ -282,13 +354,14 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
       throw new ProviderError(cannotKeepPrivate);
     }
   }
-  if ((lstatSync(dir).mode & 0o077) !== 0 || (process.platform === "darwin" && macAccessListAllows(dir))) {
+  if ((lstatSync(dir).mode & 0o077) !== 0 || (process.platform === "darwin" && macAccessEntries(dir).length > 0)) {
     throw new ProviderError(access === "check" ? openToOthers : cannotKeepPrivate);
   }
 }
 
 export function dedicatedDirectory(path: string, executable: string, access: { readonly legacyLoginDir?: string; readonly requireOwned?: boolean } = {}): string {
   if (!isAbsolute(path) || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new ProviderError("A dedicated, non-linked browser profile directory is required.");
+  if (unsafeProfileLocation() && process.platform === "darwin") console.warn(unsafeLocationWarning);
   // macOS app-data protection can refuse to open another browser's folder
   // (EPERM) while its name still reads; a folder that is no link then
   // resolves through its parent.
@@ -312,8 +385,12 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   for (const normal of normalRoots) {
     const canonicalNormal = canonical(normal);
     if (process.platform === "win32" || process.platform === "darwin") {
-      const foldedDir = foldForComparison(dir);
-      const foldedNormal = foldForComparison(canonicalNormal);
+      const foldedDir = foldForComparison(
+        process.platform === "win32" ? normalizeWin32ComparisonPath(dir) : dir,
+      );
+      const foldedNormal = foldForComparison(
+        process.platform === "win32" ? normalizeWin32ComparisonPath(canonicalNormal) : canonicalNormal,
+      );
       const prefix = foldedNormal.endsWith(sep) ? foldedNormal : foldedNormal + sep;
       if (foldedDir === foldedNormal || foldedDir.startsWith(prefix)) {
         throw new ProviderError("Refusing the browser's normal user-data directory. Choose a separate dedicated directory.");
@@ -349,10 +426,11 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // open before the claim may still hold their handles. Only a folder
   // Gemination creates is private from the start.
   if (existing && (readdirSync(dir).length || process.platform === "win32") && !legacy) throw new ProviderError(attachRefusal);
-  if (!existing) {
-    // POSIX creates nothing under another user's folder. On Windows the
-    // creation checks the parents in the same PowerShell run.
-    if (process.platform !== "win32") keepPrivate(dir, "check");
+  // POSIX creates nothing under a folder that fails the check. On Windows the
+  // same PowerShell run checks the parents and creates any missing one with
+  // the profile's access list.
+  if (!existing && process.platform !== "win32") {
+    keepPrivate(dir, "check");
     mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
   }
   // Also checks parents made meanwhile.

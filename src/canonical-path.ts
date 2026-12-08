@@ -38,6 +38,18 @@ export function foldForComparison(name: string): string {
   return name.normalize("NFC").toUpperCase().toLowerCase();
 }
 
+/** Strip Win32 extended/device prefixes (`\\?\`, `\\.\`), ADS suffixes (`:stream`), and trailing dots/spaces. */
+export function normalizeWin32ComparisonPath(resolvedPath: string): string {
+  const unprefixed = resolvedPath
+    .replace(/^\\\\[?.]\\UNC\\/i, "\\\\")
+    .replace(/^\\\\[?.]\\([A-Za-z]:)/, "$1");
+  const { root, segments } = splitAbsolutePath(unprefixed, win32);
+  const cleaned = segments
+    .map((segment) => segment.replace(/:.*$/, "").replace(/[. ]+$/, ""))
+    .filter(Boolean);
+  return `${root}${cleaned.join(win32.sep)}`;
+}
+
 /**
  * Split an absolute path into the volume/root prefix and its remaining segments.
  *

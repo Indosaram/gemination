@@ -83,6 +83,8 @@ func browserError(err error) *apiError {
 		return browserBusy
 	case errors.Is(err, errDriverLaunch):
 		return &apiError{http.StatusServiceUnavailable, "upstream_error", "browser_launch_failed", "Cannot launch the dedicated browser. Check its executable, then quit its dedicated login window and try again."}
+	case errors.Is(err, errDriverProfile):
+		return &apiError{http.StatusServiceUnavailable, "upstream_error", "browser_profile_refused", "The dedicated browser profile failed its ownership and privacy check, and nothing was sent. Restart the gateway to see the reason, or use a new dedicated directory and sign in there once."}
 	case errors.Is(err, errDriverLogin):
 		return &apiError{http.StatusForbidden, "upstream_error", "browser_login_required", "Google requires sign-in or verification. Open the dedicated profile in a window and sign in manually; do not retry in headless mode."}
 	case errors.Is(err, errDriverConversationMismatch):
