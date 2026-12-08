@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { browserEnvironment } from "../src/aside-environment.ts";
-import { dedicatedDirectory } from "../src/chromium-settings.ts";
+import { dedicatedDirectory, profileMarker } from "../src/chromium-settings.ts";
 import { GATEWAY_VERSION } from "../src/provider-release.ts";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
@@ -623,7 +623,8 @@ test.if(process.platform === "win32")("a new Windows profile is refused when not
   } finally {
     write.mockRestore();
   }
-  expect(refusal).toContain("Could not verify the owner");
+  // The marker went to the moved profile, so the closing check gave the refusal.
+  expect({ refusal, marked: existsSync(join(root, "moved", profileMarker)) }).toEqual({ refusal: expect.stringContaining("Could not verify the owner"), marked: true });
 });
 
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.

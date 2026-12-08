@@ -242,7 +242,8 @@ function Test-Parents($made) {
   }
 }
 if ($dir.Exists -and ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value)) { exit 3 }
-Test-Parents $false
+# A profile to check or claim exists, and so does every folder above it.
+Test-Parents ($access -ne 'create')
 if ($access -eq 'check' -and -not $dir.Exists) { exit 9 }
 if (($access -eq 'create' -and $dir.Exists) -or ($access -eq 'claim' -and -not $dir.Exists)) { exit 5 }
 if ($access -ne 'check') {
