@@ -216,7 +216,8 @@ function Test-Parents {
     if (-not $parent.Exists) { continue }
     if ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
     # Write data, append data, delete children, delete, change permissions, take ownership, generic write and all.
-    $change = if ($parent.Parent) { 0x500D0046 } else { 0x100C0040 }
+    # A volume root cannot be deleted: there only a drive letter that stands for a folder (subst) gives Delete meaning.
+    $change = if ($parent.Parent) { 0x500D0046 } else { 0x100D0040 }
     foreach ($rule in $parent.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {
       $account = $rule.IdentityReference.Value
       if ($rule.AccessControlType -eq 'Allow' -and -not ([int]$rule.PropagationFlags -band 2) -and ($allowed -notcontains $account) -and
@@ -270,11 +271,10 @@ const changeRights = ["add_file", "add_subdirectory", "delete_child", "delete", 
 
 // Another account that can add, remove or rename entries in a folder above the
 // profile could replace the profile. In a sticky folder only an entry's owner
-// can remove or rename it. Every macOS user has the primary group staff;
-// elsewhere a user's own primary group is theirs alone.
+// can remove or rename it. Group write counts too: other accounts may share
+// the group, and Linux shows a POSIX access list's mask in the group bits.
 function othersCanChange(path: string, stat: Stats): boolean {
-  const groupCanWrite = (stat.mode & 0o020) !== 0 && (process.platform === "darwin" || stat.gid !== process.getgid?.());
-  if ((stat.mode & 0o1000) === 0 && ((stat.mode & 0o002) !== 0 || groupCanWrite)) return true;
+  if ((stat.mode & 0o1000) === 0 && (stat.mode & 0o022) !== 0) return true;
   if (process.platform !== "darwin") return false;
   const self = `user:${userInfo().username}`;
   return macAccessEntries(path).some(({ who, rights }) => who !== self && !rights.includes("only_inherit") && rights.some(right => changeRights.includes(right)));
@@ -426,12 +426,17 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // open before the claim may still hold their handles. Only a folder
   // Gemination creates is private from the start.
   if (existing && (readdirSync(dir).length || process.platform === "win32") && !legacy) throw new ProviderError(attachRefusal);
-  // POSIX creates nothing under a folder that fails the check. On Windows the
+  // POSIX creates nothing under a folder that fails the check, and on macOS
+  // removes the access list that each new parent inherits. On Windows the
   // same PowerShell run checks the parents and creates any missing one with
   // the profile's access list.
   if (!existing && process.platform !== "win32") {
     keepPrivate(dir, "check");
-    mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+    const first = mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+    for (let made = dirname(dir); first !== undefined && process.platform === "darwin"; made = dirname(made)) {
+      if (Bun.spawnSync(["/bin/chmod", "-N", made], { env: {}, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode !== 0) throw new ProviderError(cannotKeepPrivate);
+      if (made === first) break;
+    }
   }
   // Also checks parents made meanwhile.
   keepPrivate(dir, existing ? "claim" : "create");
