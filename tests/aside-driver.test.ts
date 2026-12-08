@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { Script } from "node:vm";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 import { readAsideProgram } from "../src/aside-program.ts";
+import { scriptRefusals } from "./helpers/snapshot-chat.ts";
 
 beforeAll(prepareMockCli, 120_000);
 
@@ -3434,16 +3435,14 @@ test.each([
   expect(page.trace.frames).toEqual([]);
 });
 
-const vaultScriptRefusal = "Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.";
-
-test.each([
-  { challenge: false, reason: "aside_scripts_blocked" },
-  { challenge: true, reason: "google_sorry" },
-])("closes an unverifiable new turn without filling or repeating the denied script: $reason", async ({ challenge, reason }) => {
+test.each(Object.entries(scriptRefusals).flatMap(([build, refusal]) => [
+  { build, refusal, challenge: false, reason: "aside_scripts_blocked" },
+  { build, refusal, challenge: true, reason: "google_sorry" },
+]))("closes an unverifiable new turn without filling or repeating the denied script: $reason (Aside $build)", async ({ refusal, challenge, reason }) => {
   let denials = 0;
   let fills = 0;
   let closed = 0;
-  const deny = () => { denials++; throw new Error(vaultScriptRefusal); };
+  const deny = () => { denials++; throw new Error(refusal); };
   const state: PageState = {
     URL, request: { email, prompt: "fixture", includeConversation: true, allowResend: true },
     googleAccounts: { list: () => [{ email, accountId: 1 }] },
@@ -3463,9 +3462,9 @@ test.each([
   expect({ denials, fills, closed }).toEqual({ denials: 1, fills: 0, closed: 1 });
 });
 
-test("reports an Aside script refusal without sending an unverified tool reply or retrying", async () => {
+test.each(Object.entries(scriptRefusals))("reports an Aside %s script refusal without sending an unverified tool reply or retrying", async (_build, refusal) => {
   const page = historyPage({ fresh: true });
-  page.duringReply(() => { throw new Error(vaultScriptRefusal); });
+  page.duringReply(() => { throw new Error(refusal); });
   await expect(runPage(page.state)).rejects.toThrow(/^aside_scripts_blocked$/);
   expect(page.trace.sends).toHaveLength(1);
   expect(page.trace.frames).toEqual([]);

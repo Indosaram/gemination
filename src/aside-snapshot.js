@@ -44,7 +44,9 @@ async function snapshotIdentity(chat, deadline, expected) {
 }
 
 // A selector-scoped snapshot includes the URL and published accessibility refs.
-// Only a ref token outside the quoted accessible name identifies a control.
+// Only a ref token between the quoted accessible name and the control's quoted
+// on-screen text, which Aside prints after ": " when the two differ, identifies
+// a control.
 async function snapshotAt(chat, expected, selector, deadline) {
   const href = snapshotAddress(chat, expected);
   const { tree } = await withinDeadline(() => snapshot(chat, { selector, interactive: true }), deadline);
@@ -65,7 +67,7 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
     const roots = tree.split("\n").filter(line => /^- (?!title:)/.test(line));
     snapshotRequire(roots.length === 1 && roots[0].startsWith("- " + target.role + " "));
   }
-  const rows = [...tree.matchAll(/^\s*- (button|textbox|menuitemradio|menuitem)(?: "(?:\\.|[^"\\\n])*")?((?: \[[^\]\n]*\])+)\s*:?$/gm)]
+  const rows = [...tree.matchAll(/^\s*- (button|textbox|menuitemradio|menuitem)(?: "(?:\\.|[^"\\\n])*")?((?: \[[^\]\n]*\])+)\s*(?::(?: "(?:\\.|[^"\\\n])*")?)?$/gm)]
     .filter(row => row[1] === target.role);
   snapshotRequire(rows.length === count);
   const refs = [...rows[index][2].matchAll(/ \[ref=(e[0-9]+)\]/g)];

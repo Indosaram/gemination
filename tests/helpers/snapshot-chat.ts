@@ -5,6 +5,17 @@ export const account = "fixture@example.org";
 export const automatic = "1111111111111111";
 export const otherMode = "2222222222222222";
 
+// Aside's refusal of page scripts while a page it filled is open, as daemon
+// builds 2.26.1205 and 2.26.1208.813 word it.
+export const scriptRefusals = {
+  "2.26.1205": "Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.",
+  "2.26.1208": "Page evaluation is unavailable on this site while a page filled by Aside Vault is open. Use page snapshots and locators. " +
+    "It works again once that page closes or loads a new document: a reload counts and clears the filled fields, going back or an in-app route change doesn't. " +
+    "For five minutes after a login fill that typed only the username or failed, or a fill of a login that has an authenticator (ten when both), " +
+    "every document that tab loads on the site is blocked too, so reload after that. " +
+    "If a reload still doesn't bring it back, another tab or a fill that could not be tracked holds the site: don't retry.",
+} as const;
+
 function escapeText(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -37,6 +48,25 @@ function markup(node: Node): string {
   const tag = element.localName;
   const attributes = Array.from(element.attributes, a => ` ${a.name}="${a.value.replace(/[&"<>\u00a0]/g, c => escapes[c] ?? c)}"`).join("");
   return `<${tag}${attributes}>` + (voidElements.has(tag) ? "" : Array.from(element.childNodes, markup).join("") + `</${tag}>`);
+}
+
+function quoted(text: string): string {
+  return `"${text.replaceAll('"', '\\"').replaceAll("\n", "\\n")}"`;
+}
+
+// One control as Aside's interactive snapshot prints it: role, accessible
+// name, ref and state tokens. Aside keeps on-screen text that differs from the
+// accessible name and prints it after ": ", as on Gemini's mode menu button.
+function snapshotLine(node: Element, ref: string, indent: string): string {
+  const text = shownText(node).replace(/\s+/g, " ").trim();
+  const name = node.getAttribute("aria-label") ?? text;
+  const tokens = [`${indent}- ${node.getAttribute("role") ?? node.localName}`];
+  if (name) tokens.push(quoted(name));
+  tokens.push(`[ref=${ref}]`);
+  if (node.getAttribute("aria-checked") === "true") tokens.push("[checked]");
+  if (node.matches('[disabled], [aria-disabled="true"]')) tokens.push("[disabled]");
+  const shown = text && text.replace(/\s+/g, "") !== name.replace(/\s+/g, "") ? ": " + quoted(text) : "";
+  return tokens.join(" ") + shown;
 }
 
 // These documents are inert fixtures. CSS queries resolve afresh, just as a
@@ -95,6 +125,7 @@ export class FixtureBrowser {
   readonly fills: string[] = [];
   readonly choices: string[] = [];
   denials = 0;
+  refusal: string = scriptRefusals["2.26.1208"];
   selected = automatic;
   savedMode?: string;
   thinking?: { readonly mode: string; readonly labels: readonly string[]; selected: string };
@@ -120,7 +151,9 @@ export class SnapshotChat {
   private draft = "";
   constructor(public href: string, readonly browser: FixtureBrowser) {
     this.document.body.innerHTML = `<a class="mavatar-footer-left" href="https://accounts.google.com/" aria-label="Google Account (${account})"></a>` +
-      `<button data-test-id="bard-mode-menu-button">Mode</button><div class="cdk-overlay-pane"></div>` +
+      '<button data-test-id="bard-mode-menu-button" aria-label="Open the mode picker, using Fixture mode" aria-haspopup="true">' +
+      '<span class="mdc-button__label"><div class="logo-pill-label-container"><span class="picker-primary-text">Fixture</span></div></span></button>' +
+      '<div class="cdk-overlay-pane"></div>' +
       '<conversations-list data-test-id="all-conversations"><nav role="navigation"><div data-test-id="conversation"></div></nav></conversations-list>' +
       `<main>${href === chatRoot ? "" : browser.previous}</main>` +
       `<input-area-v2><rich-textarea><div role="textbox" aria-label="Enter a prompt for Gemini" class="ql-editor" contenteditable="true"><p><br></p></div></rich-textarea>` +
@@ -129,7 +162,7 @@ export class SnapshotChat {
   url(): string { return this.href; }
   evaluate(): never {
     this.browser.denials++;
-    throw new Error("Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.");
+    throw new Error(this.browser.refusal);
   }
   select(root: ParentNode, selector: string): Element[] {
     return Array.from(root.querySelectorAll(selector.replaceAll(":enabled", ":not([disabled])")));
@@ -145,14 +178,12 @@ export class SnapshotChat {
   snapshot(options: { readonly selector?: string }): { tree: string; diff: string } {
     const roots = options.selector ? this.locator(options.selector).elements() : [];
     const nodes = roots.flatMap(root => [root, ...root.querySelectorAll('[role="menuitemradio"]')]);
-    const lines = [`- title: "Fixture chat" [url=${this.href}]`];
+    const lines = ["# note: interactive (clickable / focusable) elements only.", `- title: "Fixture chat" [url=${this.href}]`];
     this.refs.clear();
     for (const node of nodes) {
-      const role = node.getAttribute("role") ?? node.localName;
       const ref = "e" + (this.refs.size + 1);
       this.refs.set(ref, node);
-      const indent = roots.includes(node) ? "" : "  ";
-      lines.push(`${indent}- ${role} "${node.getAttribute("aria-label") ?? role}" [ref=${ref}]`);
+      lines.push(snapshotLine(node, ref, roots.includes(node) ? "" : "  "));
     }
     this.browser.afterSnapshot?.(roots);
     return { tree: lines.join("\n"), diff: "" };

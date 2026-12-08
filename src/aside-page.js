@@ -301,6 +301,11 @@ async function beforeDeadline(run, deadline = actionDeadline, chat = tab) {
   }
 }
 
+// Aside refuses page scripts while a page it filled is open. Daemon builds word
+// the refusal differently. Each starts "Page evaluation is unavailable" and
+// names the snapshot and locator remedy.
+const scriptRefusal = /^Page evaluation is unavailable .*\bUse page snapshots and locators\./s;
+
 // Aside does not take an evaluation timeout. Bound the wait so cleanup can
 // still run. An action also checks its deadline inside the document.
 async function evaluateBeforeDeadline(run, deadline = actionDeadline) {
@@ -308,7 +313,7 @@ async function evaluateBeforeDeadline(run, deadline = actionDeadline) {
   try {
     return await withinDeadline(run, deadline);
   } catch (error) {
-    if (error?.message !== "Page evaluation is unavailable while a tab contains values filled by Aside Vault. Use page snapshots and locators.") throw error;
+    if (!scriptRefusal.test(error?.message)) throw error;
     // These operations verify the turn in its own document. An accessibility
     // ref identifies a control, not the new turn or its original Markdown.
     pageScriptsBlocked = true;
