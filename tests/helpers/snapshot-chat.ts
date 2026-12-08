@@ -118,12 +118,40 @@ export function exchange(query: string, body: string): string {
     '<div class="response-footer complete"></div></model-response></div>';
 }
 
+// The shape of the first OMP request that Aside 2.26.1208's fill corrupted:
+// 24,574 characters on 373 lines, with blank, indented, list, heading and
+// fenced lines. The text is synthetic; only its shape is the request's.
+export function longPrompt(lastLine: string): string {
+  const shapes = [
+    (i: number) => `## Section ${i}`,
+    (i: number) => `- Rule ${i}: keep the answer short and run one tool at a time when it is needed.`,
+    (i: number) => `  "argument_${i}": {"type": "string", "description": "A value the tool reads."},`,
+    () => "",
+    () => "```tool_call",
+    (i: number) => `{"nonce": "gm-${i}", "name": "read_file", "arguments": {"path": "notes-${i}.txt"}}`,
+    () => "```",
+    (i: number) => `Plain paragraph ${i}, one editor line however it wraps on screen`,
+  ];
+  const lines = Array.from({ length: 372 }, (_, i) => shapes[i % shapes.length]!(i));
+  lines.push(lastLine);
+  const plain = lines.flatMap((_, i) => i % shapes.length === shapes.length - 1 && i < 372 ? [i] : []);
+  const missing = 24_574 - lines.join("\n").length;
+  plain.forEach((i, n) => {
+    const extra = Math.floor(missing / plain.length) + (n === 0 ? missing % plain.length : 0);
+    lines[i] += "abcdefghij".repeat(Math.ceil(extra / 10)).slice(0, extra);
+  });
+  const text = lines.join("\n");
+  if (text.length !== 24_574 || lines.length !== 373) throw new Error("the long prompt lost its shape");
+  return text;
+}
+
 export class FixtureBrowser {
   readonly opened: SnapshotChat[] = [];
   readonly closed: SnapshotChat[] = [];
   readonly sends: string[] = [];
   readonly fills: string[] = [];
   readonly choices: string[] = [];
+  readonly inserts: string[] = [];
   denials = 0;
   refusal: string = scriptRefusals["2.26.1208"];
   selected = automatic;
@@ -131,6 +159,11 @@ export class FixtureBrowser {
   thinking?: { readonly mode: string; readonly labels: readonly string[]; selected: string };
   previous = "";
   body = "<p>Done.</p>";
+  // The composer's text when a tab opens, as a draft left from earlier work.
+  staleDraft = "";
+  // Aside 2.26.1208's fill: all but the last character, then the last one typed
+  // at a caret this many characters short of the end, as Quill left it.
+  twoStepFill?: { readonly caretBack: number };
   lostClick = false;
   neverAssigned = false;
   nextHref = chatRoot + "/posted";
@@ -149,6 +182,9 @@ export class SnapshotChat {
   readonly document = parseHTML("<html><body></body></html>").document;
   private refs = new Map<string, Element>();
   private draft = "";
+  private focused?: Element;
+  // Aside's page.keyboard: insertText is one text input at the focused element's caret.
+  readonly keyboard = { insertText: (text: string) => this.insertText(text) };
   constructor(public href: string, readonly browser: FixtureBrowser) {
     this.document.body.innerHTML = `<a class="mavatar-footer-left" href="https://accounts.google.com/" aria-label="Google Account (${account})"></a>` +
       '<button data-test-id="bard-mode-menu-button" aria-label="Open the mode picker, using Fixture mode" aria-haspopup="true">' +
@@ -158,6 +194,7 @@ export class SnapshotChat {
       `<main>${href === chatRoot ? "" : browser.previous}</main>` +
       `<input-area-v2><rich-textarea><div role="textbox" aria-label="Enter a prompt for Gemini" class="ql-editor" contenteditable="true"><p><br></p></div></rich-textarea>` +
       `<div data-test-id="send-button-container"><div class="send-button has-input submit"><button disabled>Send</button></div></div></input-area-v2>`;
+    if (browser.staleDraft) this.enter(this.locator('[role="textbox"]').one(), browser.staleDraft);
   }
   url(): string { return this.href; }
   evaluate(): never {
@@ -199,11 +236,14 @@ export class SnapshotChat {
     if (!main || !menu) throw new Error("invalid fixture");
     const thinking = this.browser.thinking;
     if (action === "fill" && node.matches('[role="textbox"]')) {
-      this.draft = value;
       this.browser.fills.push(value);
-      node.innerHTML = value.split("\n").map(line => `<p>${escapeText(line) || "<br>"}</p>`).join("");
-      this.document.querySelector(".send-button button")?.removeAttribute("disabled");
-      this.browser.afterFill?.(this);
+      this.focused = node;
+      const step = value ? this.browser.twoStepFill : undefined;
+      const typed = value.slice(0, -1);
+      const caret = typed.length - (step?.caretBack ?? 0);
+      this.enter(node, step ? typed.slice(0, caret) + value.slice(-1) + typed.slice(caret) : value);
+      if (this.draft !== value) throw new Error("Fill did not set the expected contenteditable value");
+      if (value) this.browser.afterFill?.(this);
     } else if (action === "Escape") menu.replaceChildren();
     else if (node.getAttribute("data-test-id") === "bard-mode-menu-button") {
       menu.innerHTML = [[automatic, "Auto"], [otherMode, "Other"]].map(([id, label]) => `<button role="menuitemradio" data-mode-id="${id}" aria-checked="${id === this.browser.selected}"><span class="label-container"><span class="label">${label}</span></span></button>`).join("");
@@ -234,5 +274,20 @@ export class SnapshotChat {
       this.browser.afterClick?.(this);
       if (this.browser.lostClick) throw new Error("fixture lost the click result");
     } else throw new Error("unexpected fixture action: " + action);
+  }
+  // The caret follows the draft, as after fill("") on an emptied editor.
+  insertText(text: string): void {
+    if (!this.focused?.isConnected) throw new Error("no focused element to insert text into");
+    this.browser.inserts.push(text);
+    this.enter(this.focused, this.draft + text);
+    this.browser.afterFill?.(this);
+  }
+  // Quill shows one paragraph per line, and Gemini enables Send only for a draft.
+  private enter(editor: Element, text: string): void {
+    this.draft = text;
+    editor.innerHTML = text.split("\n").map(line => `<p>${escapeText(line) || "<br>"}</p>`).join("");
+    const send = this.document.querySelector(".send-button button");
+    if (text) send?.removeAttribute("disabled");
+    else send?.setAttribute("disabled", "");
   }
 }

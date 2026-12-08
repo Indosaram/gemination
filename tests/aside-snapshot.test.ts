@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { Script } from "node:vm";
 import { readAsideProgram } from "../src/aside-program.ts";
-import { account, automatic, chatRoot, exchange, FixtureBrowser, otherMode, SnapshotChat } from "./helpers/snapshot-chat.ts";
+import { account, automatic, chatRoot, exchange, FixtureBrowser, longPrompt, otherMode, SnapshotChat } from "./helpers/snapshot-chat.ts";
 
 const nonce = "gm-5a50f5b153b44e289929b7a3658ae881";
 const prompt = `Name the color.\n\nKeep  the spacing.\nRequest nonce: ${nonce}`;
@@ -224,6 +224,27 @@ for (const [change, edit] of [
     await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
     expect(browser.sends).toEqual([sixLines]);
     expect(replies(frames)).toEqual([]);
+  });
+}
+
+// Aside 2.26.1208's fill typed the last character where Quill had left the
+// caret, short of the end. The request that failed had 24,574 characters on
+// 373 lines; a draft left in the composer must not survive either.
+for (const { shape, text, caretBack, staleDraft } of [
+  { shape: "a folded question", text: sixLines, caretBack: 20, staleDraft: "" },
+  { shape: "a 24,574-character, 373-line question", text: longPrompt(`Request nonce: ${nonce}`), caretBack: 368, staleDraft: "" },
+  { shape: "a folded question over an earlier draft", text: sixLines, caretBack: 20, staleDraft: "An earlier draft.\n\nIt has two lines." },
+]) {
+  test(`protected Send enters ${shape} whole when Aside's fill would type its last character short of the end`, async () => {
+    const browser = new FixtureBrowser();
+    browser.twoStepFill = { caretBack };
+    browser.staleDraft = staleDraft;
+    const { api, frames } = await open(browser, { prompt: text });
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await api.finish();
+    expect(browser.sends).toEqual([text]);
+    expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
   });
 }
 

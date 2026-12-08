@@ -7,11 +7,14 @@ import { dirname, join } from "node:path";
 import { Script } from "node:vm";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 import { readAsideProgram } from "../src/aside-program.ts";
-import { scriptRefusals } from "./helpers/snapshot-chat.ts";
+import { longPrompt, scriptRefusals } from "./helpers/snapshot-chat.ts";
 
 beforeAll(prepareMockCli, 120_000);
 
 const email = "owner@example.org";
+// A fake composer that holds the text it was given, as the page checks it
+// right after entering the prompt.
+const enteredComposer = { evaluate: (_read: unknown, spec?: { action?: string }) => spec?.action === "entered" };
 const program = new Script(`(async () => {
   request.driverDeadline ??= Date.now() + 115_000;
   ${readAsideProgram()}
@@ -239,7 +242,8 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
           waitFor: () => {}, count: () => 0,
           getAttribute: () => "Google Account: Example (" + ((sends ? afterSend : visible[checks++]) ?? email) + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => { fillsObserved++; } }),
+        getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => { fillsObserved++; } }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: () => { closed++; },
@@ -365,7 +369,8 @@ test.each([
         count: () => 0,
         getAttribute: () => "Google Account: Example (" + email + ")",
       }),
-      getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+      getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+      keyboard: { insertText: () => {} },
     }),
     closeTab: () => { closed++; },
   };
@@ -467,7 +472,8 @@ test.each([
           count: () => 0,
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+        getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: () => {
@@ -516,7 +522,8 @@ test.each([
             return "Google Account: Example (" + email + ")";
           },
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+        getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: () => {
@@ -555,7 +562,8 @@ test("opens one chat tab at the account's chat root per request and moves no tab
           count: () => Number(sent && selector === "model-response"),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+        getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: () => {},
@@ -676,7 +684,8 @@ async function renderedReply(root: FakeElement): Promise<string> {
           count: () => Number(sent && selector === "model-response"),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+        getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: () => {},
@@ -755,7 +764,8 @@ test.each([
           count: () => Number(sent && selector === "model-response"),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+        getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: () => {},
@@ -972,13 +982,14 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             : first && tieReadHangs ? new Promise<number>(() => {}) : Number(toolbarShown()),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
-        getByRole: (role?: string) => ({
+        getByRole: (role?: string) => ({ ...enteredComposer,
           waitFor: (options?: { timeout: number }) => role === "button" && generating.has(id) ? expire(options!.timeout, "the Stop button to be hidden") : undefined,
           fill: () => {
             if (first) now = firstFillAt;
             readyAt = now + readyDelay;
           },
         }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: (tab: { id: string }) => {
@@ -2342,7 +2353,10 @@ function pickerPage({
         evaluate: <T>(read: (input: never) => T, input?: unknown, options?: EvaluateOptions) => evaluateInPage(read, pickerDocument.location.href, {
           ...options, input, document: pickerDocument, now: () => now, chat, address: () => pickerDocument.location.href, globals: { crypto },
         }),
+        // As enteredComposer: this fake is also serialized into mock Aside
+        // processes, so it cannot refer to module constants.
         getByRole: () => ({
+          evaluate: (_read: unknown, spec?: { action?: string }) => spec?.action === "entered",
           waitFor: () => {},
           fill: (_value: string, options?: { timeout: number }) => {
             delayPreparation("fill", options?.timeout);
@@ -2356,6 +2370,7 @@ function pickerPage({
             onFill?.(id);
           },
         }),
+        keyboard: { insertText: () => {} },
       };
     },
     closeTab: (tab: { id: string }) => {
@@ -2409,6 +2424,16 @@ type HistoryFixture = {
   readonly afterFill?: PickerSelectionChange;
   readonly userTurn?: (prompt: string) => FakeElement;
   readonly prompt?: string;
+  // Aside 2.26.1208's fill: all but the last character, then the last one typed
+  // at a caret this many characters short of the end, as Quill left it.
+  readonly twoStepFill?: { readonly caretBack: number };
+  // The composer's text when the chat opens, as a draft left from earlier work.
+  readonly staleDraft?: string;
+  // What one keyboard.insertText leaves in the composer, when the editor changes it.
+  readonly insertedText?: (text: string) => string;
+  // What Aside returns for the page's composer read right after entry, in
+  // place of the page's own answer.
+  readonly enteredRead?: () => unknown;
   // false: the document has no Navigation API.
   readonly navigation?: false;
   // Chat links the document shows, such as Gemini's saved-chat sidebar.
@@ -2450,7 +2475,7 @@ function historyView(fields: HistoryView): HistoryView {
 }
 
 function historyPage(options: HistoryFixture = {}) {
-  const view = historyView({ href: savedRoot, email, prompt: "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true, challenge: false });
+  const view = historyView({ href: savedRoot, email, prompt: options.staleDraft ?? "", attached: true, replaced: false, answered: true, sendEnabled: true, sendVisible: true, challenge: false });
   let nextDocumentAccount: string | undefined;
   let failOpenedRead = options.failOpenedModeRead;
   let afterSavedMode = options.onSavedModeRead;
@@ -2685,9 +2710,19 @@ function historyPage(options: HistoryFixture = {}) {
         };
         return tab.locator(selector);
       },
-      getByRole: () => ({ ...role, evaluate,
-        fill(value: string) { view.prompt = value; role.fill(value); },
+      getByRole: () => ({ ...role,
+        evaluate: (read: (node: object, spec: object) => unknown, spec: { action?: string }) =>
+          spec.action === "entered" && options.enteredRead ? options.enteredRead() : evaluate(read, spec),
+        fill(value: string) {
+          const step = value ? options.twoStepFill : undefined;
+          const typed = value.slice(0, -1);
+          const caret = typed.length - (step?.caretBack ?? 0);
+          view.prompt = step ? typed.slice(0, caret) + value.slice(-1) + typed.slice(caret) : value;
+          role.fill(value);
+          if (view.prompt !== value) throw new Error("Fill did not set the expected contenteditable value");
+        },
       }),
+      keyboard: { insertText(text: string) { view.prompt += options.insertedText?.(text) ?? text; } },
     };
   };
   return { ...page, state, transcript, view, tabs, historyWaits,
@@ -2717,6 +2752,65 @@ test.each([true, false])("sends a multiline draft and emits only its new turn wi
   expect(page.trace.frames.slice(replies.length)).toEqual(fresh ? [] : [restoredFrame(primary, null)]);
   expect(page.trace.sends).toEqual([fresh ? primary.id : quick.id]);
   expect(page.trace.closed.at(-1)).toBe((fresh ? "tab-1 " : "tab-2 ") + primary.id);
+});
+
+// Aside 2.26.1208's fill typed the last character where Quill had left the
+// caret, short of the end. The request that failed had 24,574 characters on
+// 373 lines; a draft left in the composer must not survive either.
+const shortMultiline = 'First line\n\n  indented line\n```tool_call\n{"nonce": "gm-1"}\n```\nLast line.';
+test.each([
+  { shape: "a short multiline prompt", prompt: shortMultiline, caretBack: 20 },
+  { shape: "a 24,574-character, 373-line prompt", prompt: longPrompt("Last line."), caretBack: 368 },
+  { shape: "a multiline prompt over an earlier draft", prompt: shortMultiline, caretBack: 20, staleDraft: "An earlier draft.\n\nIt has two lines." },
+].flatMap(entry => [true, false].map(fresh => ({ ...entry, fresh }))))(
+  "enters $shape whole when Aside's fill would type its last character short of the end (fresh $fresh)",
+  async ({ prompt, caretBack, staleDraft, fresh }) => {
+    const page = historyPage({ fresh, prompt, staleDraft, twoStepFill: { caretBack } });
+    await runPage(page.state);
+    const replies = page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "));
+    expect(replies.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)))).toEqual([
+      { text: "new answer", conversation: { id: savedId, turns: fresh ? 1 : 2 } },
+    ]);
+    expect({ draft: page.view.prompt, sends: page.trace.sends }).toEqual({ draft: prompt, sends: [fresh ? primary.id : quick.id] });
+  },
+);
+
+// One text input reads nothing back, as Aside's fill did. An unbound request
+// has no other draft check before Send, and a bound one stops at the step that
+// entered the text.
+test.each([
+  { request: "an unbound fresh request", options: { fresh: true, includeConversation: false } },
+  { request: "a bound fresh request", options: { fresh: true } },
+  { request: "a continuation", options: { fresh: false } },
+].flatMap(entry => [
+  { ...entry, change: "an added space", insertedText: (text: string) => text.replace("\n", " \n") },
+  { ...entry, change: "a misplaced last character", insertedText: (text: string) => text.slice(0, 4) + text.slice(-1) + text.slice(4, -1) },
+]))("stops at fill_prompt without sending when the composer takes $change for $request", async ({ options, insertedText }) => {
+  const page = historyPage({ ...options, prompt: "First line\n\nLast line.", insertedText });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await expect(api.prepare()).rejects.toThrow("The composer does not hold the entered prompt");
+  expect({ step: api.step, sends: page.trace.sends }).toEqual({ step: "fill_prompt", sends: [] });
+});
+
+test("sends an unbound request's multiline prompt once the composer holds it", async () => {
+  const page = historyPage({ fresh: true, includeConversation: false, prompt: shortMultiline });
+  await runPage(page.state);
+  expect({ draft: page.view.prompt, sends: page.trace.sends }).toEqual({ draft: shortMultiline, sends: [primary.id] });
+});
+
+// The composer check is a page read like the others: Aside's script refusal
+// and its timeouts keep their reasons, and only a true answer passes.
+test.each([
+  { failure: "Aside refuses page scripts", enteredRead: () => Promise.reject(new Error(scriptRefusals["2.26.1208"])), reason: "aside_scripts_blocked" },
+  { failure: "Aside's read times out", enteredRead: () => Promise.reject(new Error("Timeout 5000ms exceeded.")), reason: "browser_timeout" },
+  { failure: "the read answers something other than true", enteredRead: () => ({ href: savedRoot }), reason: "The composer does not hold the entered prompt" },
+].flatMap(entry => [true, false].map(bound => ({ ...entry, bound }))))("stops at fill_prompt with $reason when $failure (bound $bound)", async ({ enteredRead, reason, bound }) => {
+  const page = historyPage({ fresh: true, includeConversation: bound, enteredRead });
+  await pageScript.runInNewContext(page.state);
+  const api = page.state.gemination!;
+  await expect(api.prepare()).rejects.toThrow(reason);
+  expect({ step: api.step, sends: page.trace.sends }).toEqual({ step: "fill_prompt", sends: [] });
 });
 
 test.each([
@@ -3557,7 +3651,8 @@ test.each(["another prompt", "fixture report", "fixture"])("reads a plain reques
         count: () => Number(sent && selector === "model-response"),
         getAttribute: () => label,
       }),
-      getByRole: () => ({ waitFor: () => {}, fill: () => {} }),
+      getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
+      keyboard: { insertText: () => {} },
     }),
     closeTab: () => {},
   };

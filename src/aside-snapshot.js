@@ -81,7 +81,7 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
   active(target.forRestore);
   const timeout = remainingTime(deadline);
   try {
-    if (action === "fill") await ref.fill(request.prompt, { timeout });
+    if (action === "fill") await enterPrompt(ref, chat, deadline);
     else if (action === "Escape") await ref.press("Escape", { timeout });
     else await ref.click({ timeout });
     // A changed address cannot authorize another action. Even a fresh Send

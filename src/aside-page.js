@@ -950,6 +950,9 @@ function inspectTurn(root, spec) {
     spec = root;
     root = spec.action === "send" && !spec.legacy ? document[Symbol.for("gemination.verifiedTurn")]?.editor : undefined;
   }
+  // Right after the ordinary path enters the prompt: does the composer hold
+  // it line for line?
+  if (spec.action === "entered") return draftMatches(root);
   // Recover fenced code as well as prose. Gemini renders fences as HTML and
   // drops their labels. The gateway runs only a column-0 fence carrying the
   // request nonce, so quoted and listed content keeps its markdown prefix.
@@ -1040,6 +1043,10 @@ function inspectTurn(root, spec) {
     return lines.join("\n");
   }
 
+  function draftMatches(editor) {
+    return draftText(editor)?.replace(/\r\n/g, "\n") === spec.prompt.replace(/\r\n/g, "\n");
+  }
+
   const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   const identity = { href: location.href, label: account?.getAttribute("aria-label") };
   const visible = node => node.isConnected && node.ownerDocument === document &&
@@ -1125,8 +1132,7 @@ function inspectTurn(root, spec) {
     return { ...identity, error: "conversation_mismatch" };
   }
   if (spec.action === "send" || spec.action === "ready") {
-    if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root || !visible(root) ||
-        draftText(root)?.replace(/\r\n/g, "\n") !== spec.prompt.replace(/\r\n/g, "\n"))) {
+    if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root || !visible(root) || !draftMatches(root))) {
       return { ...identity, error: "conversation_mismatch" };
     }
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
@@ -1629,6 +1635,19 @@ function deferSubmit(frame) {
   return false;
 }
 
+// Aside 2.26.1208's fill inserts all but the last character and then types the
+// last one at the caret. After a long multiline insert, Gemini's Quill editor
+// leaves the caret short of the end, so that character lands inside the text
+// and Aside refuses the draft. Clear the editor with fill(""), then insert the
+// whole prompt as one text input at the caret. That input reads nothing back,
+// so prepareDraft compares the composer with the prompt line by line on both
+// paths. A dedicated Chromium profile's fill inserts it once.
+async function enterPrompt(editor, chat, deadline) {
+  if (request.dedicatedProfile) return beforeDeadline(timeout => editor.fill(request.prompt, { timeout }), deadline, chat);
+  await beforeDeadline(timeout => editor.fill("", { timeout }), deadline, chat);
+  await withinDeadline(() => chat.keyboard.insertText(request.prompt), deadline);
+}
+
 async function prepareDraft(editor) {
   models = undefined;
   if (wanted || request.defaultModeId) {
@@ -1661,7 +1680,16 @@ async function prepareDraft(editor) {
     const expected = savedHref ?? tab.url();
     await withinDeadline(() => snapshotAction(tab, { selector: snapshotEditor, role: "textbox" }, "fill", expected, actionDeadline));
     snapshotRequire(await snapshotTextMatches(tab.locator(snapshotEditor), ":scope > *", request.prompt, actionDeadline));
-  } else await beforeDeadline(timeout => editor.fill(request.prompt, { timeout }));
+  } else {
+    await enterPrompt(editor, tab, actionDeadline);
+    // An unbound request has no other draft check before Send, and a mismatch
+    // found here is reported with the step that entered the text. Like every
+    // page read, Aside's script refusal and timeouts keep their own reasons.
+    if (!request.dedicatedProfile) {
+      const entered = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "entered", prompt: request.prompt })));
+      if (entered !== true) throw new Error("The composer does not hold the entered prompt");
+    }
+  }
   step = "verify_account_after_fill";
   await verifyAccount(true);
   if (wanted) {
