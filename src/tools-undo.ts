@@ -122,14 +122,17 @@ export function registerUndoTool(deps: UndoToolDeps): void {
           if (st && (st.isSymbolicLink() || !st.isFile())) {
             return errorResult(`Not a regular file: ${safePath}`);
           }
+          if (st && st.size > maxEditableBytes) {
+            return errorResult(`File too large (${st.size} bytes; max ${maxEditableBytes}): ${safePath}`);
+          }
           const currentSha256 = st ? (hashFileStat(safePath)?.sha256 ?? null) : null;
           if (!force && currentSha256 !== targetReceipt.afterSha256) {
             return errorResult(
               `File modified or missing since operation ${targetReceipt.operationId}; inspect ${safePath} or pass force=true to overwrite`,
             );
           }
-          if (st && st.size <= maxEditableBytes && currentSha256) {
-            captureFileSnapshot(ctx.configDir, safePath, currentSha256);
+          if (currentSha256 && !captureFileSnapshot(ctx.configDir, safePath, currentSha256)) {
+            return errorResult(`Unable to capture undo snapshot before changing ${safePath}`);
           }
 
           const snapshot = targetReceipt.beforeSha256 === null ? null : readFileSnapshot(ctx.configDir, targetReceipt.beforeSha256);

@@ -150,4 +150,24 @@ describe("tiered readonlyRoots and reversible lifecycle tools", () => {
       await beta.close();
     }
   });
+
+  test.each([
+    ["a new path", "moved.bin", false],
+    ["a smaller file it replaced", "small.txt", true],
+  ])("refuses to undo a move of a file too large to snapshot onto %s", async (_label, to, overwrite) => {
+    const ws = join(baseDir, "ws");
+    mkdirSync(ws, { recursive: true });
+    const big = Buffer.alloc(10 * 1024 * 1024 + 1, 0x61);
+    writeFileSync(join(ws, "big.bin"), big);
+    writeFileSync(join(ws, "small.txt"), "small\n", "utf8");
+    const { client, close } = await openClient(join(baseDir, "cfg-big"), ws, { roots: [ws], allowShell: false });
+    try {
+      expect((await client.callTool({ name: "move_file", arguments: { from: "big.bin", to, overwrite } })).isError).not.toBe(true);
+      const undo = await client.callTool({ name: "undo_file", arguments: { path: to } });
+      expect(undo.isError).toBe(true);
+      expect(readFileSync(join(ws, to)).equals(big)).toBe(true);
+    } finally {
+      await close();
+    }
+  });
 });
