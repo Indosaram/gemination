@@ -29,7 +29,17 @@ func driverBindingEnv() ([]string, error) {
 		if !filepath.IsAbs(bin) || !filepath.IsAbs(dir) || (headless != "0" && headless != "1") || os.Getenv("GEMINATION_ASIDE_PROFILE") != "" {
 			return nil, errors.New("choose one Chromium binding with an absolute executable, dedicated profile directory and headless 0 or 1")
 		}
-		return []string{"GEMINATION_BROWSER=" + kind, "GEMINATION_CHROME_BIN=" + bin, "GEMINATION_BROWSER_PROFILE_DIR=" + dir, "GEMINATION_BROWSER_HEADLESS=" + headless}, nil
+		env := []string{"GEMINATION_BROWSER=" + kind, "GEMINATION_CHROME_BIN=" + bin, "GEMINATION_BROWSER_PROFILE_DIR=" + dir, "GEMINATION_BROWSER_HEADLESS=" + headless}
+		// The driver checks the profile's location on every request, as serve
+		// does at startup; a Mac that only its owner uses may relax that check.
+		switch os.Getenv("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION") {
+		case "":
+		case "1":
+			env = append(env, "GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION=1")
+		default:
+			return nil, errors.New("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION must be 1 or unset")
+		}
+		return env, nil
 	default:
 		return nil, errors.New("unsupported GEMINATION_BROWSER")
 	}
