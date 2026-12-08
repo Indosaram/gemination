@@ -43,4 +43,6 @@ jobs:
         env:
           GEMINATION_TEST_BROWSERS: ${{ runner.os == 'Windows' && 'chrome,edge' || 'chrome' }}
           GEMINATION_ROTATION_CORE: ${{ github.workspace }}/crates/rotation-core/target/release/rotation-core${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: bun test tests
+        # Desktop Linux gives each account its own group and umask 002, so a
+        # test folder must not rely on umask 022 to keep others from changing it.
+        run: ${{ runner.os == 'Linux' && 'umask 002 &&' || '' }} bun test tests

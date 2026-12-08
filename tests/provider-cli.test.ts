@@ -1,8 +1,10 @@
-import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { browserEnvironment } from "../src/aside-environment.ts";
+import { dedicatedDirectory } from "../src/chromium-settings.ts";
 import { GATEWAY_VERSION } from "../src/provider-release.ts";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
@@ -95,6 +97,14 @@ function serveOnSubstitute(target: string) {
   } finally {
     Bun.spawnSync([join(system32, "cmd.exe"), "/d", "/c", join(system32, "subst.exe"), drive, "/d"], { stdout: "ignore", stderr: "ignore" });
   }
+}
+
+// Runs a diskpart script, which needs an elevated process (see windowsAdmin).
+function diskpart(name: string, commands: readonly string[]) {
+  const script = join(root, name);
+  writeFileSync(script, commands.join("\r\n") + "\r\n");
+  const result = Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "diskpart.exe"), "/s", script], { stdout: "pipe", stderr: "pipe" });
+  return { exitCode: result.exitCode, output: `${result.stdout}${result.stderr}`.trim().slice(-800) };
 }
 
 test.each([
@@ -371,14 +381,61 @@ test.if(process.platform === "darwin" && !tempVolumeIgnoresOwnership)("a Chromiu
   // Folders created below it would let everyone add and remove their entries.
   expect(Bun.spawnSync(["/bin/chmod", "+a", "group:everyone allow add_subdirectory,delete_child,directory_inherit,only_inherit", parent]).exitCode).toBe(0);
   const created = join(parent, "new");
-  const served = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(created, "profile")], providerKey,
+  const served = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(created, "deeper", "profile")], providerKey,
     { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: undefined });
   // A folder made the ordinary way inherits the entry.
   const control = join(parent, "control");
   mkdirSync(control);
   const entries = (path: string) => Bun.spawnSync(["/bin/ls", "-lde", path]).stdout.toString().split("\n").slice(1).filter(Boolean).length;
-  expect({ exitCode: served.exitCode, stderr: served.stderr.toString(), created: entries(created), control: entries(control) })
-    .toEqual({ exitCode: 0, stderr: "", created: 0, control: 1 });
+  expect({ exitCode: served.exitCode, stderr: served.stderr.toString(), created: [entries(created), entries(join(created, "deeper"))], control: entries(control) })
+    .toEqual({ exitCode: 0, stderr: "", created: [0, 0], control: 1 });
+}, 30_000);
+
+// Until it is private, each folder made above a new profile carries the
+// access list of the folder above it, which may let another account replace
+// what the folder holds.
+test.if(process.platform === "darwin")("a new macOS profile is refused when a folder made above it is replaced by a link, right after it is made or while the folders above it are made private, and the link's target keeps its access list", () => {
+  const realMkdir = fs.mkdirSync;
+  const realSpawn = Bun.spawnSync;
+  const entries = (path: string) => Bun.spawnSync(["/bin/ls", "-lde", path]).stdout.toString().split("\n").slice(1).filter(Boolean).length;
+  const attempt = (step: "mkdir" | "chmod") => {
+    const base = join(root, step);
+    const elsewhere = join(base, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    // An entry the user set on a folder of their own.
+    expect(Bun.spawnSync(["/bin/chmod", "+a", "group:everyone allow list,search", elsewhere]).exitCode).toBe(0);
+    const made = join(base, "new", "deeper");
+    let replaced = false;
+    const replace = () => {
+      if (replaced || !existsSync(made)) return;
+      replaced = true;
+      renameSync(made, join(base, "moved"));
+      symlinkSync(elsewhere, made);
+    };
+    const mkdir = spyOn(fs, "mkdirSync").mockImplementation((path, options) => {
+      const result = realMkdir(path, options);
+      if (step === "mkdir" && typeof options === "object" && options?.recursive) replace();
+      return result;
+    });
+    const spawn = spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) => {
+      if (step === "chmod" && args[0][0] === "/bin/chmod") replace();
+      return realSpawn(...args);
+    }) as typeof Bun.spawnSync);
+    let refusal = "";
+    try {
+      dedicatedDirectory(join(made, "profile"), process.execPath);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      refusal = error.message;
+    } finally {
+      mkdir.mockRestore();
+      spawn.mockRestore();
+    }
+    return { replaced, refusal, kept: entries(elsewhere), created: existsSync(join(elsewhere, "profile")) };
+  };
+  expect([attempt("mkdir"), attempt("chmod")]).toEqual(Array(2).fill({
+    replaced: true, refusal: expect.stringContaining("is a link or a mount point"), kept: 1, created: false,
+  }));
 }, 30_000);
 
 test.if(process.platform === "win32")("a Chromium gateway refuses a claimed profile whose marker or nested file another account owns", () => {
@@ -505,6 +562,29 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows checks the 
   expect(readFileSync(report, "utf8")).toBe(join(own, "profile"));
 }, 30_000);
 
+test.if(process.platform === "win32")("a Chromium profile on Windows is refused below a junction that appears after its path was named, and nothing is made where the junction leads", () => {
+  const own = join(root, "own");
+  mkdirSync(own);
+  const later = join(root, "later");
+  const realNative = realpathSync.native;
+  // The junction appears right after Gemination names the folders on the path.
+  const native = spyOn(realpathSync, "native").mockImplementation(((path: fs.PathLike) => {
+    const named = realNative(path);
+    if (!existsSync(later)) symlinkSync(own, later, "junction");
+    return named;
+  }) as typeof realpathSync.native);
+  let refusal = "";
+  try {
+    dedicatedDirectory(join(later, "profile"), process.execPath);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    refusal = error.message;
+  } finally {
+    native.mockRestore();
+  }
+  expect({ refusal, created: existsSync(join(own, "profile")) }).toEqual({ refusal: expect.stringContaining("is a link or a mount point"), created: false });
+});
+
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.
 test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile in a network folder, by a mapped drive letter or a UNC path", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
@@ -538,6 +618,18 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows refuses a p
   expect({ exitCode, refused: stderr.includes("drive of the dedicated browser profile does not exist") }).toEqual({ exitCode: 1, refused: true });
 }, 30_000);
 
+test.if(process.platform === "win32")("a Chromium profile on a volume that Windows cannot name is refused with an explanation", () => {
+  // Windows names no folder on a volume that bypasses its mount manager, as on some RAM disks; Bun reports EISDIR.
+  const native = spyOn(realpathSync, "native").mockImplementation(() => {
+    throw Object.assign(new Error("EISDIR: illegal operation on a directory, realpath"), { code: "EISDIR" });
+  });
+  try {
+    expect(() => dedicatedDirectory(join(root, "profile"), process.execPath)).toThrow("Windows cannot name the drive");
+  } finally {
+    native.mockRestore();
+  }
+});
+
 test.if(windowsAdmin)("a Chromium gateway on Windows accepts a profile at the root of a data volume that every signed-in user may modify, but not once they may remove entries in it", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
   const letter = ["V:", "W:", "X:", "Y:", "Z:"].find(drive => !existsSync(drive + "\\"));
@@ -547,12 +639,6 @@ test.if(windowsAdmin)("a Chromium gateway on Windows accepts a profile at the ro
   // reported the disk as already detached and left it attached, so both
   // diskpart runs name the image by its long path.
   const image = join(realpathSync.native(root), "data.vhdx");
-  const diskpart = (name: string, commands: readonly string[]) => {
-    const script = join(root, name);
-    writeFileSync(script, commands.join("\r\n") + "\r\n");
-    const result = Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "diskpart.exe"), "/s", script], { stdout: "pipe", stderr: "pipe" });
-    return { exitCode: result.exitCode, output: `${result.stdout}${result.stderr}`.trim().slice(-800) };
-  };
   const attached = diskpart("attach.txt", [`create vdisk file="${image}" maximum=64 type=expandable`, `select vdisk file="${image}"`, "attach vdisk",
     "create partition primary", "format fs=ntfs quick", `assign letter=${drive[0]}`]);
   let detached: ReturnType<typeof diskpart> | undefined;
@@ -574,6 +660,30 @@ test.if(windowsAdmin)("a Chromium gateway on Windows accepts a profile at the ro
     detached = diskpart("detach.txt", [`select vdisk file="${image}"`, "detach vdisk"]);
   }
   // A disk left attached keeps its image open, so the folder cannot be removed.
+  expect(detached).toMatchObject({ exitCode: 0 });
+}, 60_000);
+
+test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile below a folder where a volume is mounted", () => {
+  const report = join(root, "gateway.txt");
+  makeMockCli(cacheDamagedStockRelease(), browserFilename, `require('node:fs').writeFileSync(${JSON.stringify(report)}, process.env.GEMINATION_BROWSER_PROFILE_DIR);`);
+  const image = join(root, "mounted.vhdx");
+  const mount = join(root, "mount");
+  mkdirSync(mount);
+  // Without a drive letter, Windows names the volume's folders through the mount folder.
+  const attached = diskpart("attach.txt", [`create vdisk file="${image}" maximum=64 type=expandable`, `select vdisk file="${image}"`, "attach vdisk",
+    "create partition primary", "format fs=ntfs quick", "remove all noerr", `assign mount="${mount}"`]);
+  let detached: ReturnType<typeof diskpart> | undefined;
+  try {
+    expect(attached).toMatchObject({ exitCode: 0 });
+    // The owner and access list read through the mount folder are the volume root's, here made private.
+    makePrivate(mount);
+    const served = serveWindowsProfile(join(mount, "profile"));
+    expect({ exitCode: served.exitCode, refused: served.stderr.includes("is a link or a mount point"), created: existsSync(join(mount, "profile")), gateway: existsSync(report) ? readFileSync(report, "utf8") : undefined })
+      .toEqual({ exitCode: 1, refused: true, created: false, gateway: undefined });
+  } finally {
+    Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "mountvol.exe"), mount + "\\", "/D"], { stdout: "ignore", stderr: "ignore" });
+    detached = diskpart("detach.txt", [`select vdisk file="${image}"`, "detach vdisk"]);
+  }
   expect(detached).toMatchObject({ exitCode: 0 });
 }, 60_000);
 
