@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
+import { browserEnvironment } from "../src/aside-environment.ts";
 import { GATEWAY_VERSION } from "../src/provider-release.ts";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 
@@ -400,19 +401,25 @@ test.if(process.platform === "win32")("a Chromium gateway on Windows creates the
   expect(Bun.spawnSync(["icacls", base, "/grant", "*S-1-1-0:(OI)(CI)(IO)M"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
   const created = join(base, "new");
   const served = run(["serve", "--browser", "chrome", "--browser-bin", process.execPath, "--browser-profile-dir", join(created, "profile")], providerKey, { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" });
+  // A folder made the ordinary way inherits base's entry for Everyone.
+  const control = join(base, "control");
+  mkdirSync(control);
   const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const listAccess = Buffer.from(`$ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.SecurityIdentifier]
 'user ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-foreach ($rule in (Get-Acl -LiteralPath $env:GEMINATION_TEST_PATH).GetAccessRules($true, $true, $sid)) { $rule.IdentityReference.Value }`, "utf16le").toString("base64");
-  const read = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", listAccess],
-    { env: { ...process.env, GEMINATION_TEST_PATH: created }, stdout: "pipe", stderr: "pipe" });
-  const lines = read.stdout.toString().split(/\r?\n/).filter(Boolean);
-  const user = lines.find(line => line.startsWith("user "))?.slice(5);
-  const accounts = lines.filter(line => !line.startsWith("user "));
-  // The list must show the user's own entry, so an unreadable list cannot pass.
-  expect({ exitCode: served.exitCode, read: read.exitCode, listsUser: user !== undefined && accounts.includes(user) }).toEqual({ exitCode: 0, read: 0, listsUser: true });
-  expect(accounts).not.toContain("S-1-1-0");
+foreach ($rule in [System.IO.DirectoryInfo]::new($env:GEMINATION_TEST_PATH).GetAccessControl('Access').GetAccessRules($true, $true, $sid)) { $rule.IdentityReference.Value }`, "utf16le").toString("base64");
+  const access = (path: string) => {
+    const read = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", listAccess],
+      { env: { ...browserEnvironment(), GEMINATION_TEST_PATH: path }, stdout: "pipe", stderr: "pipe" });
+    const lines = read.stdout.toString().split(/\r?\n/).filter(Boolean);
+    const user = lines.find(line => line.startsWith("user "))?.slice(5);
+    const accounts = lines.filter(line => !line.startsWith("user "));
+    return { read: read.exitCode, user: user !== undefined && accounts.includes(user), everyone: accounts.includes("S-1-1-0") };
+  };
+  expect({ served: served.exitCode, created: access(created), control: access(control) }).toEqual({
+    served: 0, created: { read: 0, user: true, everyone: false }, control: { read: 0, user: true, everyone: true },
+  });
 }, 30_000);
 
 test("ego lite binds an explicitly prepared profile to its discovered executable and refuses unowned profiles", () => {
