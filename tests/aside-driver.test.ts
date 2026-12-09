@@ -217,7 +217,7 @@ async function runPage(state: PageState): Promise<void> {
 const cases = [
   { scenario: "account absent", accounts: [], visible: [], fills: 0, tabs: 0, error: "account_unavailable" },
   { scenario: "ambiguous signed-in account", accounts: [email, email], visible: [], fills: 0, tabs: 0, error: "account_unavailable" },
-  { scenario: "another account on first paint", accounts: [email], visible: ["other@example.org"], fills: 0, tabs: 1, error: "account_mismatch" },
+  { scenario: "another account holds through the new tab's account window", accounts: [email], visible: ["other@example.org"], fills: 0, tabs: 1, error: "account_mismatch" },
   { scenario: "account switches after filling", accounts: [email], visible: [email, "other@example.org"], fills: 1, tabs: 1, error: "account_mismatch" },
   { scenario: "account switches while generating", accounts: [email], visible: [email], afterSend: "other@example.org", fills: 1, submissions: 1, tabs: 1, error: "account_mismatch" },
 ];
@@ -228,6 +228,8 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
   let checks = 0;
   let fillsObserved = 0;
   let sends = 0;
+  const own = "Google Account: Example (" + email + ")";
+  const label = (check: number) => "Google Account: Example (" + ((sends ? afterSend : visible[check]) ?? email) + ")";
   const browserState: PageState = {
     URL,
     request: { email, prompt: "fixture" },
@@ -238,9 +240,13 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
       return {
         url: () => url,
         evaluate: <T>(read: (input: never) => T, input?: unknown, options?: EvaluateOptions) => evaluateInPage(read, url, { ...options, input, send: () => { sends++; } }),
-        locator: () => ({
-          waitFor: () => {}, count: () => 0,
-          getAttribute: () => "Google Account: Example (" + ((sends ? afterSend : visible[checks++]) ?? email) + ")",
+        locator: (selector: string) => ({
+          // The new tab's first check waits for a link naming this account. These labels hold while it waits.
+          waitFor: ({ timeout }: { timeout?: number } = {}) => {
+            if (selector.includes("[aria-label$=") && label(checks) !== own) throw new Error(`Timeout ${timeout}ms exceeded`);
+          },
+          count: () => 0,
+          getAttribute: () => label(checks++),
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => { fillsObserved++; } }),
         keyboard: { insertText: () => {} },
@@ -251,6 +257,69 @@ test.each(cases)("fails closed when $scenario", async ({ accounts, visible, afte
 
   await expect(runPage(browserState)).rejects.toThrow(error);
   expect({ opened, closed, fillsObserved, sends }).toEqual({ opened: tabs, closed: tabs, fillsObserved: fills, sends: submissions });
+});
+
+// A tab the request just opened can name another account, or no address, on its
+// account link before it names the signed-in account. Its first check waits within
+// the account window for a link naming this account. Nothing is entered or clicked
+// before that, and a link that never names it still fails closed.
+type Settling = { fills: number; clicks: number; closed: number; atMatch?: { fills: number; clicks: number } };
+
+function settlingState(labels: readonly string[], seen: Settling): PageState {
+  let shown = 0;
+  const settlingTab = (url: string) => ({
+    url: () => url,
+    evaluate: <T>(read: (input: never) => T, input?: unknown, options?: EvaluateOptions) =>
+      evaluateInPage(read, url, { ...options, input, label: labels[shown] ?? null, send: () => { seen.clicks++; } }),
+    locator: (selector: string) => ({
+      waitFor: ({ timeout }: { timeout?: number } = {}) => {
+        if (!selector.includes("[aria-label$=")) {
+          if (labels[shown] === undefined) throw new Error(`Timeout ${timeout}ms exceeded`);
+          return;
+        }
+        // While the check waits, the label moves on to the first one naming this account.
+        const named = labels.findIndex((label, index) => index >= shown && label.endsWith("(" + email + ")"));
+        if (named < 0) throw new Error(`Timeout ${timeout}ms exceeded`);
+        shown = named;
+        seen.atMatch = { fills: seen.fills, clicks: seen.clicks };
+      },
+      count: () => 0,
+      getAttribute: () => labels[shown] ?? null,
+    }),
+    getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => { seen.fills++; } }),
+    keyboard: { insertText: () => {} },
+  });
+  return {
+    URL,
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: settlingTab,
+    closeTab: () => { seen.closed++; },
+  };
+}
+
+test.each([
+  { scenario: "another account", first: "Google Account: Example (other@example.org)" },
+  { scenario: "no address", first: "Google Account: Example" },
+])("enters nothing until the new tab's account link turns from $scenario to this account", async ({ first }) => {
+  const seen: Settling = { fills: 0, clicks: 0, closed: 0 };
+  const browserState = settlingState([first, "Google Account: Example (" + email + ")"], seen);
+  await pageScript.runInNewContext(browserState);
+  expect(await browserState.gemination!.prepare()).toBe(true);
+  expect(seen).toEqual({ fills: 1, clicks: 0, closed: 0, atMatch: { fills: 0, clicks: 0 } });
+});
+
+test.each([
+  { scenario: "names another account", labels: ["Google Account: Example (other@example.org)"], error: "account_mismatch" },
+  { scenario: "has no address", labels: ["Google Account: Example"], error: "account_mismatch" },
+  { scenario: "has no label", labels: [], error: "browser_timeout" },
+])("fails closed when the new tab's account link $scenario through the account window", async ({ labels, error }) => {
+  const seen: Settling = { fills: 0, clicks: 0, closed: 0 };
+  const browserState = settlingState(labels, seen);
+  await pageScript.runInNewContext(browserState);
+  await expect(browserState.gemination!.prepare()).rejects.toThrow(error);
+  expect(seen).toEqual({ fills: 0, clicks: 0, closed: 1 });
 });
 
 // An error that is not one of the page's reasons reaches the client as
