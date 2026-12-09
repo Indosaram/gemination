@@ -115,6 +115,9 @@ for (const kind of kinds) {
   const executable = findChromium({ kind, override });
   if (!executable) throw new Error(`CI requires an installed ${kind}; not downloading a browser.`);
   const headless = process.env.GEMINATION_TEST_HEADED !== "1";
+  // A launch that can be the first of a run gets room for a cold start, which
+  // the driver allows 30 s. The follow-up turn starts the same browser and
+  // profile again, so its start is warm.
   test(`${kind}: a dedicated profile sends one multiline turn, restores the mode and resumes the verified chat`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-turn-"));
     const launch = fixtureLaunch(executable, dir, headless);
@@ -122,7 +125,7 @@ for (const kind of kinds) {
     using fixture = interceptLocalPages();
     const session = new ChromiumSession(launch, email);
     try {
-      const reply = await runDriver(request, AbortSignal.timeout(20_000), session);
+      const reply = await runDriver(request, AbortSignal.timeout(45_000), session);
       expect(reply).toMatchObject({ text: "Read: first line next line", sends: 1, models: [first, { ...second, thinking: [] }], conversation: { id: "fixture-chat", turns: 1 } });
       expect(fixture.events.splice(0)).toEqual(["fixture mode " + second.id, "fixture send " + second.id, "fixture mode " + first.id]);
       const followup = new ChromiumSession(launch, email);
@@ -131,7 +134,7 @@ for (const kind of kinds) {
       expect(final).toMatchObject({ text: "Read: tool result", sends: 1, conversation: { id: "fixture-chat", turns: 2 } });
       expect(fixture.events).toEqual(["fixture mode " + second.id, "fixture send " + second.id, "fixture mode " + first.id]);
     } finally { await removeMockCliDir(dir); }
-  }, 45_000);
+  }, 100_000);
   test.each([
     ["other account", "account_mismatch"], ["sorry", "google_sorry"], ["captcha", "google_sorry"],
     ["verification", "browser_login_required"], ["signed out", "browser_login_required"],
@@ -140,14 +143,14 @@ for (const kind of kinds) {
     using fixture = interceptLocalPages(screen);
     const session = new ChromiumSession(fixtureLaunch(executable, dir, headless), email);
     try {
-      await expect(runDriver({ prompt: "must not send", allowResend: true, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") }, AbortSignal.timeout(16_000), session)).rejects.toThrow(reason);
+      await expect(runDriver({ prompt: "must not send", allowResend: true, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") }, AbortSignal.timeout(45_000), session)).rejects.toThrow(reason);
       expect(fixture.events).toEqual([]);
     } finally { await removeMockCliDir(dir); }
-  }, 20_000);
+  }, 60_000);
   test(`${kind}: a locator waits for one attached element even when it is not displayed`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-locator-"));
     using fixture = interceptLocalPages();
-    const pipe = await CdpPipe.launch(fixtureLaunch(executable, dir, headless), AbortSignal.timeout(15_000));
+    const pipe = await CdpPipe.launch(fixtureLaunch(executable, dir, headless), AbortSignal.timeout(45_000));
     try {
       const tab = await ChromiumTab.create(pipe, { email, refusal: {} });
       await tab.navigate("https://gemini.google.com/app");
@@ -171,5 +174,5 @@ for (const kind of kinds) {
       await pipe.close();
       await removeMockCliDir(dir);
     }
-  }, 30_000);
+  }, 60_000);
 }

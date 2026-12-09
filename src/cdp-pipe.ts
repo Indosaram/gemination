@@ -58,7 +58,9 @@ export class CdpPipe {
       throw new BrowserDriverError("browser_launch_failed", 69);
     }
     const connection = new CdpPipe(child, input, output);
-    const startup = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    // A cold first start of Chrome has taken longer than 15 s on CI runners.
+    // The driver's own deadline still bounds the whole request.
+    const startup = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     try {
       await Promise.race([connection.send("Browser.getVersion"), once(startup, "abort").then(() => startup.throwIfAborted())]);
       return connection;
