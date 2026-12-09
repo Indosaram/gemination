@@ -105,6 +105,9 @@ func browserError(err error) *apiError {
 }
 
 func writeAPIError(w http.ResponseWriter, problem *apiError) {
+	if recorder, ok := w.(*journalResponseWriter); ok {
+		recorder.errorCode = problem.code
+	}
 	writeJSON(w, problem.status, map[string]any{"error": map[string]string{
 		"type": problem.kind, "code": problem.code, "message": problem.message,
 	}})

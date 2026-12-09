@@ -46,13 +46,17 @@ type gateway struct {
 }
 
 func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, now func() time.Time) *gateway {
-	contPath := continuationStorePath(settings.traffic.stateDir, driver.accountLock)
-	modelsPath := modelsStorePath(settings.traffic.stateDir, driver.accountLock)
+	scope := driver.stateScope
+	if scope == "" {
+		scope = driver.accountLock
+	}
+	contPath := continuationStorePath(settings.traffic.stateDir, scope)
+	modelsPath := modelsStorePath(settings.traffic.stateDir, scope)
 	return &gateway{
 		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits,
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
-		sorryPath: googleCooldownPath(settings.traffic.stateDir), continuationPath: contPath, modelsPath: modelsPath,
+		sorryPath: egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
 		requests: newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey))),
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
 	}
@@ -106,6 +110,11 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, problem)
 		return
 	}
+	g.completeRequest(w, r, request, false)
+}
+
+// reserved is used only by the pool after it owns this gateway's active slot.
+func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, request submission, reserved bool) {
 	webModel, listed := g.webModel(request.model)
 	if !listed {
 		writeAPIError(w, modelNotFound)
@@ -116,13 +125,15 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, problem)
 		return
 	}
-	select {
-	case g.active <- struct{}{}:
-		defer func() { <-g.active }()
-	default:
-		refuseRetry(w, 0)
-		writeAPIError(w, browserBusy)
-		return
+	if !reserved {
+		select {
+		case g.active <- struct{}{}:
+			defer func() { <-g.active }()
+		default:
+			refuseRetry(w, 0)
+			writeAPIError(w, browserBusy)
+			return
+		}
 	}
 	if g.continuationPath != "" {
 		g.receipts = loadContinuationCache(g.continuationPath, g.now())
@@ -198,6 +209,12 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := prepareJournalDispatch(w); err != nil {
+		var spacing *poolDispatchWait
+		if errors.As(err, &spacing) {
+			refuseRetry(w, spacing.wait)
+			writeAPIError(w, poolCooling)
+			return
+		}
 		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The dispatch marker could not be persisted. Nothing was sent.")
 		return
 	}

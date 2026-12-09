@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	idempotencyRetention      = 24 * time.Hour
-	maxIdempotencyRecords     = 256
-	maxIdempotencyRecordBytes = 12 << 20
-	maxIdempotencyStoreBytes  = 128 << 20
-	requestRecordMagic        = "GMI1"
+	idempotencyRetention         = 24 * time.Hour
+	maxIdempotencyRecords        = 256
+	maxIdempotencyRecordBytes    = 12 << 20
+	maxIdempotencyStoreBytes     = 128 << 20
+	maxPoolIdempotencyStoreBytes = 512 << 20
+	maxPendingRecordBytes        = 1024
+	requestRecordMagic           = "GMI1"
 )
 
 type requestRecord struct {
@@ -32,11 +34,13 @@ type requestRecord struct {
 	Started     int64               `json:"started"`
 	Completed   int64               `json:"completed,omitempty"`
 	Response    *storedHTTPResponse `json:"response,omitempty"`
+	Account     string              `json:"account,omitempty"`
 }
 
 type requestJournal struct {
-	dir string
-	key [sha256.Size]byte
+	dir      string
+	key      [sha256.Size]byte
+	parallel bool
 }
 
 func newRequestJournal(stateDir, accountLock string, apiKeyDigest [sha256.Size]byte) requestJournal {
@@ -127,6 +131,12 @@ func (j requestJournal) load(name string) (*requestRecord, error) {
 	if _, err := hex.DecodeString(record.Fingerprint); err != nil {
 		return nil, errors.New("invalid request fingerprint")
 	}
+	if record.Account != "" && !poolIDPattern.MatchString(record.Account) {
+		return nil, errors.New("invalid request account")
+	}
+	if record.Response == nil && len(data) > maxPendingRecordBytes {
+		return nil, errors.New("invalid pending request record")
+	}
 	if response := record.Response; response != nil {
 		if response.Status < 200 || response.Status > 599 || len(response.Body) > maxIdempotencyResponseBytes || record.Completed < record.Started {
 			return nil, errors.New("invalid saved response")
@@ -152,6 +162,9 @@ func (j requestJournal) save(name string, record requestRecord) error {
 	data = aead.Seal(data, nonce, plain, []byte(name))
 	if len(data) > maxIdempotencyRecordBytes {
 		return errors.New("request record too large")
+	}
+	if record.Response == nil && len(data) > maxPendingRecordBytes {
+		return errors.New("pending request record too large")
 	}
 	file, err := os.CreateTemp(j.dir, ".request-*")
 	if err != nil {
@@ -206,7 +219,7 @@ func (j requestJournal) ensureCapacity(now time.Time) error {
 	count, size := 0, int64(0)
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == "journal.lock" {
+		if name == "journal.lock" || (j.parallel && journalStripeName.MatchString(name)) {
 			continue
 		}
 		info, err := entry.Info()
@@ -238,10 +251,34 @@ func (j requestJournal) ensureCapacity(now time.Time) error {
 			}
 		}
 		count++
-		size += info.Size()
+		if j.parallel && info.Size() <= maxPendingRecordBytes {
+			record, err := j.load(name)
+			if err != nil || record == nil {
+				return errors.New("unverifiable journal record")
+			}
+			if record.Response == nil {
+				// Reserve a full response before dispatch, not just the marker.
+				size += maxIdempotencyRecordBytes
+			} else {
+				size += info.Size()
+			}
+		} else {
+			// A valid pending marker is bounded to 1 KiB at save/load. Larger
+			// records account for their actual bytes without decoding their
+			// response body under the admission lease. Replay and expired GC
+			// still authenticate and validate those completed responses.
+			size += info.Size()
+		}
 	}
-	if count >= maxIdempotencyRecords || size > maxIdempotencyStoreBytes-maxIdempotencyRecordBytes {
+	if count >= maxIdempotencyRecords || size > j.maxStoreBytes()-maxIdempotencyRecordBytes {
 		return errors.New("request journal capacity reached")
 	}
 	return nil
+}
+
+func (j requestJournal) maxStoreBytes() int64 {
+	if j.parallel {
+		return maxPoolIdempotencyStoreBytes
+	}
+	return maxIdempotencyStoreBytes
 }

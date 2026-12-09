@@ -10,6 +10,7 @@ test.each([
   "stock", "stock-capabilities", "capability-error", "bad-contract", "missing-limit", "unset",
   "recover", "fresh", "concurrent", "caller-key", "model-key", "conflict",
   "validation", "auth", "busy", "cooldown", "quota", "unknown", "commit", "network", "cancel", "empty",
+  "pool-recover", "pool-unknown", "pool-journal-busy",
 ])("generated OMP extension transport: %s", (scenario) => {
   const root = mkdtempSync(join(tmpdir(), "gemination-omp-transport-"));
   try {

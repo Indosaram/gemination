@@ -11,6 +11,7 @@ Gemination は、Gemini Web やローカル MCP クライアントから、許�
 - macOS・Windows・Linux 向けのファイル、検索、Git、コマンド、プロセス操作用 MCP ツール。
 - OAuth と Streamable HTTP の接続に加え、ローカルクライアント用 stdio 接続を提供。
 - Studio UI、ワークスペース制限、機密情報のマスキング、監査ログ、Gemini のモデルゲートウェイ。
+- 最大 32 アカウントのモデル API プールと、Chromium ごとの HTTP・HTTPS・認証なし SOCKS5 プロキシ固定。結果不明の要求は別アカウントで自動再生成しません。[設定・運用ガイド](../provider-pool.md)と[設定例](../provider-pool.example.json)を参照してください。
 
 ## はじめに
 

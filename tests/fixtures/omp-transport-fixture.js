@@ -93,6 +93,7 @@ const errorCases = {
   quota: [429, "fixture_quota", "quota exceeded: concurrent request limit.", true],
   unknown: [502, "browser_connection_closed", "fetch failed: socket closed; request outcome is unknown.", true],
   commit: [503, "idempotency_commit_failed", "The response could not be committed. timeout during commit.", true],
+  "pool-unknown": [409, "idempotency_outcome_unknown", "The original account's outcome is unknown.", true],
 };
 const gateway = Bun.serve({
   hostname: "127.0.0.1", port: 0,
@@ -107,20 +108,28 @@ const gateway = Bun.serve({
       if (scenario === "bad-contract") return Response.json({ ...capabilities, contract_version: 2 });
       if (scenario === "missing-limit") return Response.json({ ...capabilities,
         idempotency: { ...capabilities.idempotency, key_max_bytes: undefined } });
-      return Response.json(capabilities);
+      return Response.json({ ...capabilities, ...(scenario.startsWith("pool-") ? {
+        pooling: { enabled: true, account_header: "X-Gemination-Account", max_accounts: 32 },
+      } : {}) });
     }
     if (path === "/v1/models") return Response.json({ data: [{ id: "fixture-chat", max_model_len: 32768 }] });
     if (path !== "/v1/chat/completions") return new Response(null, { status: 404 });
     const body = await request.text();
     const key = request.headers.get("idempotency-key");
-    attempts.push({ key, body, trace: request.headers.get("x-fixture-trace") });
+    attempts.push({ key, body, trace: request.headers.get("x-fixture-trace"), account: request.headers.get("x-gemination-account") });
+    if (scenario === "pool-journal-busy" && attempts.length === 1) {
+      return Response.json({ error: { code: "journal_busy", message: "No dispatch; journal admission is busy." } }, {
+        status: 503, headers: { "Retry-After": "1", "X-Should-Retry": "true" },
+      });
+    }
     const fault = errorCases[scenario];
     if (fault) {
       const [status, code, message, noReplay] = fault;
       return Response.json({ error: { code, message, type: "fixture_error" } }, {
         status, headers: {
           ...(noReplay ? { "X-Should-Retry": "false" } : {}),
-          ...(scenario === "unknown" ? { "X-Gemination-Idempotency": "unknown" } : {}),
+          ...(["unknown", "pool-unknown"].includes(scenario) ? { "X-Gemination-Idempotency": "unknown" } : {}),
+          ...(scenario === "pool-unknown" ? { "X-Gemination-Account": "alpha" } : {}),
         },
       });
     }
@@ -248,7 +257,7 @@ try {
         assert.equal(init.redirect, "error");
         if (scenario === "network") throw new TypeError("fetch failed: socket closed");
         const response = await callerFetch(input, init);
-        if (scenario === "recover" && customCalls === 1) throw new TypeError("fetch failed after response was lost");
+        if (["recover", "pool-recover"].includes(scenario) && customCalls === 1) throw new TypeError("fetch failed after response was lost");
         if (scenario === "cancel") {
           controller.abort(new Error("Canceled after dispatch"));
           throw new DOMException("Canceled after dispatch", "AbortError");
@@ -260,6 +269,7 @@ try {
         onPayload(payload) { payloadCalls++; return payload; },
         onResponse() { responseCalls++; } };
       if (scenario === "caller-key" || scenario === "conflict") options.headers["iDeMpOtEnCy-KeY"] = "caller-request-1";
+      if (scenario.startsWith("pool-")) options.headers["X-Gemination-Account"] = "alpha";
       const first = await consume(registration, context, options,
         scenario === "model-key" ? { "IDEMPOTENCY-KEY": "model-request-1" } : undefined);
       assert.equal(globalThis.fetch, callerFetch, "the extension must not replace global fetch");
@@ -273,7 +283,7 @@ try {
         assert.equal(first.message.errorStatus, errorCases[scenario][0]);
         assert.match(first.message.errorMessage, new RegExp(errorCases[scenario][1]));
         assert.equal(attempts.length, scenario === "busy" ? 3 : 1);
-      } else if (["cooldown", "quota", "unknown", "commit", "network", "cancel", "empty"].includes(scenario)) {
+      } else if (["cooldown", "quota", "unknown", "commit", "network", "cancel", "empty", "pool-unknown"].includes(scenario)) {
         assert.equal(first.message.errorStatus, errorCases[scenario]?.[0] ?? (scenario === "empty" ? 200 : 409));
         assert.equal(first.message.stopReason, "aborted", "the adapter stops regeneration; this is not a successful reply");
         assert.equal(first.events.at(-1).reason, "aborted");
@@ -308,7 +318,7 @@ try {
         assert.ok(first.events.slice(0, 3).every((event, index) => event === observedEvents[index]));
         assert.equal(first.events.at(-1).type, "done");
         assert.equal(attempts[0].trace, "caller");
-        if (scenario === "recover") {
+        if (["recover", "pool-recover", "pool-journal-busy"].includes(scenario)) {
           assert.equal(attempts.length, 2);
           assert.equal(generationCount, 1);
           assert.equal(attempts[0].key, attempts[1].key);
@@ -345,6 +355,7 @@ try {
         }
       }
       assert.ok(attempts.every(attempt => typeof attempt.key === "string" && attempt.key.length <= 128));
+      if (scenario.startsWith("pool-")) assert.ok(attempts.every(attempt => attempt.account === "alpha"));
     }
     console.log(JSON.stringify({ scenario, ok: true, requests: attempts.length, generations: generationCount }));
   }

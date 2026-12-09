@@ -264,6 +264,12 @@ Translations of this README: [한국어](README.md) · [繁體中文](README.zh-
 
 ## OpenAI-compatible model gateway
 
+### Account pools and bound proxies
+
+`provider serve --pool <JSON file>` exposes up to 32 isolated Google accounts through one API. Each Chromium member can bind an HTTP, HTTPS or unauthenticated SOCKS5 proxy. Pool-wide request replay is checked before account selection; an uncertain dispatch is never regenerated on another member.
+
+Use `provider validate --pool <file>`, sign in with `provider login --pool <file> --account <alias>`, then serve. `provider pool-status` reports authenticated, redacted availability and recovery guidance. This configuration is separate from Studio's manual account registry. See the [pool operations guide](docs/provider-pool.md) and [example JSON](docs/provider-pool.example.json) for concurrency, credentials, restart and verification boundaries. The shared network cooldown described below remains the default-route bucket; explicit proxies share a bucket by normalized endpoint.
+
 The Gemination model gateway serves an OpenAI-compatible API on local `http://127.0.0.1:8083/v1`. Run the commands below in the folder where you downloaded the Gemination release source and completed the install steps above.
 
 ### Run with Chrome/Edge/Brave/Chromium without Aside

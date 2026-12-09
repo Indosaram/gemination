@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "id": "work",
+  "maxConcurrentPerEgress": 1,
+  "proxies": {
+    "office": {
+      "server": "http://proxy.example.com:8080",
+      "usernameEnv": "OFFICE_PROXY_USER",
+      "passwordEnv": "OFFICE_PROXY_PASSWORD"
+    },
+    "secondary": {
+      "server": "socks5://127.0.0.1:1080"
+    }
+  },
+  "accounts": [
+    {
+      "id": "alpha",
+      "email": "first@example.com",
+      "browser": "chrome",
+      "headless": true,
+      "proxy": "office"
+    },
+    {
+      "id": "beta",
+      "email": "second@example.com",
+      "browser": "chrome",
+      "headless": true,
+      "proxy": "secondary"
+    }
+  ]
+}
+

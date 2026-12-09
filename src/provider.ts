@@ -3,12 +3,14 @@ import { chmodSync, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from 
 import { join, resolve } from "node:path";
 import { asideBinding, browserEnvironment, selectEnvironment } from "./aside-environment.ts";
 import { browserKind, type BrowserOptions, type ChromiumBinding, chromiumBinding, chromiumOptions, dedicatedDirectory, unsafeProfileLocation } from "./chromium-settings.ts";
-import { openGeminiLoginWindow } from "./browser-launcher.ts";
+import { openBoundBrowserLogin, openGeminiLoginWindow } from "./browser-launcher.ts";
+import { browserProxyEnvironment } from "./browser-proxy.ts";
+import { parseProviderPoolStatus, prepareProviderPool, readProviderPool } from "./provider-pool.ts";
 import { ensureDirSecure, resolveConfigDir } from "./config.ts";
 import { ensureGatewayBinary, ProviderError } from "./provider-release.ts";
 
 const defaultPort = 8083;
-const usage = "Usage: gemination provider serve [--browser chrome|edge|brave|chromium|ego-lite] [--port <port>] | login --browser <kind> | build-browser [--config-dir <dir>] | omp [<base-url>]";
+const usage = "Usage: gemination provider serve [--pool <file> | --browser <kind>] [--port <port>] | validate --pool <file> | login [--pool <file> --account <id> | --browser <kind>] | pool-status [<base-url>] | build-browser | omp [<base-url>]";
 const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-go");
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
@@ -34,6 +36,8 @@ interface ProviderOptions extends BrowserOptions {
   readonly port?: number;
   readonly configDir?: string;
   readonly profile?: string;
+  readonly pool?: string;
+  readonly account?: string;
 }
 
 function apiRoot(value: string): string {
@@ -61,11 +65,13 @@ function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBindin
     const binding = chromiumBinding.safeParse({ GEMINATION_BROWSER: kind, GEMINATION_CHROME_BIN: browser.executable,
       GEMINATION_BROWSER_PROFILE_DIR: browser.profileDir, GEMINATION_BROWSER_HEADLESS: browser.headless,
       GEMINATION_GOOGLE_ACCOUNT: account, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID,
+      ...browserProxyEnvironment(browser.proxy),
       // The driver repeats the profile check on every request with the same setting.
       ...(unsafeProfileLocation() ? { GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: "1" } : {}) });
     if (!binding.success) throw new ProviderError("Invalid Chromium binding. Check GEMINATION_ASIDE_MODE_ID and the dedicated browser settings.");
     return { ...binding.data, GEMINATION_BROWSER_PROFILE_DIR: dedicatedDirectory(browser.profileDir, browser.executable, { requireOwned: kind === "ego-lite" }) };
   }
+  if (hasProxySettings(options)) throw new ProviderError("Proxy binding requires an explicit Chromium --browser; Aside and the stock gateway do not support these settings.");
   if (options.browserBin !== undefined || options.browserProfileDir !== undefined || options.browserHeadless !== undefined ||
       process.env.GEMINATION_BROWSER_HEADLESS !== undefined || process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined) {
     throw new ProviderError("Choose --browser / GEMINATION_BROWSER for Chromium gateway settings.");
@@ -88,6 +94,20 @@ function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBindin
     GEMINATION_GOOGLE_ACCOUNT: accountResult.data,
     ...(mode.data === undefined ? {} : { GEMINATION_ASIDE_MODE_ID: mode.data }),
   };
+}
+
+function hasProxySettings(options: BrowserOptions): boolean {
+  return options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined ||
+    ["GEMINATION_BROWSER_PROXY_SERVER", "GEMINATION_BROWSER_PROXY_USERNAME", "GEMINATION_BROWSER_PROXY_PASSWORD"].some(name => process.env[name] !== undefined);
+}
+
+function checkPoolOptions(options: ProviderOptions): void {
+  if (options.browser !== undefined || options.browserBin !== undefined || options.browserProfileDir !== undefined ||
+      options.browserHeadless !== undefined || hasProxySettings(options) ||
+      ["GEMINATION_BROWSER", "GEMINATION_CHROME_BIN", "GEMINATION_BROWSER_PROFILE_DIR", "GEMINATION_BROWSER_HEADLESS",
+        "GEMINATION_GOOGLE_ACCOUNT", "GEMINATION_ASIDE_PROFILE", "GEMINATION_ASIDE_BIN", "GEMINATION_ASIDE_MODE_ID"].some(name => process.env[name] !== undefined)) {
+    throw new ProviderError("A provider pool owns its account, browser and proxy bindings. Remove single-account flags and GEMINATION_BROWSER/ASIDE/GOOGLE_ACCOUNT settings.");
+  }
 }
 
 function browserGatewayIsExecutable(path: string): boolean {
@@ -144,9 +164,47 @@ async function waitForChild(child: Pick<Bun.Subprocess, "kill" | "exited">): Pro
   }
 }
 
-async function serveGateway(dir: string, port: number, options: BrowserOptions): Promise<void> {
+async function servePool(dir: string, port: number, filename: string, key: string): Promise<void> {
+  const directory = join(dir, "provider");
+  const binary = join(directory, browserFilename);
+  if (!browserGatewayIsExecutable(binary)) throw new ProviderError("Browser gateway is missing or not executable. Run 'bun run provider build-browser' with the same config directory.");
+  const config = await readProviderPool(filename);
+  const pool = prepareProviderPool(config, dir, { claimProfiles: true });
+  for (const member of pool.members) {
+    if (!statSync(member.driverPath, { throwIfNoEntry: false })?.isFile()) throw new ProviderError("Browser driver missing. Use a complete Gemination checkout.");
+  }
+  ensureDirSecure(directory);
+  const payload = JSON.stringify(pool.bootstrap) + "\n";
+  console.log(`Starting Gemination pool ${config.id} (${pool.members.length} accounts) on http://127.0.0.1:${port}/v1`);
+  const child = Bun.spawn([binary, "--port", String(port)], {
+    cwd: directory,
+    env: { ...browserEnvironment(), ...selectEnvironment(gatewaySettingsEnv), API_KEY: key,
+      GEMINATION_POOL_BOOTSTRAP: "stdin", GEMINATION_DRIVER_BUN: process.execPath },
+    stdin: "pipe", stdout: "ignore", stderr: "inherit",
+  });
+  const exited = waitForChild(child);
+  try {
+    child.stdin.write(payload);
+    await child.stdin.flush();
+    await child.stdin.end();
+  } catch {
+    child.kill("SIGTERM");
+    await exited;
+    throw new ProviderError("Could not deliver the private provider pool bootstrap.");
+  }
+  process.exitCode = await exited;
+}
+
+async function serveGateway(dir: string, port: number, options: ProviderOptions): Promise<void> {
   const key = process.env.GEMINATION_PROVIDER_API_KEY?.trim();
   if (!key) throw new ProviderError("Set GEMINATION_PROVIDER_API_KEY for the local gateway and its clients.");
+  const pool = options.pool ?? process.env.GEMINATION_PROVIDER_POOL;
+  if (pool !== undefined) {
+    if (!pool.trim()) throw new ProviderError("GEMINATION_PROVIDER_POOL / --pool requires a configuration file.");
+    checkPoolOptions(options);
+    await servePool(dir, port, pool, key);
+    return;
+  }
   const binding = readBrowserBinding(dir, options);
   const directory = join(dir, "provider");
   const gateway = binding ? browserGateway(directory, port, binding) : await stockGateway(directory, port);
@@ -155,6 +213,39 @@ async function serveGateway(dir: string, port: number, options: BrowserOptions):
     cwd: directory, env: { ...gateway.env, API_KEY: key }, stdin: "ignore", stdout: "ignore", stderr: "inherit",
   });
   process.exitCode = await waitForChild(child);
+}
+
+async function poolStatus(baseUrl: string): Promise<void> {
+  const key = process.env.GEMINATION_PROVIDER_API_KEY?.trim();
+  if (!key) throw new ProviderError("Set GEMINATION_PROVIDER_API_KEY to inspect the provider pool.");
+  let response: Response;
+  try {
+    response = await fetch(baseUrl + "/pool", {
+      headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000), redirect: "error",
+    });
+  } catch { throw new ProviderError("Cannot reach the provider pool status endpoint."); }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new ProviderError(`Provider pool status failed (HTTP ${response.status}). Check the API key and that this server is running in pool mode.`);
+  }
+  // Never print arbitrary error pages, and bound a remote server's response.
+  const reader = response.body?.getReader();
+  if (!reader) throw new ProviderError("Invalid provider pool status response.");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if ((size += value.byteLength) > 64 * 1024) throw new ProviderError("Provider pool status response exceeds the size limit.");
+      chunks.push(value);
+    }
+    const result = parseProviderPoolStatus(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    console.log(JSON.stringify(result, null, 2));
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    throw new ProviderError("Invalid provider pool status response.");
+  } finally { await reader.cancel().catch(() => {}); }
 }
 
 async function buildBrowserGateway(dir: string): Promise<void> {
@@ -190,6 +281,12 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
   const port = options.port ?? defaultPort;
   if (port < 1) throw new ProviderError("The provider requires a port between 1 and 65535.");
   if (extra.length) throw new ProviderError(usage);
+  const pool = options.pool ?? process.env.GEMINATION_PROVIDER_POOL;
+  if (options.account !== undefined && (action !== "login" || pool === undefined)) throw new ProviderError("--account is supported only with provider login --pool.");
+  if (options.pool !== undefined && !["serve", "login", "validate"].includes(action ?? "")) throw new ProviderError("--pool is supported with provider serve, login or validate.");
+  if (hasProxySettings(options) && !["serve", "login"].includes(action ?? "") && (options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined)) {
+    throw new ProviderError("Proxy flags are supported with provider serve or login.");
+  }
   switch (action) {
     case "serve":
       if (address) throw new ProviderError(usage);
@@ -197,11 +294,42 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
       break;
     case "login": {
       if (address || options.port !== undefined) throw new ProviderError(usage);
-      if (!browserKind(options)) throw new ProviderError("Choose --browser / GEMINATION_BROWSER for a dedicated gateway login.");
       const dir = resolveConfigDir(options);
+      if (pool !== undefined) {
+        checkPoolOptions(options);
+        if (!options.account) throw new ProviderError("Select a provider pool login with --account <id>.");
+        const prepared = prepareProviderPool(await readProviderPool(pool), dir, { accountId: options.account });
+        const member = prepared.members[0]!;
+        if (!member.launch) throw new ProviderError("Pool login supports Chromium accounts. Sign into the configured Aside profile using Aside before serving.");
+        console.log(`Opening pool account ${member.id}. Sign into its designated Google account, then close the dedicated browser window.`);
+        await openBoundBrowserLogin(member.launch);
+        break;
+      }
+      if (!browserKind(options)) throw new ProviderError("Choose --browser / GEMINATION_BROWSER for a dedicated gateway login.");
+      const browser = chromiumOptions(dir, options);
+      if (browser.proxy) {
+        console.log("Opening the proxy-bound login. Sign into the designated Google account, then close the dedicated browser window.");
+        await openBoundBrowserLogin({ ...browser, headless: false });
+        break;
+      }
       const login = openGeminiLoginWindow(dir, options);
       if (!login.opened) throw new ProviderError("Cannot open the dedicated login window. Check the selected browser and desktop session.");
       console.log(`Sign into only the designated Google account, then quit this dedicated browser: ${login.profileDir}`);
+      break;
+    }
+    case "validate": {
+      if (address || options.port !== undefined || !pool?.trim()) throw new ProviderError("Usage: gemination provider validate --pool <file>");
+      checkPoolOptions(options);
+      const config = await readProviderPool(pool);
+      const prepared = prepareProviderPool(config, resolveConfigDir(options));
+      console.log(`Provider pool ${config.id}: configuration valid (${prepared.members.length} enabled accounts, max ${config.maxConcurrentPerEgress} per egress).`);
+      console.log("Configuration, installed executables and profile isolation checked without opening a browser or changing a profile. Sign-in and model availability are checked when serving.");
+      break;
+    }
+    case "pool-status": {
+      const explicit = address ?? process.env.GEMINATION_PROVIDER_BASE_URL?.trim();
+      if (explicit && options.port !== undefined) throw new ProviderError("Choose a base URL or --port.");
+      await poolStatus(apiRoot(explicit || `http://127.0.0.1:${port}/v1`));
       break;
     }
     case "build-browser":

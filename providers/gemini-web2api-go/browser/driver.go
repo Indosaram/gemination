@@ -53,11 +53,30 @@ type browserDriver struct {
 	accountLock string
 	scriptPath  string
 	env         []string
+	stateScope  string
+	egress      string
 }
 
 func driverFromEnv() (browserDriver, error) {
-	bunPath := strings.TrimSpace(os.Getenv("GEMINATION_DRIVER_BUN"))
-	scriptPath := strings.TrimSpace(os.Getenv("GEMINATION_DRIVER_PATH"))
+	return driverFromLookup(os.Getenv)
+}
+
+func driverFromValues(bunPath, scriptPath string, values map[string]string) (browserDriver, error) {
+	return driverFromLookup(func(key string) string {
+		switch key {
+		case "GEMINATION_DRIVER_BUN":
+			return bunPath
+		case "GEMINATION_DRIVER_PATH":
+			return scriptPath
+		default:
+			return values[key]
+		}
+	})
+}
+
+func driverFromLookup(get func(string) string) (browserDriver, error) {
+	bunPath := strings.TrimSpace(get("GEMINATION_DRIVER_BUN"))
+	scriptPath := strings.TrimSpace(get("GEMINATION_DRIVER_PATH"))
 	paths := [...]struct{ name, value string }{
 		{"GEMINATION_DRIVER_BUN", bunPath},
 		{"GEMINATION_DRIVER_PATH", scriptPath},
@@ -67,17 +86,17 @@ func driverFromEnv() (browserDriver, error) {
 			return browserDriver{}, fmt.Errorf("%s must be an absolute path", path.name)
 		}
 	}
-	binding, err := driverBindingEnv()
+	binding, err := driverBindingValues(get)
 	if err != nil {
 		return browserDriver{}, err
 	}
-	account := strings.TrimSpace(os.Getenv("GEMINATION_GOOGLE_ACCOUNT"))
+	account := strings.TrimSpace(get("GEMINATION_GOOGLE_ACCOUNT"))
 	if account == "" {
 		return browserDriver{}, errors.New("GEMINATION_GOOGLE_ACCOUNT is required")
 	}
 
 	env := append(binding, "GEMINATION_GOOGLE_ACCOUNT="+account, "GEMINATION_DRIVER_CONTROL=stdin")
-	if mode := os.Getenv("GEMINATION_ASIDE_MODE_ID"); mode != "" {
+	if mode := get("GEMINATION_ASIDE_MODE_ID"); mode != "" {
 		if !webModeID.MatchString(mode) {
 			return browserDriver{}, errors.New("invalid GEMINATION_ASIDE_MODE_ID")
 		}
@@ -92,7 +111,12 @@ func driverFromEnv() (browserDriver, error) {
 	if err != nil {
 		return browserDriver{}, err
 	}
-	return browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env, accountLock: lock}, nil
+	egress := proxyEgress(get("GEMINATION_BROWSER_PROXY_SERVER"))
+	driver := browserDriver{bunPath: bunPath, scriptPath: scriptPath, env: env, accountLock: lock, egress: egress}
+	if egress != "direct" {
+		driver.stateScope = bindingStateScope(lock, get, egress)
+	}
+	return driver, nil
 }
 
 var (
