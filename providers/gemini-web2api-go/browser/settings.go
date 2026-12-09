@@ -12,18 +12,17 @@ import (
 const (
 	// Default client budgets align with Gemini Web's ~160k token multi-turn
 	// operating envelope while keeping single-turn web paste bounded.
-	defaultContextWindow         = 163_840
-	defaultOutputTokens          = 16_384
-	defaultMaxPromptBytes        = 512 << 10
-	minConfigurablePromptBytes   = 4 << 10
-	maxConfigurablePromptBytes   = 4 << 20
-	defaultStreamKeepalive       = 15 * time.Second
-	minStreamKeepalive           = 5 * time.Millisecond
-	maxStreamKeepalive           = 5 * time.Minute
-	maxPromptBytesEnv            = "GEMINATION_MAX_PROMPT_BYTES"
-	contextCompactionEnv         = "GEMINATION_CONTEXT_COMPACTION"
-	continuationTTLEnv           = "GEMINATION_CONTINUATION_TTL"
-	streamKeepaliveEnv           = "GEMINATION_STREAM_KEEPALIVE"
+	defaultContextWindow       = 163_840
+	defaultOutputTokens        = 16_384
+	defaultMaxPromptBytes      = 512 << 10
+	minConfigurablePromptBytes = 4 << 10
+	maxConfigurablePromptBytes = 4 << 20
+	minStreamKeepalive         = 5 * time.Millisecond
+	maxStreamKeepalive         = 5 * time.Minute
+	maxPromptBytesEnv          = "GEMINATION_MAX_PROMPT_BYTES"
+	contextCompactionEnv       = "GEMINATION_CONTEXT_COMPACTION"
+	continuationTTLEnv         = "GEMINATION_CONTINUATION_TTL"
+	streamKeepaliveEnv         = "GEMINATION_STREAM_KEEPALIVE"
 )
 
 type modelLimits struct {
@@ -136,8 +135,10 @@ func continuationTTLFromEnv() (time.Duration, error) {
 
 func streamKeepaliveFromEnv() (time.Duration, error) {
 	value := strings.TrimSpace(os.Getenv(streamKeepaliveEnv))
+	// Keepalive stays off unless set: its first ping sends the 200 status, so a
+	// later error can no longer carry its status code or X-Should-Retry.
 	if value == "" {
-		return defaultStreamKeepalive, nil
+		return 0, nil
 	}
 	switch strings.ToLower(value) {
 	case "0", "off", "false", "disabled", "none":

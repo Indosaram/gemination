@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"slices"
@@ -30,10 +32,18 @@ func checkArguments(schema json.RawMessage, arguments string) string {
 	return checkValue(rules, value, "arguments")
 }
 
+// decodeExact decodes data as exactly one JSON value. Text or a second value
+// after it is an error, as in strictJSON.
 func decodeExact(data []byte, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return errors.New("expected one JSON value")
+	}
+	return nil
 }
 
 func checkValue(rules, value any, path string) string {

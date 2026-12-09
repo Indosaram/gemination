@@ -814,12 +814,10 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           }
 
           if (action === "remove") {
-            const nextRoots = body.readonly === true
-              ? options.config.roots
-              : removeApprovedRoot(options.config.roots, rawPath);
-            const nextReadonly = body.readonly === false
-              ? (options.config.readonlyRoots ?? [])
-              : removeApprovedRoot(options.config.readonlyRoots ?? [], rawPath);
+            // Studio lists a folder once even when it is in both lists, so removing it
+            // takes it out of both. Leaving the writable entry would make it writable.
+            const nextRoots = removeApprovedRoot(options.config.roots, rawPath);
+            const nextReadonly = removeApprovedRoot(options.config.readonlyRoots ?? [], rawPath);
             if (nextRoots.length === 0 && nextReadonly.length === 0) {
               return localJson({ error: "최소 1개 이상의 작업 폴더가 필요합니다." }, 400);
             }
