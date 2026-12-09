@@ -2,6 +2,8 @@
 
 # Gemination — Gemini Web → Local PC MCP connector
 
+The browser gateway also supports [local persistent memory and managed sessions](docs/local-memory.md): encrypted raw transcripts, native OMP memory tools and receipts, and delta-only session completions. Memory can be reused explicitly across OMP and standalone sessions without an embedding service or extra model calls. See the [measured OMP comparison](docs/benchmarks/local-memory-20261210.md) for retrieval scope, resource use, ingestion costs, and the limits of equivalence to a physical 1M context window.
+
 `gemination` is a local MCP server that lets you control files, search, Git, shell commands, and background processes on your local PC (**macOS · Windows · Linux**) from a web chat window through the **official MCP connector (Custom Connector)** of [gemini.google.com](https://gemini.google.com).
 
 - **Cross-platform native support (macOS · Windows · Linux)**: macOS Finder/`.command`, Windows PowerShell/`winget`/`.bat`/Startup, and Linux `zenity`/`kdialog`/`systemd --user`/`start-ui.sh` all from a single codebase.

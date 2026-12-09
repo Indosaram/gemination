@@ -47,6 +47,9 @@ func newGatewayPool(apiKey string, config poolConfig, settings gatewaySettings, 
 		p.accounts = append(p.accounts, poolAccount{id: account.id, gateway: newGateway(apiKey, account.driver, settings, now), egress: account.driver.egress})
 	}
 	p.control = newGateway(apiKey, browserDriver{}, settings, now)
+	for i := range p.accounts {
+		p.accounts[i].gateway.memory = p.control.memory
+	}
 	p.control.requests = newRequestJournal(settings.traffic.stateDir, "pool/v1/"+config.id, sha256.Sum256([]byte(apiKey)))
 	p.control.requests.parallel = true
 	return p
@@ -60,6 +63,17 @@ func (p *gatewayPool) handler() http.Handler {
 	mux.HandleFunc("GET /v1/capabilities", p.control.authenticated(p.capabilities))
 	mux.HandleFunc("GET /v1/pool", p.control.authenticated(p.status))
 	mux.HandleFunc("POST /v1/chat/completions", p.control.authenticated(p.completion))
+	p.control.registerMemoryRoutes(mux)
+	p.control.registerSessionReads(mux, p.listModels, p.getModel, p.capabilities)
+	mux.HandleFunc("POST /v1/sessions/{session}/chat/completions", p.control.authenticated(func(w http.ResponseWriter, r *http.Request) {
+		pins := r.Header.Values(poolAccountHeader)
+		if len(pins) > 1 || (len(pins) == 1 && !poolIDPattern.MatchString(pins[0])) {
+			writeAPIError(w, invalidRequest("Invalid account pin."))
+			return
+		}
+		pin := r.Header.Get(poolAccountHeader)
+		p.control.managedCompletion(w, r, func(w http.ResponseWriter, r *http.Request) { p.complete(w, r, pin) }, pin)
+	}))
 	return mux
 }
 

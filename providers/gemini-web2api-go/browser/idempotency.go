@@ -139,7 +139,8 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	record := requestRecord{Version: 1, Fingerprint: fingerprint, Started: now.Unix()}
 	var capture *journalResponseWriter
 	capture = &journalResponseWriter{
-		headers: make(http.Header),
+		headers:     make(http.Header),
+		fingerprint: fingerprint,
 		prepare: func() error {
 			return journal.transaction(r.Context(), func() error {
 				// A proven no-send may try another account under the same key.
@@ -200,6 +201,12 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_commit_failed", "The response could not be committed and was not delivered. Retry only with this key to recover a saved result; do not create another generation automatically.")
 		return
 	}
+	if capture.afterCommit != nil {
+		if err := capture.afterCommit(record.Response); err != nil {
+			writeIdempotencyError(w, http.StatusServiceUnavailable, "memory_commit_failed", "The response is saved, but session memory could not be committed. Retry the original request key to recover it; no new generation is needed.")
+			return
+		}
+	}
 	w.Header().Set("X-Gemination-Idempotency", "recorded")
 	record.Response.writeTo(w)
 }
@@ -232,6 +239,7 @@ func (response *storedHTTPResponse) writeTo(w http.ResponseWriter) {
 
 type journalResponseWriter struct {
 	headers        http.Header
+	fingerprint    string
 	status         int
 	body           bytes.Buffer
 	overflow       bool
@@ -242,6 +250,7 @@ type journalResponseWriter struct {
 	errorCode      string
 	prepare        func() error
 	beforeDispatch func() error
+	afterCommit    func(*storedHTTPResponse) error
 }
 
 func (w *journalResponseWriter) Header() http.Header { return w.headers }

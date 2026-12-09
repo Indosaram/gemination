@@ -9,6 +9,14 @@ Optional [account pools and proxy bindings](provider-pool.md) use this same
 contract. Pool capabilities retain `backend: "browser"` and add pooling
 metadata; they do not select another OMP adapter or change tool execution.
 
+Optional [local memory and managed sessions](local-memory.md) add durable raw
+transcripts, bounded retrieval, a native OMP memory companion, and delta-only
+`POST /v1/sessions/{session}/chat/completions`. The ordinary completion route
+retains this document's client-owned full-history contract. Memory does not
+increase the model's physical context window. Managed sessions require an
+idempotency key and retain completed-turn markers beyond the 24-hour HTTP replay
+window so an expired managed key cannot silently dispatch again.
+
 The separately downloaded `gemini-web2api-go` stock gateway is another backend.
 Its protocol surface, retry policy, and upstream tool parser are not changed by
 this contract. Discover capabilities instead of inferring them from `/v1/models`.
@@ -267,6 +275,12 @@ Use the existing `bun run provider omp` registration, then start/reload OMP with
 the same `GEMINATION_PROVIDER_API_KEY` as the gateway. The generated
 `extensions/gemination-provider.js` discovers capabilities before installing the
 browser transport.
+
+Registration also adds `extensions/gemination-memory.js`. On a loopback gateway
+advertising local-memory v1, it uses the public session/extension API for native
+source capture, receipts, bounded recall and read/search/remember/sync tools.
+It does not alter the provider's retry transport. Compatible existing model-file
+registrations can use the companion without migrating their provider route.
 
 The transport uses OMP's public provider `stream` hook, built-in Chat Completions
 adapter and per-request `fetch` hook. It does not replace global fetch. The

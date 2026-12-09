@@ -32,6 +32,7 @@ type gateway struct {
 	continuationPath  string
 	modelsPath        string
 	requests          requestJournal
+	memory            *memoryStore
 	active            chan struct{}
 	// The fields below belong to the request that holds active.
 	receipts           continuationCache
@@ -58,6 +59,7 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
 		sorryPath: egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
 		requests: newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey))),
+		memory:   newMemoryStore(settings.traffic.stateDir, sha256.Sum256([]byte(apiKey))),
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
 	}
 }
@@ -81,11 +83,23 @@ func (g *gateway) handler() http.Handler {
 	mux.HandleFunc("GET /v1/models/{id}", g.authenticated(g.getModel))
 	mux.HandleFunc("GET /v1/capabilities", g.authenticated(g.capabilities))
 	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.idempotentCompletion))
+	g.registerMemoryRoutes(mux)
+	mux.HandleFunc("POST /v1/sessions/{session}/chat/completions", g.authenticated(func(w http.ResponseWriter, r *http.Request) { g.managedCompletion(w, r, g.complete, "") }))
+	g.registerSessionReads(mux, g.listModels, g.getModel, g.capabilities)
 	return mux
 }
 
 func (g *gateway) fitPrompt(request submission, rawPrompt string, receipt *continuationReceipt) (string, *continuationReceipt, compactionResult, *apiError) {
 	nativeOverflow := g.compactionEnabled && receipt != nil && receipt.promptBytes > 0 && receipt.promptBytes+len(rawPrompt) > g.limits.nativeContextBytes()
+	if request.preserveContext {
+		if len(request.prompt) > g.maxPromptBytes {
+			return "", nil, compactionResult{}, promptTooLongError(g.maxPromptBytes)
+		}
+		if nativeOverflow {
+			return request.prompt, nil, compactionResult{}, nil
+		}
+		return rawPrompt, receipt, compactionResult{}, nil
+	}
 	if len(rawPrompt) <= g.maxPromptBytes && !nativeOverflow {
 		return rawPrompt, receipt, compactionResult{}, nil
 	}

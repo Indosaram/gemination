@@ -1,0 +1,1652 @@
+{
+  "schema": "gemination.local-memory-evaluation.v1",
+  "status": "PASS",
+  "status_scope": "Completed local exact-evidence oracles and actual OMP extension integration. This is not an all-workloads speed or full-model parity claim.",
+  "full_model_task_parity": "NOT_RUN",
+  "full_omp_harness_performance": "NOT_RUN",
+  "gemini_native_million_token_context": "NOT_RUN",
+  "provenance": {
+    "base_commit": "d8c4739a904f93f16e4237ab54e00b6adb9426a8",
+    "working_tree_dirty": true,
+    "gateway_binary_sha256": "228ee53929fd1f0199ba42fa310ab1a3ea84ffece8aed3cc6fe755bc702041c1",
+    "benchmark_script_sha256": "08d8a79bc566f2c96d2ade778c72ce311e224b0625ee61f0594142df29ce925f",
+    "build_manifest": {
+      "schema": "gemination.local-memory-build.v1",
+      "status": "PASS",
+      "created_at": "2026-12-09T22:33:45.707Z",
+      "base_commit": "d8c4739a904f93f16e4237ab54e00b6adb9426a8",
+      "working_tree_dirty": true,
+      "go_version": "go version go1.27.4 linux/arm64",
+      "build_command": "go build -o <output> .",
+      "gateway_binary_sha256": "228ee53929fd1f0199ba42fa310ab1a3ea84ffece8aed3cc6fe755bc702041c1",
+      "source_sha256": {
+        "providers/gemini-web2api-go/browser/account_lock.go": "51d04344453cad39bfb9ef74f66ffa14bc06a0556d85d90f621872ff1f4c5851",
+        "providers/gemini-web2api-go/browser/account_lock_unix.go": "33db7f532c2a524c2d2f18aa3f74528425ea7bf984faffd83c72f88b2e0035cc",
+        "providers/gemini-web2api-go/browser/account_lock_windows.go": "a4ea3d3545ddb553f68b1eca5ceb282c65523aad2d22f7605ce98168040c3569",
+        "providers/gemini-web2api-go/browser/auth.go": "92578ceeab85d9382f88eaaad3ba5a3031df952f7969fb0c43d0d5d1418bab92",
+        "providers/gemini-web2api-go/browser/binding.go": "9b8976905637f26a3b21d03c960741f15d508c382ab9472943cf3261194bdb81",
+        "providers/gemini-web2api-go/browser/capabilities.go": "5654e0871a1b3e4373ce8900728eca6cd93e0e71e078a8657e39a0423365e7db",
+        "providers/gemini-web2api-go/browser/compaction.go": "d11f819400541cc729a03c3241f1e8e453161db2005ef57a9fddb589baaba82e",
+        "providers/gemini-web2api-go/browser/compaction_memory.go": "1edf9d8d058960917a3a716d3e2bd43b30f2119edc93f020f4c2a969dd68337f",
+        "providers/gemini-web2api-go/browser/continuation.go": "fc57384c26d183d63c77293578140952cf2b7ed806ef7fdff8ec53a799d1a862",
+        "providers/gemini-web2api-go/browser/continuation_json.go": "0d0ac28b4ae8d69f926fcbcd8f6e92a55e58f73a800c5a29fb464bd5442b1970",
+        "providers/gemini-web2api-go/browser/continuation_store.go": "e0482ff3fb29e5bf238f6d8c95bc3bd467f16e7c417b79027d1684f255672cfb",
+        "providers/gemini-web2api-go/browser/driver.go": "99c879469039a4c41f7baed08b07b1e425a2982c5260abd0d090679bc4d0345f",
+        "providers/gemini-web2api-go/browser/gateway.go": "3672e5453175a3a4bf6078a54706e5d2e782d647b8996e795686022dfcc0be8d",
+        "providers/gemini-web2api-go/browser/go.mod": "cb49a3de8c78a3c58580d24880f64258f8549e260ad39badd80d00d711d1faed",
+        "providers/gemini-web2api-go/browser/idempotency.go": "aabe06c8e198861c50a561e515250a872a64e7136e3952cc2e1488a74b8baa2e",
+        "providers/gemini-web2api-go/browser/idempotency_pool.go": "c462b1e1e2d6587b00ca4c3618000eb6cebf8067260f4c22c1fae6f7b13bcb12",
+        "providers/gemini-web2api-go/browser/idempotency_store.go": "a87c4545ca8d164c7fb197a3610c481ade633bb215c946e6dfcf8a50e07a0f78",
+        "providers/gemini-web2api-go/browser/internal/app/bridge.go": "c6d056fadfe2d9478d26500f6193246e30eec57f30692924ec56e95389298e52",
+        "providers/gemini-web2api-go/browser/internal/app/messages.go": "fd7bd3fc20d4e0640bf6f34d3bcbf641e7a35ec280d063b887b9880cc213bb03",
+        "providers/gemini-web2api-go/browser/internal/app/sse.go": "ff82f21a3c723d83e6309c7a256c85b1cd8bafeb99dfdf2e9a9bdb90dc0fccf3",
+        "providers/gemini-web2api-go/browser/main.go": "e29c6b2fd44bbccf9af5600d1653d5ef8df23100c0a532cac0aafea5ce087d97",
+        "providers/gemini-web2api-go/browser/managed_context.go": "23ded22c2fd5d37a449649bd9aa347afda36e0e24905fa3cfe6915a11b620924",
+        "providers/gemini-web2api-go/browser/managed_reply.go": "e1ffae5058d1205fa021b7050172a7c65456c26e0988d632905fdf1d59dea3a7",
+        "providers/gemini-web2api-go/browser/managed_session.go": "5abce63dfdc7e321668bc20707719b9dfbc685d064494db21a102d7b133003d5",
+        "providers/gemini-web2api-go/browser/memory_http.go": "d551336ba8e35098772d39bb395568d9d394f64271ca5ca4f2a1b9b1b14fad11",
+        "providers/gemini-web2api-go/browser/memory_index.go": "d46bf4ea50421e6910ae1ad4edfbf24cb8e6573d9d33ef3cc752157be3ca404b",
+        "providers/gemini-web2api-go/browser/memory_store.go": "7f1f49f0d3848ef625b97d4d8320560d2a8c70e38c035175e272641218d528cf",
+        "providers/gemini-web2api-go/browser/memory_store_ids.go": "09144ce256e00de3ffb19e0d39538c2f6a3f9646d87e0da8ce3337a40e6199e5",
+        "providers/gemini-web2api-go/browser/memory_store_io.go": "dfc0e1aee98c167b299103a240057fbcab140a84833ec8bc782d2125321a1898",
+        "providers/gemini-web2api-go/browser/memory_store_types.go": "7a8165b20348c02cd4d463ec1c65158bd8e650a7a5e4bbedc908652a54daf358",
+        "providers/gemini-web2api-go/browser/messages.go": "675bd1b304dbba1586fa6250c1442350bfa84a05bc1a71ee402fe74d9569abef",
+        "providers/gemini-web2api-go/browser/models.go": "4e6fef8ab55464432f5aa7ccfe839279a5c28565e1ca74e3cf67b9234c751eee",
+        "providers/gemini-web2api-go/browser/models_store.go": "2a20c3b052339886a161c2319973b5970615e6472be6dee1f0bfc44ee2b91a49",
+        "providers/gemini-web2api-go/browser/pool.go": "220fcefc2378e1c2d9bc8f4a822c0899b09837cb5f0619e1ee398dc9ae7f3d69",
+        "providers/gemini-web2api-go/browser/pool_config.go": "1861935ca6111807a4cd96cc296d68f03cb64f8ef57406fcf88ed99484d61cdc",
+        "providers/gemini-web2api-go/browser/request.go": "59576c33287ba1153ea41da7b448f83fdfd8789049c3dfd5045bc30fb0f0b445",
+        "providers/gemini-web2api-go/browser/response.go": "c4cec887a6d33e23cd21adc67c1dd7a2e0b7a8eaa15f7203210085f58708d6b2",
+        "providers/gemini-web2api-go/browser/schema.go": "3ef99a2572df2b08d947005f037741617527916849694ac91c6b176481dee0bb",
+        "providers/gemini-web2api-go/browser/schema_contract.go": "1103354120f2cc2eb651edd22e11b7a55ff939a89199b7c00b9ae42d3b86918f",
+        "providers/gemini-web2api-go/browser/settings.go": "ca0dc4c16c441690c0514e0651ca26db1d296befa296226447f1184bc38e3538",
+        "providers/gemini-web2api-go/browser/structured_stream.go": "bebecd365eca9dc16aad2636b5449d741af17cc00e91c66b93bcc9c7fa0d6830",
+        "providers/gemini-web2api-go/browser/tools.go": "b2db87a8bb40783bb26ab5ec3bea0f108544086749648945d7740bba91ddbf98",
+        "providers/gemini-web2api-go/browser/traffic.go": "4bc3d8a0173a007c6555fc949d085f517ebf19b7829362ea4c48f4ce95613946",
+        "providers/gemini-web2api-go/browser/usage.go": "b5ee64c0cd171e263efe6d8c59c99549a749da20e81f7b89a064357619a9b96d"
+      }
+    }
+  },
+  "manifest_verification": {
+    "status": "PASS",
+    "non_test_go_source_files": 44,
+    "current_sources_match_built_manifest": true,
+    "adapter_matches_actual_omp_smoke": true
+  },
+  "method_notes": [
+    "Shared provenance is deduplicated; per-run measurements are copied without rounding.",
+    "Final cohort began after other agents confirmed CPU-heavy tests had ended. Orders: SDK-first, local-first, SDK-first.",
+    "SDK and CLI materialize complete context; local lookup returns bounded evidence for the same oracle.",
+    "CLI paginated RPC includes transport overhead and is not its internal model-context assembly cost.",
+    "Logical file bytes are not physical allocation; the disk supplement reports both.",
+    "No model or browser calls; all conversation content is synthetic.",
+    "This final cohort was repeated after the Darwin standard-root alias fix found by PR #24 CI. The previous complete clean cohort is preserved in diagnostics with its own source and binary provenance; the correction was not a performance optimization."
+  ],
+  "large_trials": [
+    {
+      "schema": "gemination.local-memory-benchmark.v1",
+      "status": "PASS",
+      "measured_at": "2026-12-09T22:34:18.322Z",
+      "scope": "local persistence and exact-evidence context assembly only; actual installed SDK 18.20.0 and compiled OMP 19.1.1 read-only RPC are separate baselines; no model or browser calls",
+      "full_model_task_parity": "NOT_RUN",
+      "full_omp_harness_performance": "NOT_RUN",
+      "execution_order": [
+        "omp",
+        "omp-cli",
+        "local"
+      ],
+      "environment": {
+        "platform": "linux",
+        "arch": "arm64",
+        "cpu": "unknown",
+        "cpu_count": 4,
+        "bun": "1.4.4"
+      },
+      "corpus": {
+        "events": 2341,
+        "text_bytes": 8400679,
+        "native_message_bytes": 8882025,
+        "requested_text_bytes": 8388608,
+        "native_messages_sha256": "e9542dd012c239490cf949670fa8372c40289e685e2456b30d0d5e6b0f2c8aa0",
+        "token_counts": [
+          {
+            "encoding": "O200kBase",
+            "name": "o200k_base",
+            "models": "GPT-4o · o1 · GPT-5+",
+            "tokens": 1060034
+          },
+          {
+            "encoding": "Cl100kBase",
+            "name": "cl100k_base",
+            "models": "GPT-3.5 · GPT-4",
+            "tokens": 1061983
+          },
+          {
+            "encoding": "ClaudeV3",
+            "name": "claude-v3",
+            "models": "Claude 3 … Opus 4.6",
+            "tokens": 1142778
+          },
+          {
+            "encoding": "ClaudeV47",
+            "name": "claude-v47",
+            "models": "Opus 4.7–4.9",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "ClaudeV5",
+            "name": "claude-v5",
+            "models": "Opus 5+",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "ClaudeV5Sonnet",
+            "name": "claude-v5-sonnet",
+            "models": "Sonnet/Fable 5+ · Haiku 5.5",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "Qwen3",
+            "name": "qwen3",
+            "models": "Qwen 3.5+",
+            "tokens": 1084949
+          },
+          {
+            "encoding": "DeepSeekV3",
+            "name": "deepseek-v3",
+            "models": "DeepSeek V3–V4",
+            "tokens": 1063542
+          },
+          {
+            "encoding": "KimiK2",
+            "name": "kimi-k2",
+            "models": "Kimi K2–K3",
+            "tokens": 1061732
+          },
+          {
+            "encoding": "Glm5",
+            "name": "glm5",
+            "models": "GLM-5.x",
+            "tokens": 1065303
+          },
+          {
+            "encoding": "Jev",
+            "name": "jev",
+            "models": "TypeSafe Jev 1.13",
+            "tokens": 1082955
+          }
+        ],
+        "token_count_scope": "text-only concatenation using actual OMP embedded offline tokenizers; Gemini tokenizer NOT_RUN",
+        "queries": 32,
+        "rounds": 3
+      },
+      "limitations": [
+        "Synthetic exact-evidence lookup workload; no semantic or end-task quality conclusion.",
+        "OMP retains the full native context; Gemination adds an encrypted indexed archive and returns bounded excerpts.",
+        "Warm latency includes output serialization and oracle checks; Gemination additionally includes loopback HTTP.",
+        "Reopen is a storage-recovery check with warm OS page caches; methods and query counts are reported separately.",
+        "RSS is process high-water data, including client/runtime overhead; local sums independent client/server peaks.",
+        "Phase RSS snapshots separate ingestion and warm measurements; high-water values remain cumulative, not isolated phase peaks.",
+        "The installed global SDK is 18.20.0; the compiled CLI is 19.1.1. Their results are not interchangeable.",
+        "CLI warm queries materialize all pages through its public RPC; this includes transport overhead and is not its internal model-context assembly cost.",
+        "Corpus padding is repetitive synthetic prose; storage compression ratios do not predict real-project ratios.",
+        "SDK 18.20.0 documents OS-visible appends without fsync; Gemination commits encrypted archive/index/checkpoint with fsync. Ingestion compares different durability guarantees.",
+        "The incremental supplement appends 16 pairs of short native text messages after bulk measurements; it is not a large-tool-result workload.",
+        "Offline token counts cover corpus text, not provider-specific message wrappers or Gemini tokenization."
+      ],
+      "results": [
+        {
+          "name": "actual_omp_sdk",
+          "status": "PASS",
+          "source": {
+            "package": "@oh-my-pi/pi-coding-agent/session/session-manager",
+            "version": "18.20.0",
+            "module_sha256": "3a71c8366891b530e032b451218bad3c4e94806d09bb889184c1622129764561",
+            "reference_ref": "v18.20.0",
+            "reference_url": "https://github.com/can1357/oh-my-pi/blob/v18.20.0/packages/coding-agent/src/session/session-manager.ts"
+          },
+          "import_ms": 352.542275,
+          "ingest": {
+            "wall_ms": 211.332556,
+            "cpu_ms": 272.586,
+            "count": 2341
+          },
+          "warm": {
+            "count": 96,
+            "wall_ms": 2563.813714999999,
+            "cpu_ms": 2750.071,
+            "p50_ms": 27.930791999999883,
+            "p95_ms": 31.000065999999833,
+            "max_ms": 38.761573999999996,
+            "output_bytes": 852899232
+          },
+          "reopen": {
+            "wall_ms": 188.376796,
+            "cpu_ms": 224.04200000000037,
+            "count": 32
+          },
+          "incremental": {
+            "count": 16,
+            "wall_ms": 2.9898739999994177,
+            "cpu_ms": 3.548000000000229,
+            "p50_ms": 0.12699900000006892,
+            "p95_ms": 0.9928780000000188,
+            "max_ms": 0.9928780000000188,
+            "output_bytes": 0,
+            "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+            "events_per_append": 2,
+            "native_message_bytes": 8620,
+            "memory": {
+              "current_rss_kib": 306192,
+              "cumulative_peak_rss_kib": 569696
+            }
+          },
+          "phase_memory": {
+            "import": {
+              "current_rss_kib": 131328,
+              "cumulative_peak_rss_kib": 131328
+            },
+            "ingest": {
+              "current_rss_kib": 163704,
+              "cumulative_peak_rss_kib": 164148
+            },
+            "warm": {
+              "current_rss_kib": 395132,
+              "cumulative_peak_rss_kib": 569696
+            },
+            "reopen": {
+              "current_rss_kib": 316100,
+              "cumulative_peak_rss_kib": 569696
+            }
+          },
+          "stored_bytes": 9207885,
+          "process_peak_rss_kib": 569696,
+          "processes": 1,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        },
+        {
+          "name": "actual_omp_cli_rpc",
+          "status": "PASS",
+          "source": {
+            "version": "19.1.1",
+            "binary_sha256": "f022f720c4899eb24c6e5e34dcbbae98ae05f5532bb03e97dffc02cfc8dd9a6f",
+            "reference_commit": "31ffee513f27a01bba7d4dfbe12bae239cdc646a"
+          },
+          "startup": {
+            "wall_ms": 766.283963,
+            "cpu_ms": 1157.299
+          },
+          "ingest": "NOT_RUN; temporary corpus was created by the separately measured SDK",
+          "warm": {
+            "count": 96,
+            "wall_ms": 11027.236932000002,
+            "cpu_ms": 12951.678999999998,
+            "p50_ms": 107.18957500000033,
+            "p95_ms": 117.090678999999,
+            "max_ms": 759.7061349999999,
+            "output_bytes": 852899232,
+            "method": "get_messages_page full materialization",
+            "rpc_pages": 1152
+          },
+          "reopen": {
+            "wall_ms": 331.26659099999983,
+            "cpu_ms": 710.435,
+            "count": 32,
+            "pages": 12,
+            "output_bytes": 8884367
+          },
+          "phase_memory": {
+            "startup": {
+              "client_current_rss_kib": 45272,
+              "client_cumulative_peak_rss_kib": 92120,
+              "server_current_rss_kib": 310936,
+              "server_cumulative_peak_rss_kib": 311336,
+              "current_rss_sum_kib": 356208,
+              "cumulative_peak_rss_sum_kib": 403456
+            },
+            "reopen": {
+              "client_current_rss_kib": 107216,
+              "client_cumulative_peak_rss_kib": 125756,
+              "server_current_rss_kib": 328916,
+              "server_cumulative_peak_rss_kib": 352980,
+              "current_rss_sum_kib": 436132,
+              "cumulative_peak_rss_sum_kib": 478736
+            },
+            "warm": {
+              "client_current_rss_kib": 246944,
+              "client_cumulative_peak_rss_kib": 305332,
+              "server_current_rss_kib": 343436,
+              "server_cumulative_peak_rss_kib": 542396,
+              "current_rss_sum_kib": 590380,
+              "cumulative_peak_rss_sum_kib": 847728
+            }
+          },
+          "process_peak_rss_kib": 847728,
+          "peak_rss_method": "sum of client and CLI process peaks (conservative, not synchronized)",
+          "client_peak_rss_kib": 305332,
+          "server_peak_rss_kib": 542396,
+          "processes": 2,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        },
+        {
+          "name": "gemination_memory_http",
+          "status": "PASS",
+          "ingest": {
+            "wall_ms": 3995.5440940000003,
+            "cpu_ms": 2950.322,
+            "count": 2341
+          },
+          "warm": {
+            "count": 96,
+            "wall_ms": 1806.7674559999978,
+            "cpu_ms": 2051.131,
+            "p50_ms": 17.560010000000148,
+            "p95_ms": 25.983594999999696,
+            "max_ms": 29.867189000000508,
+            "output_bytes": 800854
+          },
+          "reopen": {
+            "wall_ms": 605.5669189999999,
+            "cpu_ms": 675.7940000000008,
+            "count": 32
+          },
+          "incremental": {
+            "count": 16,
+            "wall_ms": 710.5731780000006,
+            "cpu_ms": 199.808,
+            "p50_ms": 44.36056399999961,
+            "p95_ms": 49.03383500000018,
+            "max_ms": 49.03383500000018,
+            "output_bytes": 0,
+            "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+            "events_per_append": 2,
+            "native_message_bytes": 8620,
+            "memory": {
+              "client_current_rss_kib": 51760,
+              "client_cumulative_peak_rss_kib": 92120,
+              "server_current_rss_kib": 16116,
+              "server_cumulative_peak_rss_kib": 17104,
+              "current_rss_sum_kib": 67876,
+              "cumulative_peak_rss_sum_kib": 109224
+            }
+          },
+          "stored_bytes": 4186681,
+          "phase_memory": {
+            "startup": {
+              "client_current_rss_kib": 59760,
+              "client_cumulative_peak_rss_kib": 92120,
+              "server_current_rss_kib": 10060,
+              "server_cumulative_peak_rss_kib": 10060,
+              "current_rss_sum_kib": 69820,
+              "cumulative_peak_rss_sum_kib": 102180
+            },
+            "ingest": {
+              "client_current_rss_kib": 52948,
+              "client_cumulative_peak_rss_kib": 92120,
+              "server_current_rss_kib": 15976,
+              "server_cumulative_peak_rss_kib": 21196,
+              "current_rss_sum_kib": 68924,
+              "cumulative_peak_rss_sum_kib": 113316
+            },
+            "warm": {
+              "client_current_rss_kib": 51384,
+              "client_cumulative_peak_rss_kib": 92120,
+              "server_current_rss_kib": 15708,
+              "server_cumulative_peak_rss_kib": 21196,
+              "current_rss_sum_kib": 67092,
+              "cumulative_peak_rss_sum_kib": 113316
+            },
+            "reopen": {
+              "client_current_rss_kib": 50980,
+              "client_cumulative_peak_rss_kib": 92120,
+              "server_current_rss_kib": 15688,
+              "server_cumulative_peak_rss_kib": 16564,
+              "current_rss_sum_kib": 66668,
+              "cumulative_peak_rss_sum_kib": 108684
+            }
+          },
+          "process_peak_rss_kib": 113316,
+          "peak_rss_method": "sum of client and server process peaks (conservative, not synchronized)",
+          "client_peak_rss_kib": 92120,
+          "server_peak_rss_kib": 21196,
+          "processes": 2,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        }
+      ],
+      "ratios_local_over_sdk": {
+        "warm_wall": 0.7047186952114415,
+        "warm_cpu": 0.7458465617796777,
+        "ingest_wall": 18.906429608507647,
+        "process_peak_rss": 0.19890608324439701,
+        "stored_bytes": 0.4546843276170369,
+        "assembled_bytes": 0.0009389784513254199
+      },
+      "ratios_local_over_cli_rpc": {
+        "warm_wall": 0.16384589060174531,
+        "warm_cpu": 0.15836796140484952,
+        "process_peak_rss": 0.13367023384859295,
+        "assembled_bytes": 0.0009389784513254199
+      },
+      "provenance_reference": "#/provenance"
+    },
+    {
+      "schema": "gemination.local-memory-benchmark.v1",
+      "status": "PASS",
+      "measured_at": "2026-12-09T22:34:47.830Z",
+      "scope": "local persistence and exact-evidence context assembly only; actual installed SDK 18.20.0 and compiled OMP 19.1.1 read-only RPC are separate baselines; no model or browser calls",
+      "full_model_task_parity": "NOT_RUN",
+      "full_omp_harness_performance": "NOT_RUN",
+      "execution_order": [
+        "local",
+        "omp",
+        "omp-cli"
+      ],
+      "environment": {
+        "platform": "linux",
+        "arch": "arm64",
+        "cpu": "unknown",
+        "cpu_count": 4,
+        "bun": "1.4.4"
+      },
+      "corpus": {
+        "events": 2341,
+        "text_bytes": 8400679,
+        "native_message_bytes": 8882025,
+        "requested_text_bytes": 8388608,
+        "native_messages_sha256": "e9542dd012c239490cf949670fa8372c40289e685e2456b30d0d5e6b0f2c8aa0",
+        "token_counts": [
+          {
+            "encoding": "O200kBase",
+            "name": "o200k_base",
+            "models": "GPT-4o · o1 · GPT-5+",
+            "tokens": 1060034
+          },
+          {
+            "encoding": "Cl100kBase",
+            "name": "cl100k_base",
+            "models": "GPT-3.5 · GPT-4",
+            "tokens": 1061983
+          },
+          {
+            "encoding": "ClaudeV3",
+            "name": "claude-v3",
+            "models": "Claude 3 … Opus 4.6",
+            "tokens": 1142778
+          },
+          {
+            "encoding": "ClaudeV47",
+            "name": "claude-v47",
+            "models": "Opus 4.7–4.9",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "ClaudeV5",
+            "name": "claude-v5",
+            "models": "Opus 5+",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "ClaudeV5Sonnet",
+            "name": "claude-v5-sonnet",
+            "models": "Sonnet/Fable 5+ · Haiku 5.5",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "Qwen3",
+            "name": "qwen3",
+            "models": "Qwen 3.5+",
+            "tokens": 1084949
+          },
+          {
+            "encoding": "DeepSeekV3",
+            "name": "deepseek-v3",
+            "models": "DeepSeek V3–V4",
+            "tokens": 1063542
+          },
+          {
+            "encoding": "KimiK2",
+            "name": "kimi-k2",
+            "models": "Kimi K2–K3",
+            "tokens": 1061732
+          },
+          {
+            "encoding": "Glm5",
+            "name": "glm5",
+            "models": "GLM-5.x",
+            "tokens": 1065303
+          },
+          {
+            "encoding": "Jev",
+            "name": "jev",
+            "models": "TypeSafe Jev 1.13",
+            "tokens": 1082955
+          }
+        ],
+        "token_count_scope": "text-only concatenation using actual OMP embedded offline tokenizers; Gemini tokenizer NOT_RUN",
+        "queries": 32,
+        "rounds": 3
+      },
+      "limitations": [
+        "Synthetic exact-evidence lookup workload; no semantic or end-task quality conclusion.",
+        "OMP retains the full native context; Gemination adds an encrypted indexed archive and returns bounded excerpts.",
+        "Warm latency includes output serialization and oracle checks; Gemination additionally includes loopback HTTP.",
+        "Reopen is a storage-recovery check with warm OS page caches; methods and query counts are reported separately.",
+        "RSS is process high-water data, including client/runtime overhead; local sums independent client/server peaks.",
+        "Phase RSS snapshots separate ingestion and warm measurements; high-water values remain cumulative, not isolated phase peaks.",
+        "The installed global SDK is 18.20.0; the compiled CLI is 19.1.1. Their results are not interchangeable.",
+        "CLI warm queries materialize all pages through its public RPC; this includes transport overhead and is not its internal model-context assembly cost.",
+        "Corpus padding is repetitive synthetic prose; storage compression ratios do not predict real-project ratios.",
+        "SDK 18.20.0 documents OS-visible appends without fsync; Gemination commits encrypted archive/index/checkpoint with fsync. Ingestion compares different durability guarantees.",
+        "The incremental supplement appends 16 pairs of short native text messages after bulk measurements; it is not a large-tool-result workload.",
+        "Offline token counts cover corpus text, not provider-specific message wrappers or Gemini tokenization."
+      ],
+      "results": [
+        {
+          "name": "actual_omp_sdk",
+          "status": "PASS",
+          "source": {
+            "package": "@oh-my-pi/pi-coding-agent/session/session-manager",
+            "version": "18.20.0",
+            "module_sha256": "3a71c8366891b530e032b451218bad3c4e94806d09bb889184c1622129764561",
+            "reference_ref": "v18.20.0",
+            "reference_url": "https://github.com/can1357/oh-my-pi/blob/v18.20.0/packages/coding-agent/src/session/session-manager.ts"
+          },
+          "import_ms": 336.601181,
+          "ingest": {
+            "wall_ms": 202.539692,
+            "cpu_ms": 269.21799999999996,
+            "count": 2341
+          },
+          "warm": {
+            "count": 96,
+            "wall_ms": 2587.381193000003,
+            "cpu_ms": 2781.657,
+            "p50_ms": 28.07239199999981,
+            "p95_ms": 31.84666600000014,
+            "max_ms": 39.80305099999998,
+            "output_bytes": 852899232
+          },
+          "reopen": {
+            "wall_ms": 191.41619100000025,
+            "cpu_ms": 233.90499999999975,
+            "count": 32
+          },
+          "incremental": {
+            "count": 16,
+            "wall_ms": 3.042155000000548,
+            "cpu_ms": 5.461999999999989,
+            "p50_ms": 0.13196000000016284,
+            "p95_ms": 1.047598999999991,
+            "max_ms": 1.047598999999991,
+            "output_bytes": 0,
+            "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+            "events_per_append": 2,
+            "native_message_bytes": 8620,
+            "memory": {
+              "current_rss_kib": 298904,
+              "cumulative_peak_rss_kib": 570700
+            }
+          },
+          "phase_memory": {
+            "import": {
+              "current_rss_kib": 133236,
+              "cumulative_peak_rss_kib": 133236
+            },
+            "ingest": {
+              "current_rss_kib": 162072,
+              "cumulative_peak_rss_kib": 162072
+            },
+            "warm": {
+              "current_rss_kib": 414000,
+              "cumulative_peak_rss_kib": 570700
+            },
+            "reopen": {
+              "current_rss_kib": 317160,
+              "cumulative_peak_rss_kib": 570700
+            }
+          },
+          "stored_bytes": 9207885,
+          "process_peak_rss_kib": 570700,
+          "processes": 1,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        },
+        {
+          "name": "actual_omp_cli_rpc",
+          "status": "PASS",
+          "source": {
+            "version": "19.1.1",
+            "binary_sha256": "f022f720c4899eb24c6e5e34dcbbae98ae05f5532bb03e97dffc02cfc8dd9a6f",
+            "reference_commit": "31ffee513f27a01bba7d4dfbe12bae239cdc646a"
+          },
+          "startup": {
+            "wall_ms": 779.428381,
+            "cpu_ms": 1216.412
+          },
+          "ingest": "NOT_RUN; temporary corpus was created by the separately measured SDK",
+          "warm": {
+            "count": 96,
+            "wall_ms": 11101.412962000004,
+            "cpu_ms": 12728.490000000002,
+            "p50_ms": 106.41713700000037,
+            "p95_ms": 121.50999200000024,
+            "max_ms": 777.5808239999999,
+            "output_bytes": 852899232,
+            "method": "get_messages_page full materialization",
+            "rpc_pages": 1152
+          },
+          "reopen": {
+            "wall_ms": 307.21759199999997,
+            "cpu_ms": 632.171,
+            "count": 32,
+            "pages": 12,
+            "output_bytes": 8884367
+          },
+          "phase_memory": {
+            "startup": {
+              "client_current_rss_kib": 52196,
+              "client_cumulative_peak_rss_kib": 93032,
+              "server_current_rss_kib": 311924,
+              "server_cumulative_peak_rss_kib": 313480,
+              "current_rss_sum_kib": 364120,
+              "cumulative_peak_rss_sum_kib": 406512
+            },
+            "reopen": {
+              "client_current_rss_kib": 99936,
+              "client_cumulative_peak_rss_kib": 128288,
+              "server_current_rss_kib": 314572,
+              "server_cumulative_peak_rss_kib": 342156,
+              "current_rss_sum_kib": 414508,
+              "cumulative_peak_rss_sum_kib": 470444
+            },
+            "warm": {
+              "client_current_rss_kib": 355884,
+              "client_cumulative_peak_rss_kib": 391888,
+              "server_current_rss_kib": 393716,
+              "server_cumulative_peak_rss_kib": 532608,
+              "current_rss_sum_kib": 749600,
+              "cumulative_peak_rss_sum_kib": 924496
+            }
+          },
+          "process_peak_rss_kib": 924496,
+          "peak_rss_method": "sum of client and CLI process peaks (conservative, not synchronized)",
+          "client_peak_rss_kib": 391888,
+          "server_peak_rss_kib": 532608,
+          "processes": 2,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        },
+        {
+          "name": "gemination_memory_http",
+          "status": "PASS",
+          "ingest": {
+            "wall_ms": 3979.1912420000003,
+            "cpu_ms": 2931.262,
+            "count": 2341
+          },
+          "warm": {
+            "count": 96,
+            "wall_ms": 1859.3815650000015,
+            "cpu_ms": 2120.7259999999997,
+            "p50_ms": 17.786290000000008,
+            "p95_ms": 27.22743300000002,
+            "max_ms": 31.21474600000056,
+            "output_bytes": 800854
+          },
+          "reopen": {
+            "wall_ms": 626.5927230000007,
+            "cpu_ms": 714.6189999999997,
+            "count": 32
+          },
+          "incremental": {
+            "count": 16,
+            "wall_ms": 700.4165160000002,
+            "cpu_ms": 200.23300000000017,
+            "p50_ms": 43.48624500000005,
+            "p95_ms": 50.10539399999925,
+            "max_ms": 50.10539399999925,
+            "output_bytes": 0,
+            "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+            "events_per_append": 2,
+            "native_message_bytes": 8620,
+            "memory": {
+              "client_current_rss_kib": 51396,
+              "client_cumulative_peak_rss_kib": 93032,
+              "server_current_rss_kib": 16196,
+              "server_cumulative_peak_rss_kib": 17656,
+              "current_rss_sum_kib": 67592,
+              "cumulative_peak_rss_sum_kib": 110688
+            }
+          },
+          "stored_bytes": 4186448,
+          "phase_memory": {
+            "startup": {
+              "client_current_rss_kib": 58284,
+              "client_cumulative_peak_rss_kib": 93032,
+              "server_current_rss_kib": 9724,
+              "server_cumulative_peak_rss_kib": 9724,
+              "current_rss_sum_kib": 68008,
+              "cumulative_peak_rss_sum_kib": 102756
+            },
+            "ingest": {
+              "client_current_rss_kib": 53008,
+              "client_cumulative_peak_rss_kib": 93032,
+              "server_current_rss_kib": 16660,
+              "server_cumulative_peak_rss_kib": 20232,
+              "current_rss_sum_kib": 69668,
+              "cumulative_peak_rss_sum_kib": 113264
+            },
+            "warm": {
+              "client_current_rss_kib": 52112,
+              "client_cumulative_peak_rss_kib": 93032,
+              "server_current_rss_kib": 16328,
+              "server_cumulative_peak_rss_kib": 20232,
+              "current_rss_sum_kib": 68440,
+              "cumulative_peak_rss_sum_kib": 113264
+            },
+            "reopen": {
+              "client_current_rss_kib": 51040,
+              "client_cumulative_peak_rss_kib": 93032,
+              "server_current_rss_kib": 15616,
+              "server_cumulative_peak_rss_kib": 16360,
+              "current_rss_sum_kib": 66656,
+              "cumulative_peak_rss_sum_kib": 109392
+            }
+          },
+          "process_peak_rss_kib": 113264,
+          "peak_rss_method": "sum of client and server process peaks (conservative, not synchronized)",
+          "client_peak_rss_kib": 93032,
+          "server_peak_rss_kib": 20232,
+          "processes": 2,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        }
+      ],
+      "ratios_local_over_sdk": {
+        "warm_wall": 0.7186345676587745,
+        "warm_cpu": 0.7623966578194219,
+        "ingest_wall": 19.646476217609735,
+        "process_peak_rss": 0.1984650429297354,
+        "stored_bytes": 0.454659023217601,
+        "assembled_bytes": 0.0009389784513254199
+      },
+      "ratios_local_over_cli_rpc": {
+        "warm_wall": 0.16749053218402388,
+        "warm_cpu": 0.16661253612958013,
+        "process_peak_rss": 0.1225143213166958,
+        "assembled_bytes": 0.0009389784513254199
+      },
+      "provenance_reference": "#/provenance"
+    },
+    {
+      "schema": "gemination.local-memory-benchmark.v1",
+      "status": "PASS",
+      "measured_at": "2026-12-09T22:35:16.681Z",
+      "scope": "local persistence and exact-evidence context assembly only; actual installed SDK 18.20.0 and compiled OMP 19.1.1 read-only RPC are separate baselines; no model or browser calls",
+      "full_model_task_parity": "NOT_RUN",
+      "full_omp_harness_performance": "NOT_RUN",
+      "execution_order": [
+        "omp",
+        "omp-cli",
+        "local"
+      ],
+      "environment": {
+        "platform": "linux",
+        "arch": "arm64",
+        "cpu": "unknown",
+        "cpu_count": 4,
+        "bun": "1.4.4"
+      },
+      "corpus": {
+        "events": 2341,
+        "text_bytes": 8400679,
+        "native_message_bytes": 8882025,
+        "requested_text_bytes": 8388608,
+        "native_messages_sha256": "e9542dd012c239490cf949670fa8372c40289e685e2456b30d0d5e6b0f2c8aa0",
+        "token_counts": [
+          {
+            "encoding": "O200kBase",
+            "name": "o200k_base",
+            "models": "GPT-4o · o1 · GPT-5+",
+            "tokens": 1060034
+          },
+          {
+            "encoding": "Cl100kBase",
+            "name": "cl100k_base",
+            "models": "GPT-3.5 · GPT-4",
+            "tokens": 1061983
+          },
+          {
+            "encoding": "ClaudeV3",
+            "name": "claude-v3",
+            "models": "Claude 3 … Opus 4.6",
+            "tokens": 1142778
+          },
+          {
+            "encoding": "ClaudeV47",
+            "name": "claude-v47",
+            "models": "Opus 4.7–4.9",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "ClaudeV5",
+            "name": "claude-v5",
+            "models": "Opus 5+",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "ClaudeV5Sonnet",
+            "name": "claude-v5-sonnet",
+            "models": "Sonnet/Fable 5+ · Haiku 5.5",
+            "tokens": 1943625
+          },
+          {
+            "encoding": "Qwen3",
+            "name": "qwen3",
+            "models": "Qwen 3.5+",
+            "tokens": 1084949
+          },
+          {
+            "encoding": "DeepSeekV3",
+            "name": "deepseek-v3",
+            "models": "DeepSeek V3–V4",
+            "tokens": 1063542
+          },
+          {
+            "encoding": "KimiK2",
+            "name": "kimi-k2",
+            "models": "Kimi K2–K3",
+            "tokens": 1061732
+          },
+          {
+            "encoding": "Glm5",
+            "name": "glm5",
+            "models": "GLM-5.x",
+            "tokens": 1065303
+          },
+          {
+            "encoding": "Jev",
+            "name": "jev",
+            "models": "TypeSafe Jev 1.13",
+            "tokens": 1082955
+          }
+        ],
+        "token_count_scope": "text-only concatenation using actual OMP embedded offline tokenizers; Gemini tokenizer NOT_RUN",
+        "queries": 32,
+        "rounds": 3
+      },
+      "limitations": [
+        "Synthetic exact-evidence lookup workload; no semantic or end-task quality conclusion.",
+        "OMP retains the full native context; Gemination adds an encrypted indexed archive and returns bounded excerpts.",
+        "Warm latency includes output serialization and oracle checks; Gemination additionally includes loopback HTTP.",
+        "Reopen is a storage-recovery check with warm OS page caches; methods and query counts are reported separately.",
+        "RSS is process high-water data, including client/runtime overhead; local sums independent client/server peaks.",
+        "Phase RSS snapshots separate ingestion and warm measurements; high-water values remain cumulative, not isolated phase peaks.",
+        "The installed global SDK is 18.20.0; the compiled CLI is 19.1.1. Their results are not interchangeable.",
+        "CLI warm queries materialize all pages through its public RPC; this includes transport overhead and is not its internal model-context assembly cost.",
+        "Corpus padding is repetitive synthetic prose; storage compression ratios do not predict real-project ratios.",
+        "SDK 18.20.0 documents OS-visible appends without fsync; Gemination commits encrypted archive/index/checkpoint with fsync. Ingestion compares different durability guarantees.",
+        "The incremental supplement appends 16 pairs of short native text messages after bulk measurements; it is not a large-tool-result workload.",
+        "Offline token counts cover corpus text, not provider-specific message wrappers or Gemini tokenization."
+      ],
+      "results": [
+        {
+          "name": "actual_omp_sdk",
+          "status": "PASS",
+          "source": {
+            "package": "@oh-my-pi/pi-coding-agent/session/session-manager",
+            "version": "18.20.0",
+            "module_sha256": "3a71c8366891b530e032b451218bad3c4e94806d09bb889184c1622129764561",
+            "reference_ref": "v18.20.0",
+            "reference_url": "https://github.com/can1357/oh-my-pi/blob/v18.20.0/packages/coding-agent/src/session/session-manager.ts"
+          },
+          "import_ms": 341.26145399999996,
+          "ingest": {
+            "wall_ms": 212.53759499999995,
+            "cpu_ms": 278.183,
+            "count": 2341
+          },
+          "warm": {
+            "count": 96,
+            "wall_ms": 2567.420906999999,
+            "cpu_ms": 2755.6059999999998,
+            "p50_ms": 27.948791999999912,
+            "p95_ms": 31.25210700000025,
+            "max_ms": 39.88949100000002,
+            "output_bytes": 852899232
+          },
+          "reopen": {
+            "wall_ms": 189.9319129999999,
+            "cpu_ms": 229.01699999999983,
+            "count": 32
+          },
+          "incremental": {
+            "count": 16,
+            "wall_ms": 3.089795000000777,
+            "cpu_ms": 4.367999999999938,
+            "p50_ms": 0.13704000000007,
+            "p95_ms": 0.9849589999998898,
+            "max_ms": 0.9849589999998898,
+            "output_bytes": 0,
+            "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+            "events_per_append": 2,
+            "native_message_bytes": 8620,
+            "memory": {
+              "current_rss_kib": 297588,
+              "cumulative_peak_rss_kib": 565640
+            }
+          },
+          "phase_memory": {
+            "import": {
+              "current_rss_kib": 131536,
+              "cumulative_peak_rss_kib": 131536
+            },
+            "ingest": {
+              "current_rss_kib": 160564,
+              "cumulative_peak_rss_kib": 160564
+            },
+            "warm": {
+              "current_rss_kib": 407136,
+              "cumulative_peak_rss_kib": 565640
+            },
+            "reopen": {
+              "current_rss_kib": 313664,
+              "cumulative_peak_rss_kib": 565640
+            }
+          },
+          "stored_bytes": 9207885,
+          "process_peak_rss_kib": 565640,
+          "processes": 1,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        },
+        {
+          "name": "actual_omp_cli_rpc",
+          "status": "PASS",
+          "source": {
+            "version": "19.1.1",
+            "binary_sha256": "f022f720c4899eb24c6e5e34dcbbae98ae05f5532bb03e97dffc02cfc8dd9a6f",
+            "reference_commit": "31ffee513f27a01bba7d4dfbe12bae239cdc646a"
+          },
+          "startup": {
+            "wall_ms": 743.9780010000001,
+            "cpu_ms": 1135.645
+          },
+          "ingest": "NOT_RUN; temporary corpus was created by the separately measured SDK",
+          "warm": {
+            "count": 96,
+            "wall_ms": 11046.351416,
+            "cpu_ms": 12989.971,
+            "p50_ms": 105.53101799999968,
+            "p95_ms": 122.25650999999971,
+            "max_ms": 743.816442,
+            "output_bytes": 852899232,
+            "method": "get_messages_page full materialization",
+            "rpc_pages": 1152
+          },
+          "reopen": {
+            "wall_ms": 341.85601299999996,
+            "cpu_ms": 713.7760000000001,
+            "count": 32,
+            "pages": 12,
+            "output_bytes": 8884367
+          },
+          "phase_memory": {
+            "startup": {
+              "client_current_rss_kib": 53592,
+              "client_cumulative_peak_rss_kib": 91624,
+              "server_current_rss_kib": 310852,
+              "server_cumulative_peak_rss_kib": 311388,
+              "current_rss_sum_kib": 364444,
+              "cumulative_peak_rss_sum_kib": 403012
+            },
+            "reopen": {
+              "client_current_rss_kib": 105080,
+              "client_cumulative_peak_rss_kib": 127720,
+              "server_current_rss_kib": 324536,
+              "server_cumulative_peak_rss_kib": 355344,
+              "current_rss_sum_kib": 429616,
+              "cumulative_peak_rss_sum_kib": 483064
+            },
+            "warm": {
+              "client_current_rss_kib": 314956,
+              "client_cumulative_peak_rss_kib": 409672,
+              "server_current_rss_kib": 378984,
+              "server_cumulative_peak_rss_kib": 510252,
+              "current_rss_sum_kib": 693940,
+              "cumulative_peak_rss_sum_kib": 919924
+            }
+          },
+          "process_peak_rss_kib": 919924,
+          "peak_rss_method": "sum of client and CLI process peaks (conservative, not synchronized)",
+          "client_peak_rss_kib": 409672,
+          "server_peak_rss_kib": 510252,
+          "processes": 2,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        },
+        {
+          "name": "gemination_memory_http",
+          "status": "PASS",
+          "ingest": {
+            "wall_ms": 4007.8698719999998,
+            "cpu_ms": 2941.298,
+            "count": 2341
+          },
+          "warm": {
+            "count": 96,
+            "wall_ms": 1838.3979600000075,
+            "cpu_ms": 2098.7780000000002,
+            "p50_ms": 17.190849999999955,
+            "p95_ms": 26.75411399999939,
+            "max_ms": 31.57442600000013,
+            "output_bytes": 800854
+          },
+          "reopen": {
+            "wall_ms": 607.4161560000002,
+            "cpu_ms": 685.1890000000003,
+            "count": 32
+          },
+          "incremental": {
+            "count": 16,
+            "wall_ms": 697.3724820000007,
+            "cpu_ms": 209.1959999999999,
+            "p50_ms": 43.17216600000029,
+            "p95_ms": 47.26027900000008,
+            "max_ms": 47.26027900000008,
+            "output_bytes": 0,
+            "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+            "events_per_append": 2,
+            "native_message_bytes": 8620,
+            "memory": {
+              "client_current_rss_kib": 52760,
+              "client_cumulative_peak_rss_kib": 91624,
+              "server_current_rss_kib": 15264,
+              "server_cumulative_peak_rss_kib": 16536,
+              "current_rss_sum_kib": 68024,
+              "cumulative_peak_rss_sum_kib": 108160
+            }
+          },
+          "stored_bytes": 4186609,
+          "phase_memory": {
+            "startup": {
+              "client_current_rss_kib": 58764,
+              "client_cumulative_peak_rss_kib": 91624,
+              "server_current_rss_kib": 9960,
+              "server_cumulative_peak_rss_kib": 9960,
+              "current_rss_sum_kib": 68724,
+              "cumulative_peak_rss_sum_kib": 101584
+            },
+            "ingest": {
+              "client_current_rss_kib": 52904,
+              "client_cumulative_peak_rss_kib": 91624,
+              "server_current_rss_kib": 15156,
+              "server_cumulative_peak_rss_kib": 20080,
+              "current_rss_sum_kib": 68060,
+              "cumulative_peak_rss_sum_kib": 111704
+            },
+            "warm": {
+              "client_current_rss_kib": 53076,
+              "client_cumulative_peak_rss_kib": 91624,
+              "server_current_rss_kib": 15372,
+              "server_cumulative_peak_rss_kib": 20080,
+              "current_rss_sum_kib": 68448,
+              "cumulative_peak_rss_sum_kib": 111704
+            },
+            "reopen": {
+              "client_current_rss_kib": 52668,
+              "client_cumulative_peak_rss_kib": 91624,
+              "server_current_rss_kib": 15372,
+              "server_cumulative_peak_rss_kib": 16000,
+              "current_rss_sum_kib": 68040,
+              "cumulative_peak_rss_sum_kib": 107624
+            }
+          },
+          "process_peak_rss_kib": 111704,
+          "peak_rss_method": "sum of client and server process peaks (conservative, not synchronized)",
+          "client_peak_rss_kib": 91624,
+          "server_peak_rss_kib": 20080,
+          "processes": 2,
+          "oracle_passes": 128,
+          "corpus": {
+            "events": 2341,
+            "text_bytes": 8400679,
+            "native_message_bytes": 8882025
+          }
+        }
+      ],
+      "ratios_local_over_sdk": {
+        "warm_wall": 0.7160485275272429,
+        "warm_cpu": 0.761639363537458,
+        "ingest_wall": 18.857227927134495,
+        "process_peak_rss": 0.1974824977017184,
+        "stored_bytes": 0.4546765082318035,
+        "assembled_bytes": 0.0009389784513254199
+      },
+      "ratios_local_over_cli_rpc": {
+        "warm_wall": 0.1664258080126977,
+        "warm_cpu": 0.1615691058894589,
+        "process_peak_rss": 0.12142742226531757,
+        "assembled_bytes": 0.0009389784513254199
+      },
+      "provenance_reference": "#/provenance"
+    }
+  ],
+  "small_trial": {
+    "schema": "gemination.local-memory-benchmark.v1",
+    "status": "PASS",
+    "measured_at": "2026-12-09T22:35:34.158Z",
+    "scope": "local persistence and exact-evidence context assembly only; actual installed SDK 18.20.0 and compiled OMP 19.1.1 read-only RPC are separate baselines; no model or browser calls",
+    "full_model_task_parity": "NOT_RUN",
+    "full_omp_harness_performance": "NOT_RUN",
+    "execution_order": [
+      "omp",
+      "omp-cli",
+      "local"
+    ],
+    "environment": {
+      "platform": "linux",
+      "arch": "arm64",
+      "cpu": "unknown",
+      "cpu_count": 4,
+      "bun": "1.4.4"
+    },
+    "corpus": {
+      "events": 19,
+      "text_bytes": 65632,
+      "native_message_bytes": 69283,
+      "requested_text_bytes": 65536,
+      "native_messages_sha256": "c8c4ca569b69ab86b0edf5f1ad3d88ef75764e1f883afee785d22fb3ff08e7e6",
+      "token_counts": [
+        {
+          "encoding": "O200kBase",
+          "name": "o200k_base",
+          "models": "GPT-4o · o1 · GPT-5+",
+          "tokens": 8286
+        },
+        {
+          "encoding": "Cl100kBase",
+          "name": "cl100k_base",
+          "models": "GPT-3.5 · GPT-4",
+          "tokens": 8295
+        },
+        {
+          "encoding": "ClaudeV3",
+          "name": "claude-v3",
+          "models": "Claude 3 … Opus 4.6",
+          "tokens": 8935
+        },
+        {
+          "encoding": "ClaudeV47",
+          "name": "claude-v47",
+          "models": "Opus 4.7–4.9",
+          "tokens": 15227
+        },
+        {
+          "encoding": "ClaudeV5",
+          "name": "claude-v5",
+          "models": "Opus 5+",
+          "tokens": 15226
+        },
+        {
+          "encoding": "ClaudeV5Sonnet",
+          "name": "claude-v5-sonnet",
+          "models": "Sonnet/Fable 5+ · Haiku 5.5",
+          "tokens": 15227
+        },
+        {
+          "encoding": "Qwen3",
+          "name": "qwen3",
+          "models": "Qwen 3.5+",
+          "tokens": 8440
+        },
+        {
+          "encoding": "DeepSeekV3",
+          "name": "deepseek-v3",
+          "models": "DeepSeek V3–V4",
+          "tokens": 8312
+        },
+        {
+          "encoding": "KimiK2",
+          "name": "kimi-k2",
+          "models": "Kimi K2–K3",
+          "tokens": 8292
+        },
+        {
+          "encoding": "Glm5",
+          "name": "glm5",
+          "models": "GLM-5.x",
+          "tokens": 8318
+        },
+        {
+          "encoding": "Jev",
+          "name": "jev",
+          "models": "TypeSafe Jev 1.13",
+          "tokens": 8429
+        }
+      ],
+      "token_count_scope": "text-only concatenation using actual OMP embedded offline tokenizers; Gemini tokenizer NOT_RUN",
+      "queries": 4,
+      "rounds": 1
+    },
+    "limitations": [
+      "Synthetic exact-evidence lookup workload; no semantic or end-task quality conclusion.",
+      "OMP retains the full native context; Gemination adds an encrypted indexed archive and returns bounded excerpts.",
+      "Warm latency includes output serialization and oracle checks; Gemination additionally includes loopback HTTP.",
+      "Reopen is a storage-recovery check with warm OS page caches; methods and query counts are reported separately.",
+      "RSS is process high-water data, including client/runtime overhead; local sums independent client/server peaks.",
+      "Phase RSS snapshots separate ingestion and warm measurements; high-water values remain cumulative, not isolated phase peaks.",
+      "The installed global SDK is 18.20.0; the compiled CLI is 19.1.1. Their results are not interchangeable.",
+      "CLI warm queries materialize all pages through its public RPC; this includes transport overhead and is not its internal model-context assembly cost.",
+      "Corpus padding is repetitive synthetic prose; storage compression ratios do not predict real-project ratios.",
+      "SDK 18.20.0 documents OS-visible appends without fsync; Gemination commits encrypted archive/index/checkpoint with fsync. Ingestion compares different durability guarantees.",
+      "The incremental supplement appends 16 pairs of short native text messages after bulk measurements; it is not a large-tool-result workload.",
+      "Offline token counts cover corpus text, not provider-specific message wrappers or Gemini tokenization."
+    ],
+    "results": [
+      {
+        "name": "actual_omp_sdk",
+        "status": "PASS",
+        "source": {
+          "package": "@oh-my-pi/pi-coding-agent/session/session-manager",
+          "version": "18.20.0",
+          "module_sha256": "3a71c8366891b530e032b451218bad3c4e94806d09bb889184c1622129764561",
+          "reference_ref": "v18.20.0",
+          "reference_url": "https://github.com/can1357/oh-my-pi/blob/v18.20.0/packages/coding-agent/src/session/session-manager.ts"
+        },
+        "import_ms": 357.728025,
+        "ingest": {
+          "wall_ms": 8.611106000000007,
+          "cpu_ms": 9.59800000000007,
+          "count": 19
+        },
+        "warm": {
+          "count": 4,
+          "wall_ms": 2.953474999999969,
+          "cpu_ms": 3.9700000000000273,
+          "p50_ms": 0.45531999999997197,
+          "p95_ms": 1.7055970000000116,
+          "max_ms": 1.7055970000000116,
+          "output_bytes": 277212
+        },
+        "reopen": {
+          "wall_ms": 4.661271999999997,
+          "cpu_ms": 5.73700000000008,
+          "count": 4
+        },
+        "incremental": {
+          "count": 16,
+          "wall_ms": 5.164470999999992,
+          "cpu_ms": 9.272000000000048,
+          "p50_ms": 0.3434389999999894,
+          "p95_ms": 0.7547589999999786,
+          "max_ms": 0.7547589999999786,
+          "output_bytes": 0,
+          "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+          "events_per_append": 2,
+          "native_message_bytes": 8620,
+          "memory": {
+            "current_rss_kib": 113720,
+            "cumulative_peak_rss_kib": 113720
+          }
+        },
+        "phase_memory": {
+          "import": {
+            "current_rss_kib": 108924,
+            "cumulative_peak_rss_kib": 110496
+          },
+          "ingest": {
+            "current_rss_kib": 110332,
+            "cumulative_peak_rss_kib": 110496
+          },
+          "warm": {
+            "current_rss_kib": 111228,
+            "cumulative_peak_rss_kib": 111228
+          },
+          "reopen": {
+            "current_rss_kib": 112696,
+            "cumulative_peak_rss_kib": 112696
+          }
+        },
+        "stored_bytes": 72385,
+        "process_peak_rss_kib": 112696,
+        "processes": 1,
+        "oracle_passes": 8,
+        "corpus": {
+          "events": 19,
+          "text_bytes": 65632,
+          "native_message_bytes": 69283
+        }
+      },
+      {
+        "name": "actual_omp_cli_rpc",
+        "status": "PASS",
+        "source": {
+          "version": "19.1.1",
+          "binary_sha256": "f022f720c4899eb24c6e5e34dcbbae98ae05f5532bb03e97dffc02cfc8dd9a6f",
+          "reference_commit": "31ffee513f27a01bba7d4dfbe12bae239cdc646a"
+        },
+        "startup": {
+          "wall_ms": 578.125207,
+          "cpu_ms": 942.765
+        },
+        "ingest": "NOT_RUN; temporary corpus was created by the separately measured SDK",
+        "warm": {
+          "count": 4,
+          "wall_ms": 20.24496499999998,
+          "cpu_ms": 32.97899999999993,
+          "p50_ms": 7.215387999999962,
+          "p95_ms": 10.199902000000066,
+          "max_ms": 10.199902000000066,
+          "output_bytes": 277212,
+          "method": "get_messages_page full materialization",
+          "rpc_pages": 4
+        },
+        "reopen": {
+          "wall_ms": 10.778100999999992,
+          "cpu_ms": 21.43500000000006,
+          "count": 4,
+          "pages": 1,
+          "output_bytes": 69303
+        },
+        "phase_memory": {
+          "startup": {
+            "client_current_rss_kib": 28164,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 237380,
+            "server_cumulative_peak_rss_kib": 241304,
+            "current_rss_sum_kib": 265544,
+            "cumulative_peak_rss_sum_kib": 282240
+          },
+          "reopen": {
+            "client_current_rss_kib": 28932,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 238104,
+            "server_cumulative_peak_rss_kib": 241304,
+            "current_rss_sum_kib": 267036,
+            "cumulative_peak_rss_sum_kib": 282240
+          },
+          "warm": {
+            "client_current_rss_kib": 30980,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 240392,
+            "server_cumulative_peak_rss_kib": 241304,
+            "current_rss_sum_kib": 271372,
+            "cumulative_peak_rss_sum_kib": 282240
+          }
+        },
+        "process_peak_rss_kib": 282240,
+        "peak_rss_method": "sum of client and CLI process peaks (conservative, not synchronized)",
+        "client_peak_rss_kib": 40936,
+        "server_peak_rss_kib": 241304,
+        "processes": 2,
+        "oracle_passes": 8,
+        "corpus": {
+          "events": 19,
+          "text_bytes": 65632,
+          "native_message_bytes": 69283
+        }
+      },
+      {
+        "name": "gemination_memory_http",
+        "status": "PASS",
+        "ingest": {
+          "wall_ms": 172.56134300000002,
+          "cpu_ms": 42.382999999999996,
+          "count": 19
+        },
+        "warm": {
+          "count": 4,
+          "wall_ms": 20.163725999999997,
+          "cpu_ms": 31.964,
+          "p50_ms": 4.98799200000002,
+          "p95_ms": 6.163909999999987,
+          "max_ms": 6.163909999999987,
+          "output_bytes": 32835
+        },
+        "reopen": {
+          "wall_ms": 20.556723999999974,
+          "cpu_ms": 22.40900000000002,
+          "count": 4
+        },
+        "incremental": {
+          "count": 16,
+          "wall_ms": 731.0203439999996,
+          "cpu_ms": 160.63299999999998,
+          "p50_ms": 45.197802999999794,
+          "p95_ms": 50.50655300000005,
+          "max_ms": 50.50655300000005,
+          "output_bytes": 0,
+          "scope": "16 two-message appends after the bulk corpus; excluded from bulk ratios",
+          "events_per_append": 2,
+          "native_message_bytes": 8620,
+          "memory": {
+            "client_current_rss_kib": 33744,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 14888,
+            "server_cumulative_peak_rss_kib": 15472,
+            "current_rss_sum_kib": 48632,
+            "cumulative_peak_rss_sum_kib": 56408
+          }
+        },
+        "stored_bytes": 42369,
+        "phase_memory": {
+          "startup": {
+            "client_current_rss_kib": 30336,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 9944,
+            "server_cumulative_peak_rss_kib": 9944,
+            "current_rss_sum_kib": 40280,
+            "cumulative_peak_rss_sum_kib": 50880
+          },
+          "ingest": {
+            "client_current_rss_kib": 30916,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 14800,
+            "server_cumulative_peak_rss_kib": 14800,
+            "current_rss_sum_kib": 45716,
+            "cumulative_peak_rss_sum_kib": 55736
+          },
+          "warm": {
+            "client_current_rss_kib": 31520,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 14192,
+            "server_cumulative_peak_rss_kib": 14736,
+            "current_rss_sum_kib": 45712,
+            "cumulative_peak_rss_sum_kib": 55672
+          },
+          "reopen": {
+            "client_current_rss_kib": 32544,
+            "client_cumulative_peak_rss_kib": 40936,
+            "server_current_rss_kib": 14272,
+            "server_cumulative_peak_rss_kib": 14272,
+            "current_rss_sum_kib": 46816,
+            "cumulative_peak_rss_sum_kib": 55208
+          }
+        },
+        "process_peak_rss_kib": 55672,
+        "peak_rss_method": "sum of client and server process peaks (conservative, not synchronized)",
+        "client_peak_rss_kib": 40936,
+        "server_peak_rss_kib": 14736,
+        "processes": 2,
+        "oracle_passes": 8,
+        "corpus": {
+          "events": 19,
+          "text_bytes": 65632,
+          "native_message_bytes": 69283
+        }
+      }
+    ],
+    "ratios_local_over_sdk": {
+      "warm_wall": 6.827119240894271,
+      "warm_cpu": 8.051385390428155,
+      "ingest_wall": 20.039393662091708,
+      "process_peak_rss": 0.4940015617235749,
+      "stored_bytes": 0.5853284520273537,
+      "assembled_bytes": 0.11844725336565516
+    },
+    "ratios_local_over_cli_rpc": {
+      "warm_wall": 0.9959871997802919,
+      "warm_cpu": 0.969222838776193,
+      "process_peak_rss": 0.19725056689342405,
+      "assembled_bytes": 0.11844725336565516
+    },
+    "provenance_reference": "#/provenance"
+  },
+  "disk_allocation": {
+    "schema": "gemination.local-memory-disk.v1",
+    "status": "PASS",
+    "measured_at": "2026-12-09T22:35:47.971Z",
+    "scope": "Native bulk corpus plus 16 two-message appends; no timing comparison. Local storage also includes one small sibling-session isolation fixture.",
+    "method": "Sum stat.blocks * 512 for unique regular-file and directory inodes; logical bytes sum regular file sizes. Excludes temporary comparison copies outside storage roots.",
+    "gateway_binary_sha256": "228ee53929fd1f0199ba42fa310ab1a3ea84ffece8aed3cc6fe755bc702041c1",
+    "script_sha256": "50c15af3a6129b734f918482a7f2b66ea6cb3f655d8eccc82a0f2e691a1f5bfc",
+    "results": [
+      {
+        "name": "actual_omp_sdk",
+        "status": "PASS",
+        "corpus": {
+          "events": 2341,
+          "text_bytes": 8400679,
+          "native_message_bytes": 8882025
+        },
+        "incremental_native_message_bytes": 8620,
+        "incremental_appends": 16,
+        "storage": {
+          "logical_file_bytes": 9220952,
+          "allocated_file_and_directory_bytes": 9228288,
+          "files": 1,
+          "directories": 1
+        }
+      },
+      {
+        "name": "gemination_memory_http",
+        "status": "PASS",
+        "corpus": {
+          "events": 2341,
+          "text_bytes": 8400679,
+          "native_message_bytes": 8882025
+        },
+        "incremental_native_message_bytes": 8620,
+        "incremental_appends": 16,
+        "storage": {
+          "logical_file_bytes": 4251251,
+          "allocated_file_and_directory_bytes": 15085568,
+          "files": 2460,
+          "directories": 267
+        }
+      }
+    ],
+    "ratios_local_over_sdk": {
+      "logical_file_bytes": 0.46104252576089755,
+      "allocated_file_and_directory_bytes": 1.6347092765201954
+    }
+  },
+  "omp_smoke": {
+    "schema": "gemination.local-memory-omp-smoke.v1",
+    "status": "PASS",
+    "runtime": "actual compiled OMP 19.1.1",
+    "fixture_writer": "actual installed OMP SDK 18.20.0",
+    "model_calls": 0,
+    "browser_calls": 0,
+    "first": {
+      "status": "PASS",
+      "tools": [
+        "gemination_memory_read",
+        "gemination_memory_remember",
+        "gemination_memory_search",
+        "gemination_memory_sync"
+      ],
+      "native_messages": 19,
+      "fixture_messages": 19,
+      "runtime_added_messages": [],
+      "appended": 19,
+      "replayed": 0,
+      "archived_source_count": 20,
+      "note": {
+        "appended": 1,
+        "replayed": 0
+      },
+      "evidence_checks": 8,
+      "native_source_ids": true,
+      "frozen_context": true
+    },
+    "resumed": {
+      "status": "PASS",
+      "tools": [
+        "gemination_memory_read",
+        "gemination_memory_remember",
+        "gemination_memory_search",
+        "gemination_memory_sync"
+      ],
+      "native_messages": 20,
+      "fixture_messages": 19,
+      "runtime_added_messages": [
+        {
+          "role": "assistant",
+          "content": "[]"
+        }
+      ],
+      "appended": 1,
+      "replayed": 1,
+      "archived_source_count": 21,
+      "note": {
+        "appended": 0,
+        "replayed": 1
+      },
+      "evidence_checks": 8,
+      "native_source_ids": true,
+      "frozen_context": true
+    },
+    "measured_at": "2026-12-09T22:35:53.919Z",
+    "provenance": {
+      "adapter_source_sha256": "2935842b43eaf0961e85ea0443afe6f4f81404938e346defd73662aee590ce24",
+      "smoke_script_sha256": "6b8a470fb4421b3b58614cf28e3f86f618066dba91db8f4c0934ba76bded5080",
+      "gateway_binary_sha256": "228ee53929fd1f0199ba42fa310ab1a3ea84ffece8aed3cc6fe755bc702041c1",
+      "base_commit": "d8c4739a904f93f16e4237ab54e00b6adb9426a8",
+      "working_tree_dirty": true
+    }
+  },
+  "publication_audit": {
+    "status": "PASS",
+    "synthetic_corpus_only": true,
+    "real_user_session_content": false,
+    "credentials_or_auth_headers": false,
+    "absolute_runtime_or_session_paths": false
+  }
+}

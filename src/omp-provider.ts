@@ -1,4 +1,5 @@
 import { JSONC, YAML } from "bun";
+import { createHash } from "node:crypto";
 import {
   linkSync,
   lstatSync,
@@ -13,10 +14,12 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { z } from "zod";
+import { renderOmpMemoryExtension } from "./omp-memory";
 import { browserTransportSource } from "./omp-transport";
 
 const MODELS_FILENAMES = ["models.yml", "models.yaml", "models.json"] as const;
 const EXTENSION_FILENAME = "gemination-provider.js";
+const MEMORY_EXTENSION_FILENAME = "gemination-memory.js";
 const PROVIDER = {
   api: "openai-completions",
   apiKey: "GEMINATION_PROVIDER_API_KEY",
@@ -211,19 +214,15 @@ ${browserTransportSource}
 function extensionMatches(path: string, content: string): boolean {
   const entry = lstatSync(path, { throwIfNoEntry: false });
   if (!entry) return false;
-  if (entry.isFile() && readFileSync(path, "utf8") === content) return true;
+  // The v0.5 provider generator remains byte-for-byte unchanged. A proven old
+  // provider can gain the companion without overwriting its journal or file;
+  // a marker alone never establishes ownership of user-edited code.
+  if (entry.isFile() && createHash("sha256").update(readFileSync(path)).digest("hex") ===
+      createHash("sha256").update(content).digest("hex")) return true;
   throw new OmpRegistrationError(path, "An OMP extension already exists here. Move it before registering this endpoint");
 }
 
-export function registerOmpProvider(baseUrl: string): string {
-  const agentDir = resolveOmpAgentDir();
-  const modelsPath = existingModelsRegistration(agentDir, baseUrl);
-
-  const path = join(agentDir, "extensions", EXTENSION_FILENAME);
-  const content = renderExtension(baseUrl);
-  if (extensionMatches(path, content)) return modelsPath ?? path;
-  if (modelsPath) return modelsPath;
-
+function publishExtension(path: string, content: string): void {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stage = mkdtempSync(join(dir, ".gemination-provider-"));
@@ -238,8 +237,24 @@ export function registerOmpProvider(baseUrl: string): string {
         throw cause;
       }
     }
-    return path;
   } finally {
     rmSync(stage, { force: true, recursive: true });
   }
+}
+
+export function registerOmpProvider(baseUrl: string): string {
+  const agentDir = resolveOmpAgentDir();
+  const modelsPath = existingModelsRegistration(agentDir, baseUrl);
+  const path = join(agentDir, "extensions", EXTENSION_FILENAME);
+  const content = renderExtension(baseUrl);
+  const memoryPath = join(agentDir, "extensions", MEMORY_EXTENSION_FILENAME);
+  const memoryContent = renderOmpMemoryExtension(baseUrl);
+
+  // Check both destinations before publishing either one. Compatible existing
+  // models.yml routes need only the memory companion, never a provider override.
+  const hasProvider = extensionMatches(path, content);
+  const hasMemory = extensionMatches(memoryPath, memoryContent);
+  if (!modelsPath && !hasProvider) publishExtension(path, content);
+  if (!hasMemory) publishExtension(memoryPath, memoryContent);
+  return modelsPath ?? path;
 }

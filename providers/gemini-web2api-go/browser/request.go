@@ -69,6 +69,7 @@ type submission struct {
 	formatted         []map[string]any
 	scope             continuationKey
 	results           []map[string]any
+	preserveContext   bool
 }
 
 func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiError) {
@@ -82,6 +83,14 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		}
 		return submission{}, invalidRequest("Unable to read request body.")
 	}
+	s, problem := parseSubmission(data)
+	if enabled, _ := r.Context().Value(managedContextKey{}).(bool); enabled {
+		s.preserveContext = true
+	}
+	return s, problem
+}
+
+func parseSubmission(data []byte) (submission, *apiError) {
 	var request *chatRequest
 	if !utf8.Valid(data) || json.Unmarshal(data, &request) != nil || request == nil {
 		return submission{}, invalidRequest("Expected a JSON request object.")

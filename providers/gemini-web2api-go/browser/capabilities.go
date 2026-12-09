@@ -14,6 +14,9 @@ func (g *gateway) capabilityData() map[string]any {
 		"object":           "gemination.capabilities",
 		"contract_version": 1,
 		"backend":          "browser",
+		"local_memory": map[string]any{"supported": g.policy.stateDir != "", "version": 1, "local": true, "encrypted": true,
+			"extra_model_calls": false, "api": "/v1/memory/sessions/{session}", "managed_completions": "/v1/sessions/{session}/chat/completions",
+			"session_is_authentication": false, "physical_context_expansion": false},
 		"protocols": map[string]any{
 			"chat_completions":        map[string]any{"supported": true, "path": "/v1/chat/completions"},
 			"responses":               map[string]any{"supported": false},
