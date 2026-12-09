@@ -18,13 +18,15 @@ const first = { id: "1111111111111111", label: "First" };
 const email = "fixture@example.test";
 type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out";
 
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
 function fixtureLaunch(binary: string, dir: string, headless: boolean) {
   let executable = binary;
   if (process.platform === "darwin") {
     // A disposable offline profile must not prompt for the user's macOS
     // keychain. This flag is never used by the real login or gateway process.
     executable = join(dir, "fixture-browser");
-    writeFileSync(executable, `#!/bin/sh\nexec '${binary.replaceAll("'", "'\\''")}' --use-mock-keychain '--host-resolver-rules=MAP * ~NOTFOUND' "$@"\n`, { mode: 0o700 });
+    writeFileSync(executable, `#!/bin/sh\nexec ${shellQuote(binary)} --use-mock-keychain '--host-resolver-rules=MAP * ~NOTFOUND' "$@"\n`, { mode: 0o700 });
   }
   return { executable, profileDir: join(dir, "profile"), headless, requireOwned: false };
 }
@@ -89,6 +91,21 @@ test("a Chromium session reports Google's refusal that its page program confirme
     await removeMockCliDir(dir);
   }
 }, 30_000);
+
+// A cold first start has kept Chrome on CI runners from answering DevTools
+// within 15 s. The stand-in starts through /bin/sh. On Windows it would have to
+// be a compiled Bun program reading the pipe descriptors it inherits, which is
+// untried; the start limit is the same code on every OS.
+test.skipIf(process.platform === "win32")("a browser that first answers DevTools after 20 s still starts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-slow-"));
+  const executable = join(dir, "slow-browser");
+  writeFileSync(executable, `#!/bin/sh\nexec ${shellQuote(process.execPath)} run --no-env-file ${shellQuote(join(import.meta.dir, "fixtures/slow-cdp-browser.ts"))} 20000\n`, { mode: 0o700 });
+  try {
+    const pipe = await CdpPipe.launch({ executable, profileDir: join(dir, "profile"), headless: true }, AbortSignal.timeout(40_000));
+    try { expect(await pipe.send("Browser.getVersion")).toEqual({}); }
+    finally { await pipe.close(); }
+  } finally { await removeMockCliDir(dir); }
+}, 45_000);
 
 const required = process.env.GEMINATION_TEST_BROWSERS;
 const kinds = required ? required.split(",").map(value => family.parse(value)) : family.options.filter(kind => kind !== "ego-lite" && findChromium({ kind }));
