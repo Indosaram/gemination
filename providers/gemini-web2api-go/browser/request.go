@@ -56,10 +56,6 @@ type streamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
-type responseFormat struct {
-	Type string `json:"type"`
-}
-
 type submission struct {
 	model             string
 	prompt            string
@@ -67,6 +63,7 @@ type submission struct {
 	includeUsage      bool
 	trackConversation bool
 	tools             toolPolicy
+	responseFormat    *responseFormat
 	effort            string
 	history           []requestMessage
 	formatted         []map[string]any
@@ -108,7 +105,10 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		tools.nonce = app.NewToolNonce()
 	}
 	results := orderToolResults(history, messages)
-	prompt := app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce, tools.allowParallel)
+	prompt := appendResponseFormatPrompt(
+		app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce, tools.allowParallel),
+		request.ResponseFormat,
+	)
 	if strings.TrimSpace(prompt) == "" {
 		return submission{}, invalidRequest("Messages must contain text or tool calls.")
 	}
@@ -120,6 +120,7 @@ func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiErr
 		includeUsage:      request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
 		trackConversation: scopeOK && len(history) > 0,
 		tools:             tools,
+		responseFormat:    request.ResponseFormat,
 		effort:            request.ReasoningEffort,
 		history:           history,
 		formatted:         messages,
@@ -137,8 +138,8 @@ func (r chatRequest) checkOptions() *apiError {
 		return invalidRequest("Only one completion per request is supported.")
 	case r.Modalities != nil && (len(r.Modalities) != 1 || r.Modalities[0] != "text"):
 		return invalidRequest("Only the text modality is supported.")
-	case r.ResponseFormat != nil && r.ResponseFormat.Type != "text":
-		return invalidRequest("Only the text response format is supported.")
+	case validateResponseFormat(r.ResponseFormat) != nil:
+		return validateResponseFormat(r.ResponseFormat)
 	case r.EnableThinking:
 		return reasoningUnavailable
 	case r.StreamOptions != nil && !r.Stream:

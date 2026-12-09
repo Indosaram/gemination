@@ -17,9 +17,13 @@ const (
 	defaultMaxPromptBytes        = 512 << 10
 	minConfigurablePromptBytes   = 4 << 10
 	maxConfigurablePromptBytes   = 4 << 20
+	defaultStreamKeepalive       = 15 * time.Second
+	minStreamKeepalive           = 5 * time.Millisecond
+	maxStreamKeepalive           = 5 * time.Minute
 	maxPromptBytesEnv            = "GEMINATION_MAX_PROMPT_BYTES"
 	contextCompactionEnv         = "GEMINATION_CONTEXT_COMPACTION"
 	continuationTTLEnv           = "GEMINATION_CONTINUATION_TTL"
+	streamKeepaliveEnv           = "GEMINATION_STREAM_KEEPALIVE"
 )
 
 type modelLimits struct {
@@ -40,6 +44,7 @@ type gatewaySettings struct {
 	maxPromptBytes    int
 	compactionEnabled bool
 	continuationTTL   time.Duration
+	streamKeepalive   time.Duration
 }
 
 func gatewaySettingsFromEnv() (gatewaySettings, error) {
@@ -67,12 +72,17 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	if err != nil {
 		return gatewaySettings{}, err
 	}
+	keepalive, err := streamKeepaliveFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
 	return gatewaySettings{
 		traffic:           traffic,
 		limits:            modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
 		maxPromptBytes:    maxPrompt,
 		compactionEnabled: compaction,
 		continuationTTL:   ttl,
+		streamKeepalive:   keepalive,
 	}, nil
 }
 
@@ -120,6 +130,28 @@ func continuationTTLFromEnv() (time.Duration, error) {
 	d, err := time.ParseDuration(value)
 	if err != nil || d < 30*time.Second || d > 24*time.Hour {
 		return 0, errors.New(continuationTTLEnv + " must be a duration between 30s and 24h")
+	}
+	return d, nil
+}
+
+func streamKeepaliveFromEnv() (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(streamKeepaliveEnv))
+	if value == "" {
+		return defaultStreamKeepalive, nil
+	}
+	switch strings.ToLower(value) {
+	case "0", "off", "false", "disabled", "none":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be off, 0, or a duration from %s through %s", streamKeepaliveEnv, minStreamKeepalive, maxStreamKeepalive)
+	}
+	if d == 0 {
+		return 0, nil
+	}
+	if d < minStreamKeepalive || d > maxStreamKeepalive {
+		return 0, fmt.Errorf("%s must be off, 0, or a duration from %s through %s", streamKeepaliveEnv, minStreamKeepalive, maxStreamKeepalive)
 	}
 	return d, nil
 }

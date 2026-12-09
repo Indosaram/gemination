@@ -83,7 +83,7 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 		return compactionResult{}, false
 	}
 	units := partitionTurnUnits(s.history)
-	if len(units) < 3 {
+	if len(units) < 2 {
 		return compactionResult{}, false
 	}
 
@@ -100,7 +100,7 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 	if headEnd < len(units)-1 && s.history[units[headEnd].start].Role == "user" {
 		headEnd++
 	}
-	if headEnd >= len(units)-1 {
+	if headEnd >= len(units) {
 		return compactionResult{}, false
 	}
 
@@ -123,6 +123,9 @@ func compactSubmission(s submission, maxBytes int) (compactionResult, bool) {
 	if res, ok := searchCompactedTail(s, verbatimHead, units, headEnd, tailStart, maxBytes, memoryBudgets); ok { return res, true }
 	if shrunkHead, ok := shrinkPinnedUserHead(s, units, headEnd, maxBytes); ok {
 		if res, ok := searchCompactedTail(s, shrunkHead, units, headEnd, tailStart, maxBytes, []int{2048, 768, 384}); ok { return res, true }
+		if tailStart == headEnd {
+			if res, ok := formatCompactedCandidate(s, shrunkHead, units, headEnd, tailStart, 384, maxBytes, nil); ok { return res, true }
+		}
 		if res, ok := shrinkTrailingToolOutputs(s, shrunkHead, units, headEnd, maxBytes); ok { return res, true }
 	}
 	if res, ok := shrinkTrailingToolOutputs(s, verbatimHead, units, headEnd, maxBytes); ok { return res, true }
@@ -145,7 +148,7 @@ func searchCompactedTail(s submission, head []map[string]any, units []turnUnit, 
 
 func shrinkTrailingToolOutputs(s submission, head []map[string]any, units []turnUnit, headEnd, maxBytes int) (compactionResult, bool) {
 	last := units[len(units)-1]
-	if len(units)-1 <= headEnd || last.end <= last.start {
+	if headEnd >= len(units) || last.end <= last.start {
 		return compactionResult{}, false
 	}
 	tail := make([]map[string]any, 0, last.end-last.start)
@@ -177,12 +180,14 @@ func shrinkTrailingToolOutputs(s submission, head []map[string]any, units []turn
 }
 
 func formatCompactedCandidate(s submission, head []map[string]any, units []turnUnit, headEnd, tailStart, memBudget, maxBytes int, tailOverride []map[string]any) (compactionResult, bool) {
-	middleStart := units[headEnd].start
-	middleEnd := units[tailStart-1].end
-	memory := buildContextMemory(s.history[middleStart:middleEnd], tailStart-headEnd, memBudget)
+	middleStart, middleEnd := 0, 0
 	compacted := make([]map[string]any, 0, len(head)+1+len(s.formatted)-units[tailStart].start)
 	compacted = append(compacted, head...)
-	compacted = append(compacted, map[string]any{"role": "system", "content": memory})
+	if tailStart > headEnd {
+		middleStart, middleEnd = units[headEnd].start, units[tailStart-1].end
+		memory := buildContextMemory(s.history[middleStart:middleEnd], tailStart-headEnd, memBudget)
+		compacted = append(compacted, map[string]any{"role": "system", "content": memory})
+	}
 	if tailOverride != nil {
 		compacted = append(compacted, tailOverride...)
 	} else {
@@ -190,7 +195,10 @@ func formatCompactedCandidate(s submission, head []map[string]any, units []turnU
 			compacted = append(compacted, s.formatted[u.start:u.end]...)
 		}
 	}
-	prompt := app.FormatPrompt(compacted, s.tools.definitions, s.tools.choice, s.tools.nonce, s.tools.allowParallel)
+	prompt := appendResponseFormatPrompt(
+		app.FormatPrompt(compacted, s.tools.definitions, s.tools.choice, s.tools.nonce, s.tools.allowParallel),
+		s.responseFormat,
+	)
 	if len(prompt) > maxBytes {
 		return compactionResult{}, false
 	}

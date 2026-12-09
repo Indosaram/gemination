@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +26,7 @@ type gateway struct {
 	maxPromptBytes    int
 	compactionEnabled bool
 	continuationTTL   time.Duration
+	streamKeepalive   time.Duration
 	now               func() time.Time
 	sorryPath         string
 	continuationPath  string
@@ -50,7 +50,7 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 	return &gateway{
 		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits,
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
-		continuationTTL: settings.continuationTTL, now: now,
+		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
 		sorryPath: googleCooldownPath(settings.traffic.stateDir), continuationPath: contPath, modelsPath: modelsPath,
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
 	}
@@ -190,7 +190,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	g.webModelsMu.Lock()
 	listModels := len(g.webModels) == 0
 	g.webModelsMu.Unlock()
-	reply, err := g.driver.run(ctx, driverInput{
+	reply, sse, err := g.runDriverWithKeepalive(ctx, w, request.stream, request.model, continuation != nil, compacted.compactedTurns, driverInput{
 		Prompt:              prompt,
 		TurnNonce:           request.tools.nonce,
 		IncludeConversation: request.trackConversation,
@@ -208,7 +208,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	// A failed driver may have sent before losing the reply. Keep the full
 	// interval from its exit when it cannot report a verified send.
 	g.lastSendStart = g.now().Add(-reply.lastSendAge)
-	if g.refuseAfterBrowserCooldown(w, err) {
+	if g.refuseAfterBrowserCooldown(w, sse, err) {
 		return
 	}
 	if errors.Is(err, errDriverModelMismatch) {
@@ -217,8 +217,7 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 		g.rememberWebModels(nil)
 	}
 	if err != nil {
-		refuseRetry(w, 0)
-		writeAPIError(w, browserError(err))
+		failTurnResponse(w, sse, true, browserError(err))
 		return
 	}
 	if reply.models != nil {
@@ -235,19 +234,23 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 			g.errorCooldownUntil = g.lastErrorReply.Add(g.policy.cooldown)
 			final = true
 		}
-		if final {
-			refuseRetry(w, 0)
-		}
-		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
+		failTurnResponse(w, sse, final, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
 		return
 	}
 	// Gemini answered, so earlier error turns are no longer consecutive.
 	g.errorReplies = 0
 	parsed, valid := request.tools.parseReply(reply.text)
 	if !valid {
-		refuseRetry(w, 0)
-		writeAPIError(w, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
+		failTurnResponse(w, sse, true, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
 		return
+	}
+	if len(parsed.calls) == 0 {
+		validatedText, problem := validateStructuredReply(parsed.text, request.responseFormat)
+		if problem != nil {
+			failTurnResponse(w, sse, true, problem)
+			return
+		}
+		parsed.text = validatedText
 	}
 	effectivePromptBytes := len(prompt)
 	if continuation != nil {
@@ -268,13 +271,6 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 			saveContinuationCache(g.continuationPath, g.receipts, g.now())
 		}
 	}
-	if continuation != nil {
-		w.Header().Set("X-Gemination-Continuation", "hit")
-	} else {
-		w.Header().Set("X-Gemination-Continuation", "new")
-	}
-	if compacted.compactedTurns > 0 {
-		w.Header().Set("X-Gemination-Compacted-Turns", strconv.Itoa(compacted.compactedTurns))
-	}
-	writeCompletion(w, request.stream, request.includeUsage, request.model, msg, usage)
+	setGatewayResponseHeaders(w, sse, continuation != nil, compacted.compactedTurns)
+	writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)
 }

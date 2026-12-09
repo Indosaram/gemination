@@ -168,7 +168,7 @@ func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, n
 		if receipt == nil {
 			return s.prompt, nil
 		}
-		return app.FormatContinuationPrompt(s.results, s.tools.choice, s.tools.nonce, s.tools.allowParallel), receipt
+		return appendResponseFormatPrompt(app.FormatContinuationPrompt(s.results, s.tools.choice, s.tools.nonce, s.tools.allowParallel), s.responseFormat), receipt
 	}
 	delta := s.trailingFollowUp()
 	if len(delta) == 0 {
@@ -183,7 +183,7 @@ func (s submission) selectPrompt(cache continuationCache, mode *webModeChoice, n
 	if receipt == nil {
 		return s.prompt, nil
 	}
-	return app.FormatContinuationPrompt(delta, s.tools.choice, s.tools.nonce, s.tools.allowParallel), receipt
+	return appendResponseFormatPrompt(app.FormatContinuationPrompt(delta, s.tools.choice, s.tools.nonce, s.tools.allowParallel), s.responseFormat), receipt
 }
 
 func (s submission) rememberTurn(cache *continuationCache, mode *webModeChoice, issued requestMessage, conversation *browserConversation, replyHash [sha256.Size]byte, nextPromptBytes int, ttl time.Duration, now time.Time) bool {

@@ -421,7 +421,13 @@
         outcome.textContent = receipt.duplicateOf ? "중복 요청" : receipt.changed ? "변경됨" : "변경 없음";
         const sha = document.createElement("code");
         sha.className = "muted-meta";
-        sha.textContent = receipt.afterSha256 ? `SHA-256 ${receipt.afterSha256.slice(0, 12)}` : "생성 취소 (삭제됨)";
+        sha.textContent = receipt.afterSha256
+          ? `SHA-256 ${receipt.afterSha256.slice(0, 12)}`
+          : receipt.tool === "trash_file"
+            ? "휴지통으로 이동 (삭제됨)"
+            : receipt.tool === "move_file"
+              ? "이동 원본 제거됨"
+              : "생성 취소 (삭제됨)";
         sha.title = receipt.afterSha256 || "";
         const time = document.createElement("time");
         time.className = "muted-meta";
@@ -532,7 +538,10 @@
   function renderStatus(data) {
     consecutiveFailures = 0;
     state = data;
-    const roots = data.config.roots || [];
+    const writableRoots = Array.isArray(data.config.roots) ? data.config.roots : [];
+    const readonlyRoots = Array.isArray(data.config.readonlyRoots) ? data.config.readonlyRoots : [];
+    const readonlySet = new Set(readonlyRoots);
+    const roots = Array.from(new Set([...writableRoots, ...readonlyRoots]));
     const primaryRoot = roots[0] || "-";
     document.getElementById("topbarRoot").textContent = primaryRoot;
 
@@ -568,18 +577,19 @@
       document.getElementById("railStatusSub").textContent = data.localBaseUrl;
     }
 
-    // Rail allowed roots & selectors (only rebuild when roots actually change)
-    const rootsKey = roots.join("\0");
+    // Rail allowed roots & selectors (only rebuild when roots or readonly modes actually change)
+    const rootsKey = roots.map((r) => (readonlySet.has(r) ? `ro:${r}` : `rw:${r}`)).join("\0");
     if (rootsKey !== lastRootsKey) {
       lastRootsKey = rootsKey;
 
       const railRoots = document.getElementById("railRoots");
       railRoots.replaceChildren();
       for (const root of roots) {
+        const isReadonly = readonlySet.has(root);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "rail-root-btn";
-        btn.title = root;
+        btn.title = isReadonly ? `${root} (읽기 전용)` : root;
         const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
         svg.setAttribute("class", "ico");
         svg.setAttribute("viewBox", "0 0 24 24");
@@ -587,7 +597,8 @@
         use.setAttribute("href", "#i-folder");
         svg.append(use);
         const span = document.createElement("span");
-        span.textContent = root.split(/[/\\]+/).filter(Boolean).pop() || root;
+        const baseLabel = root.split(/[/\\]+/).filter(Boolean).pop() || root;
+        span.textContent = isReadonly ? `${baseLabel} (RO)` : baseLabel;
         btn.append(svg, span);
         btn.onclick = () => {
           explorerRoot = root;
@@ -601,10 +612,18 @@
       const settingsRoots = document.getElementById("settingsRootsList");
       settingsRoots.replaceChildren();
       for (const root of roots) {
+        const isReadonly = readonlySet.has(root);
         const row = document.createElement("div");
         row.className = "root-manage-row";
         const code = document.createElement("code");
         code.textContent = root;
+        row.append(code);
+        if (isReadonly) {
+          const roBadge = document.createElement("span");
+          roBadge.className = "status-pill";
+          roBadge.textContent = "읽기 전용";
+          row.append(roBadge);
+        }
         const rmBtn = document.createElement("button");
         rmBtn.type = "button";
         rmBtn.className = "btn btn-compact";
@@ -612,14 +631,14 @@
         rmBtn.disabled = roots.length <= 1;
         rmBtn.onclick = async () => {
           try {
-            await apiPost("/_local/roots", { action: "remove", path: root });
+            await apiPost("/_local/roots", { action: "remove", path: root, readonly: isReadonly });
             showToast("작업 폴더를 제거했습니다.");
             await refresh();
           } catch (err) {
             showToast(err.message);
           }
         };
-        row.append(code, rmBtn);
+        row.append(rmBtn);
         settingsRoots.append(row);
       }
     }
@@ -887,15 +906,15 @@
 
     // Files root selector sync (memoized; reset explorerPath when active root disappears)
     const filesSelect = document.getElementById("filesRootSelect");
-    const filesSelectKey = Array.from(filesSelect.options).map((o) => o.value).join("\0");
-    if (filesSelectKey !== rootsKey) {
+    if (filesSelect.dataset.rootsKey !== rootsKey) {
       const prevFilesVal = filesSelect.value;
+      filesSelect.dataset.rootsKey = rootsKey;
       filesSelect.replaceChildren();
       for (const root of roots) {
         const opt = document.createElement("option");
         opt.value = root;
-        opt.textContent = formatRootOptionLabel(root);
-        opt.title = root;
+        opt.textContent = readonlySet.has(root) ? `${formatRootOptionLabel(root)} (읽기 전용)` : formatRootOptionLabel(root);
+        opt.title = readonlySet.has(root) ? `${root} (읽기 전용)` : root;
         filesSelect.append(opt);
       }
       if (explorerRoot && roots.includes(explorerRoot)) {
@@ -1611,14 +1630,17 @@
 
   async function submitAddRoot() {
     const input = document.getElementById("settingsAddRootInput");
+    const roCheckbox = document.getElementById("settingsAddRootReadonly");
     const btn = document.getElementById("btnSettingsAddRoot");
     const pathVal = input.value.trim();
     if (!pathVal) return;
+    const readonly = Boolean(roCheckbox && roCheckbox.checked);
     setBusy(btn, true, "추가 중...");
     try {
-      await apiPost("/_local/roots", { action: "add", path: pathVal });
+      await apiPost("/_local/roots", { action: "add", path: pathVal, readonly });
       input.value = "";
-      showToast("작업 폴더를 추가했습니다.");
+      if (roCheckbox) roCheckbox.checked = false;
+      showToast(readonly ? "읽기 전용 폴더를 추가했습니다." : "작업 폴더를 추가했습니다.");
       await refresh();
     } catch (err) {
       showToast(err.message);

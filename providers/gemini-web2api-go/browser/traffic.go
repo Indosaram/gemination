@@ -143,7 +143,7 @@ func (g *gateway) googleCooldown() time.Duration {
 
 // A new unusual-traffic page starts a cooldown. A resend refused because
 // another gateway already recorded a cooldown keeps that record's deadline.
-func (g *gateway) refuseAfterBrowserCooldown(w http.ResponseWriter, err error) bool {
+func (g *gateway) refuseAfterBrowserCooldown(w http.ResponseWriter, sse sseStreamWriter, err error) bool {
 	var wait time.Duration
 	switch {
 	case errors.Is(err, errDriverSorry):
@@ -153,8 +153,10 @@ func (g *gateway) refuseAfterBrowserCooldown(w http.ResponseWriter, err error) b
 	default:
 		return false
 	}
-	refuseRetry(w, wait)
-	writeAPIError(w, googleSorryCooldown)
+	if !sseStarted(sse) {
+		refuseRetry(w, wait)
+	}
+	failTurnResponse(w, sse, false, googleSorryCooldown)
 	return true
 }
 

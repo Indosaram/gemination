@@ -102,6 +102,18 @@ export function removeApprovedRoot(roots: readonly string[], input: string): str
   return roots.filter((root) => root !== target);
 }
 
+export function allApprovedRoots(
+  config: Pick<GeminationConfig, "roots" | "readonlyRoots">,
+): string[] {
+  return [...new Set([...config.roots, ...(config.readonlyRoots ?? [])])];
+}
+
+export function defaultWorkspaceCwd(
+  config: Pick<GeminationConfig, "roots" | "readonlyRoots">,
+): string {
+  return config.roots[0] ?? config.readonlyRoots?.[0] ?? process.cwd();
+}
+
 function pinnedRoots(values: readonly unknown[]): string[] {
   // Keep the canonical paths recorded at approval time across settings writes and reloads.
   const paths = new Set<string>();

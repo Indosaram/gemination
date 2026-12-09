@@ -81,13 +81,13 @@ Gemination is a local MCP server that exposes this machine — file read/write/e
 | \`write_file\` | create, overwrite, or append files | prefer \`edit_file\` for targeted edits; snapshots are saved for \`undo_file\` |
 | \`edit_file\` | targeted replacements | exact old/new strings |
 | \`undo_file\` | revert \`write_file\`/\`edit_file\`/\`trash_file\`/\`move_file\` | restores pre-mutation snapshot/location or lists receipts |
-| \`trash_file\` | reversible file/empty-dir delete | moves target to managed trash; works with \`--no-shell\` |
+| \`trash_file\` | reversible regular-file delete | moves existing non-symlink file to managed undo trash with snapshot + receipt; works with \`--no-shell\` |
 | \`move_file\` | reversible move/rename | moves paths within writable workspace roots |
 | \`search_files\` | content or name search | ripgrep-backed |
 | \`git_inspect\` | status, diff, log | read-only git (also allowed on \`readonlyRoots\`) |
 | \`run_command\` | one-shot commands | timeout and output caps apply |
 | \`start_process\` / \`poll_process\` / \`stop_process\` / \`list_processes\` | dev servers, watchers, long jobs | poll with backoff, never busy-loop |
-| \`accounts_list\` / \`accounts_create\` / \`accounts_switch\` / \`accounts_remove\` / \`accounts_import_chrome\` | Gemini account profiles | inspect or manage browser profiles |
+| \`accounts_status\` / \`accounts_wait_ready\` | Gemini account profiles & cooldowns | inspect account status/cooldowns or wait until ready |
 | \`work_context\` | persistent task progress state | \`get\` / \`record\` / \`list\` by \`work_key\` |
 
 Every call is appended to \`<config dir>/audit.jsonl\` with secrets masked; that log is the audit trail for anything you claim.

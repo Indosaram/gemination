@@ -27,7 +27,9 @@ import { discoverBrowserProfiles } from "./browser-driver.ts";
 import { closeRotationCore } from "./rotation-client.ts";
 import {
   addApprovedRoot,
+  allApprovedRoots,
   DEFAULT_PORT,
+  defaultWorkspaceCwd,
   expandTilde,
   getConfigPath,
   loadConfig,
@@ -1385,14 +1387,15 @@ async function runDoctor(parsed: ParsedArgs): Promise<void> {
       : "not currently running",
   });
 
-  let rootsOk = true;
-  for (const root of config.roots) {
+  const approvedRoots = allApprovedRoots(config);
+  let rootsOk = approvedRoots.length > 0;
+  for (const root of approvedRoots) {
     if (!existsSync(root)) rootsOk = false;
   }
   checks.push({
     name: "workspace roots",
     ok: rootsOk,
-    detail: config.roots.join(", "),
+    detail: approvedRoots.join(", "),
   });
 
   const portOk = await isPortAvailable(config.port);
@@ -1611,7 +1614,7 @@ async function runStdio(parsed: ParsedArgs): Promise<void> {
   const mcpServer = createGeminationMcpServer({
     config,
     configDir,
-    defaultCwd: config.roots[0] ?? process.cwd(),
+    defaultCwd: defaultWorkspaceCwd(config),
     audit,
     processManager,
   });

@@ -23,7 +23,7 @@ import {
 } from "./accounts.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
 import { ProviderError } from "./provider-release.ts";
-import { addApprovedRoot, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
+import { addApprovedRoot, allApprovedRoots, defaultWorkspaceCwd, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
 import {
   getDashboardCss,
   getDashboardJs,
@@ -91,9 +91,12 @@ const openGeminiSchema = z.union([
 ]);
 
 function isAvailableStudioRoot(root: string, config: GeminationConfig, configDir: string): boolean {
-  if (!config.roots.includes(root)) return false;
+  if (!allApprovedRoots(config).includes(root)) return false;
   try {
-    const safeRoot = resolveSafePath(root, config.roots, root, { configDir });
+    const safeRoot = resolveSafePath(root, config.roots, root, {
+      readonlyRoots: config.readonlyRoots,
+      configDir,
+    });
     return safeRoot === root && Boolean(statSync(safeRoot, { throwIfNoEntry: false })?.isDirectory());
   } catch (err) {
     if (err instanceof SecurityError) return false;
@@ -383,7 +386,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         const mcpServer = createGeminationMcpServer({
           config: options.config,
           configDir: options.configDir,
-          defaultCwd: options.config.roots[0] ?? process.cwd(),
+          defaultCwd: defaultWorkspaceCwd(options.config),
           audit: options.audit,
           processManager: options.processManager,
           authInfo: authResult.authInfo,
@@ -522,7 +525,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         const folderPickerSupported = isNativeFolderPickerAvailable();
         const localClients = detectLocalClients(projectRoot, options.configDir);
         const accounts = await getAccountsSnapshot(options.configDir);
-        const studioRoots = options.config.roots.filter((root) => isAvailableStudioRoot(root, options.config, options.configDir));
+        const studioRoots = allApprovedRoots(options.config).filter((root) => isAvailableStudioRoot(root, options.config, options.configDir));
         let studioState = null;
         let selectedRoot = studioRoots[0];
         try {
@@ -572,6 +575,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           config: {
             port: mcpBoundPort,
             roots: options.config.roots,
+            readonlyRoots: options.config.readonlyRoots ?? [],
             allowWrite: options.config.allowWrite,
             allowShell: options.config.allowShell,
             shieldSecrets: options.config.shieldSecrets,
@@ -587,12 +591,14 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
       }
 
       if (req.method === "GET" && pathname === "/_local/files") {
-        const defaultRoot = options.config.roots[0] ?? process.cwd();
+        const approvedRoots = allApprovedRoots(options.config);
+        const defaultRoot = defaultWorkspaceCwd(options.config);
         const reqRoot = url.searchParams.get("root")?.trim();
-        const baseRoot = reqRoot && options.config.roots.includes(reqRoot) ? reqRoot : defaultRoot;
+        const baseRoot = reqRoot && approvedRoots.includes(reqRoot) ? reqRoot : defaultRoot;
         const targetParam = url.searchParams.get("path")?.trim() || baseRoot;
         try {
           const directory = resolveSafePath(targetParam, options.config.roots, baseRoot, {
+            readonlyRoots: options.config.readonlyRoots,
             configDir: options.configDir,
           });
           const st = statSync(directory);
@@ -644,15 +650,17 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
       }
 
       if (req.method === "GET" && pathname === "/_local/file-content") {
-        const defaultRoot = options.config.roots[0] ?? process.cwd();
+        const approvedRoots = allApprovedRoots(options.config);
+        const defaultRoot = defaultWorkspaceCwd(options.config);
         const reqRoot = url.searchParams.get("root")?.trim();
-        const baseRoot = reqRoot && options.config.roots.includes(reqRoot) ? reqRoot : defaultRoot;
+        const baseRoot = reqRoot && approvedRoots.includes(reqRoot) ? reqRoot : defaultRoot;
         const fileParam = url.searchParams.get("path")?.trim() || "";
         if (!fileParam) {
           return localJson({ error: "path 쿼리 파라미터가 필요합니다." }, 400);
         }
         try {
           const target = resolveSafePath(fileParam, options.config.roots, baseRoot, {
+            readonlyRoots: options.config.readonlyRoots,
             configDir: options.configDir,
           });
           const st = statSync(target);
@@ -680,11 +688,12 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
       }
 
       if (req.method === "GET" && pathname === "/_local/git") {
-        const defaultRoot = options.config.roots[0] ?? process.cwd();
+        const defaultRoot = defaultWorkspaceCwd(options.config);
         const requestedRoot = url.searchParams.get("root");
         const reqRoot = requestedRoot?.trim() ? requestedRoot : defaultRoot;
         try {
           const repoDir = resolveSafePath(reqRoot, options.config.roots, defaultRoot, {
+            readonlyRoots: options.config.readonlyRoots,
             configDir: options.configDir,
           });
           const git = await openWorkspaceGit(repoDir, options, 4_000);
@@ -779,26 +788,50 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             return localJson({ error: "경로를 입력하세요." }, 400);
           }
 
+          if (body.readonly !== undefined && typeof body.readonly !== "boolean") {
+            return localJson({ error: "readonly는 boolean이어야 합니다." }, 400);
+          }
+
           if (action === "add") {
             const resolved = resolve(expandTilde(isAbsolute(rawPath) ? rawPath : rawPath.trim()));
             if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
               return localJson({ error: `존재하는 디렉터리가 아닙니다: ${resolved}` }, 400);
             }
-            options.config.roots = addApprovedRoot(options.config.roots, resolved);
+            if (body.readonly === true) {
+              options.config.readonlyRoots = addApprovedRoot(options.config.readonlyRoots ?? [], resolved);
+              options.config.roots = removeApprovedRoot(options.config.roots, resolved);
+            } else {
+              options.config.roots = addApprovedRoot(options.config.roots, resolved);
+              options.config.readonlyRoots = removeApprovedRoot(options.config.readonlyRoots ?? [], resolved);
+            }
             options.oauth.updateConfig(options.config);
             persistConfig();
-            return localJson({ ok: true, roots: options.config.roots });
+            return localJson({
+              ok: true,
+              roots: options.config.roots,
+              readonlyRoots: options.config.readonlyRoots ?? [],
+            });
           }
 
           if (action === "remove") {
-            const next = removeApprovedRoot(options.config.roots, rawPath);
-            if (next.length === 0) {
+            const nextRoots = body.readonly === true
+              ? options.config.roots
+              : removeApprovedRoot(options.config.roots, rawPath);
+            const nextReadonly = body.readonly === false
+              ? (options.config.readonlyRoots ?? [])
+              : removeApprovedRoot(options.config.readonlyRoots ?? [], rawPath);
+            if (nextRoots.length === 0 && nextReadonly.length === 0) {
               return localJson({ error: "최소 1개 이상의 작업 폴더가 필요합니다." }, 400);
             }
-            options.config.roots = next;
+            options.config.roots = nextRoots;
+            options.config.readonlyRoots = nextReadonly;
             options.oauth.updateConfig(options.config);
             persistConfig();
-            return localJson({ ok: true, roots: options.config.roots });
+            return localJson({
+              ok: true,
+              roots: options.config.roots,
+              readonlyRoots: options.config.readonlyRoots,
+            });
           }
 
           return localJson({ error: "action은 'add' 또는 'remove'여야 합니다." }, 400);
@@ -831,16 +864,29 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
               cancelled: true,
               unsupported: true,
               roots: options.config.roots,
+              readonlyRoots: options.config.readonlyRoots ?? [],
             });
           }
           const picked = await pickFolderDialogAsync();
           if (!picked) {
-            return localJson({ ok: true, cancelled: true, roots: options.config.roots });
+            return localJson({
+              ok: true,
+              cancelled: true,
+              roots: options.config.roots,
+              readonlyRoots: options.config.readonlyRoots ?? [],
+            });
           }
           options.config.roots = addApprovedRoot(options.config.roots, picked);
+          options.config.readonlyRoots = removeApprovedRoot(options.config.readonlyRoots ?? [], picked);
           options.oauth.updateConfig(options.config);
           persistConfig();
-          return localJson({ ok: true, cancelled: false, added: picked, roots: options.config.roots });
+          return localJson({
+            ok: true,
+            cancelled: false,
+            added: picked,
+            roots: options.config.roots,
+            readonlyRoots: options.config.readonlyRoots ?? [],
+          });
         }
 
         if (pathname === "/_local/browser/open-gemini") {
@@ -950,17 +996,18 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           } catch {
             return localJson({ error: "JSON 본문 형식이 올바르지 않습니다." }, 400);
           }
+          const defaultRoot = defaultWorkspaceCwd(options.config);
           const requestedRoot =
             typeof body.root === "string" && body.root.trim()
               ? body.root
-              : (options.config.roots[0] ?? process.cwd());
+              : defaultRoot;
           let safeRoot: string;
           try {
             safeRoot = resolveSafePath(
               requestedRoot,
               options.config.roots,
-              options.config.roots[0] ?? process.cwd(),
-              { configDir: options.configDir },
+              defaultRoot,
+              { readonlyRoots: options.config.readonlyRoots, configDir: options.configDir },
             );
           } catch (err) {
             if (err instanceof SecurityError) {

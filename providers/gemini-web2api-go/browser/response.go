@@ -18,14 +18,16 @@ type completionMessage struct {
 	ToolCalls []app.ToolCall
 }
 
-func writeCompletion(w http.ResponseWriter, stream, includeUsage bool, model string, message completionMessage, usage map[string]int) {
+func writeCompletion(w http.ResponseWriter, sse sseStreamWriter, stream, includeUsage bool, model string, message completionMessage, usage map[string]int) {
 	id, created := app.NewCompletionID(), time.Now().Unix()
 	finishReason := "stop"
 	if len(message.ToolCalls) > 0 {
 		finishReason = "tool_calls"
 	}
 	if stream {
-		sse := app.NewSSEWriter(w, id, created, model)
+		if sse == nil {
+			sse = app.NewSSEWriter(w, id, created, model)
+		}
 		sse.SendContent(message.Content)
 		if len(message.ToolCalls) > 0 {
 			sse.SendToolCalls(message.ToolCalls)
