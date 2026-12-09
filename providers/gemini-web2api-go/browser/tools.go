@@ -42,6 +42,7 @@ type toolPolicy struct {
 	choice      any
 	// allowed maps each callable tool name to its parameters schema.
 	allowed       map[string]json.RawMessage
+	strict        map[string]bool
 	nonce         string
 	requireCall   bool
 	allowParallel bool
@@ -55,12 +56,18 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 	policy := toolPolicy{
 		definitions:   make([]map[string]any, 0, len(tools)),
 		allowed:       make(map[string]json.RawMessage, len(tools)),
+		strict:        make(map[string]bool, len(tools)),
 		allowParallel: request.ParallelToolCalls == nil || *request.ParallelToolCalls,
 	}
 	for _, tool := range tools {
 		fn := tool.Function
-		if tool.Type != "function" || !toolNamePattern.MatchString(fn.Name) || !validToolSchema(fn.Parameters) {
+		if tool.Type != "function" || !toolNamePattern.MatchString(fn.Name) {
 			return toolPolicy{}, invalidRequest("Tools need a function name and bounded JSON object parameters.")
+		}
+		if present(fn.Parameters) || fn.Strict {
+			if problem := validateSchemaContract(fn.Parameters, fn.Strict); problem != "" {
+				return toolPolicy{}, invalidRequest(fmt.Sprintf("Tool %q parameters: %s.", fn.Name, problem))
+			}
 		}
 		if _, duplicate := policy.allowed[fn.Name]; duplicate {
 			return toolPolicy{}, invalidRequest("Tool names must be unique.")
@@ -70,10 +77,11 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 			params = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
 		policy.allowed[fn.Name] = fn.Parameters
+		policy.strict[fn.Name] = fn.Strict
 		policy.definitions = append(policy.definitions, map[string]any{
 			"type": "function",
 			"function": map[string]any{
-				"name": fn.Name, "description": fn.Description, "parameters": params,
+				"name": fn.Name, "description": fn.Description, "parameters": params, "strict": fn.Strict,
 			},
 		})
 	}
@@ -152,26 +160,47 @@ type parsedToolReply struct {
 	text             string
 	calls            []app.ToolCall
 	hasRejectionNote bool
+	// Normalized arguments or omitted calls require replaying the public
+	// transcript instead of continuing the different native browser transcript.
+	transcriptChanged bool
 }
 
 // parseReply returns the reply text and the calls that may run. Calls that
 // name another tool or break its parameters schema are replaced by a note in
-// the text, so the client and the next turn see why nothing ran.
+// the text, so the client and the next turn see why nothing ran. If an allowed
+// function declares strict:true, the whole batch is rejected on any invalid call.
 func (policy toolPolicy) parseReply(text string) (parsedToolReply, bool) {
 	if len(policy.allowed) == 0 {
 		return parsedToolReply{text: text}, true
 	}
-	clean, calls := app.ParseToolCalls(text, policy.nonce)
+	clean, calls, rejectedEnvelope := app.ParseToolCallsWithRejections(text, policy.nonce)
+	strictBatch := false
+	for name := range policy.allowed {
+		strictBatch = strictBatch || policy.strict[name]
+	}
+	// A malformed current-turn envelope remains in the parser's text. Never
+	// dispatch its valid siblings in strict mode; ordinary quoted historical
+	// examples have no current nonce and remain inert text.
+	if strictBatch && (rejectedEnvelope || policy.nonce != "" && strings.Contains(clean, policy.nonce)) {
+		return parsedToolReply{}, false
+	}
 	permitted := calls[:0]
 	var notes []string
+	transcriptChanged := false
 	for _, call := range calls {
 		problem := "it is not an allowed tool"
 		if schema, ok := policy.allowed[call.Function.Name]; ok {
-			call.Function.Arguments = normalizeArguments(schema, call.Function.Arguments)
+			if !policy.strict[call.Function.Name] {
+				original := call.Function.Arguments
+				call.Function.Arguments = normalizeArguments(schema, call.Function.Arguments)
+				transcriptChanged = transcriptChanged || original != call.Function.Arguments
+			}
 			problem = checkArguments(schema, call.Function.Arguments)
 		}
 		if problem == "" {
 			permitted = append(permitted, call)
+		} else if strictBatch {
+			return parsedToolReply{}, false
 		} else if toolNamePattern.MatchString(call.Function.Name) {
 			notes = append(notes, fmt.Sprintf("[Gemination did not run tool call %q: %s]", call.Function.Name, problem))
 		} else {
@@ -182,10 +211,14 @@ func (policy toolPolicy) parseReply(text string) (parsedToolReply, bool) {
 		clean = strings.TrimSpace(clean + "\n\n" + strings.Join(notes, "\n"))
 	}
 	if len(permitted) > 1 && !policy.allowParallel {
+		if strictBatch {
+			return parsedToolReply{}, false
+		}
 		permitted = permitted[:1]
+		transcriptChanged = true
 	}
 	if len(permitted) == 0 && (policy.requireCall || clean == "") {
 		return parsedToolReply{}, false
 	}
-	return parsedToolReply{text: clean, calls: permitted, hasRejectionNote: len(notes) > 0}, true
+	return parsedToolReply{text: clean, calls: permitted, hasRejectionNote: len(notes) > 0, transcriptChanged: transcriptChanged}, true
 }

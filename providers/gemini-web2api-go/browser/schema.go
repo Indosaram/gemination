@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +18,8 @@ import (
 
 // normalizeArguments strips explicit null fields for declared optional
 // properties whose schema forbids null while preserving required nulls,
-// undeclared keys, and exact numeric literals.
+// undeclared keys, and exact numeric literals. Only non-strict tools use this
+// compatibility normalization; the resulting object must satisfy the schema.
 func normalizeArguments(schema json.RawMessage, arguments string) string {
 	if !present(schema) {
 		return arguments
@@ -44,12 +46,22 @@ func normalizeArguments(schema json.RawMessage, arguments string) string {
 		}
 	}
 	dropped := false
+	e := schemaEvaluation{root: rules, remaining: maxValidationSteps, patternWork: maxPatternWork, patterns: make(map[string]*regexp.Regexp)}
 	for key, raw := range fields {
 		if required[key] || !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			continue
 		}
 		propRules, declared := props[key]
-		if declared && checkValue(propRules, nil, "arguments."+key) != "" {
+		if !declared {
+			continue
+		}
+		problem := e.check(propRules, nil, "arguments."+key, 0)
+		// Local references retain the full schema as their root. An evaluation
+		// failure cannot prove that null is forbidden and must not drop a field.
+		if e.failure != "" {
+			return arguments
+		}
+		if problem != "" {
 			delete(fields, key)
 			dropped = true
 		}
@@ -65,22 +77,26 @@ func normalizeArguments(schema json.RawMessage, arguments string) string {
 	if json.Compact(&compact, encoded) != nil {
 		return arguments
 	}
+	// Requirements inherited through combinators or references may make a
+	// directly declared property mandatory even when root.required omits it.
+	if checkArguments(schema, compact.String()) != "" {
+		return arguments
+	}
 	return compact.String()
 }
 
-// checkArguments reports why arguments break a tool's parameters schema, or
-// "" when they fit. It applies the keywords tool schemas rely on: type, enum,
-// const, properties, required, additionalProperties, items, minimum, maximum,
-// exclusiveMinimum, exclusiveMaximum, minLength, maxLength, minItems, and
-// maxItems. Other keywords are left to the client that receives the call.
-// Numbers are compared without rounding them first.
+// checkArguments enforces the schema subset checked before browser submission.
+// Numbers retain their original precision throughout validation.
 func checkArguments(schema json.RawMessage, arguments string) string {
+	var rules, value any
+	if decodeExact([]byte(arguments), &value) != nil {
+		return "its arguments are not valid JSON"
+	}
 	if !present(schema) {
 		return ""
 	}
-	var rules, value any
-	if decodeExact(schema, &rules) != nil || decodeExact([]byte(arguments), &value) != nil {
-		return "its arguments are not valid JSON"
+	if decodeExact(schema, &rules) != nil {
+		return "its parameters schema is not valid JSON"
 	}
 	return checkValue(rules, value, "arguments")
 }
@@ -88,6 +104,9 @@ func checkArguments(schema json.RawMessage, arguments string) string {
 // decodeExact decodes data as exactly one JSON value. Text or a second value
 // after it is an error, as in strictJSON.
 func decodeExact(data []byte, target any) error {
+	if err := validateJSONEncoding(data); err != nil {
+		return err
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	if err := decoder.Decode(target); err != nil {
@@ -100,6 +119,38 @@ func decodeExact(data []byte, target any) error {
 }
 
 func checkValue(rules, value any, path string) string {
+	e := schemaEvaluation{root: rules, remaining: maxValidationSteps, patternWork: maxPatternWork, patterns: make(map[string]*regexp.Regexp)}
+	problem := e.check(rules, value, path, 0)
+	// An evaluation failure must never become a successful `not` or a losing
+	// anyOf branch that another branch hides.
+	if e.failure != "" {
+		return path + " " + e.failure
+	}
+	return problem
+}
+
+type schemaEvaluation struct {
+	root                   any
+	remaining, patternWork int
+	patterns               map[string]*regexp.Regexp
+	failure                string
+}
+
+func (e *schemaEvaluation) step(depth int) bool {
+	e.remaining--
+	if depth > maxValidationDepth || e.remaining < 0 {
+		e.failure = "exceeds the schema validation complexity limit"
+	}
+	return e.failure == ""
+}
+
+func (e *schemaEvaluation) check(rules, value any, path string, depth int) string {
+	if !e.step(depth) {
+		return path + " " + e.failure
+	}
+	if !e.supportedNumbers(value) {
+		return path + " " + e.failure
+	}
 	schema, ok := rules.(map[string]any)
 	if !ok {
 		if rules == false {
@@ -107,36 +158,161 @@ func checkValue(rules, value any, path string) string {
 		}
 		return ""
 	}
+	if ref, ok := schema["$ref"].(string); ok {
+		target, _, problem := localSchemaReference(e.root, ref)
+		if problem != "" {
+			e.failure = "has an invalid schema reference"
+			return path + " " + e.failure
+		}
+		if problem := e.check(target, value, path, depth+1); problem != "" {
+			return problem
+		}
+	}
+	for _, keyword := range []string{"allOf", "anyOf", "oneOf"} {
+		branches, ok := schema[keyword].([]any)
+		if !ok {
+			continue
+		}
+		matches := 0
+		for _, branch := range branches {
+			problem := e.check(branch, value, path, depth+1)
+			if e.failure != "" {
+				return path + " " + e.failure
+			}
+			if problem == "" {
+				matches++
+			}
+			if keyword == "allOf" && problem != "" {
+				return problem
+			}
+			if keyword == "anyOf" && matches > 0 || keyword == "oneOf" && matches > 1 {
+				break
+			}
+		}
+		if keyword == "anyOf" && matches == 0 {
+			return path + " must match at least one anyOf branch"
+		}
+		if keyword == "oneOf" && matches != 1 {
+			return path + " must match exactly one oneOf branch"
+		}
+	}
+	if excluded, exists := schema["not"]; exists && e.check(excluded, value, path, depth+1) == "" {
+		return path + " must not match the excluded schema"
+	}
+	if e.failure != "" {
+		return path + " " + e.failure
+	}
 	if types, ok := schemaTypes(schema["type"]); ok &&
 		!slices.ContainsFunc(types, func(name string) bool { return hasType(value, name) }) {
 		return fmt.Sprintf("%s must be %s", path, strings.Join(types, " or "))
 	}
 	if options, ok := schema["enum"].([]any); ok &&
-		!slices.ContainsFunc(options, func(option any) bool { return sameJSON(option, value) }) {
+		!slices.ContainsFunc(options, func(option any) bool { return e.equal(option, value, depth+1) }) {
 		return path + " is not one of the allowed values"
 	}
-	if expected, ok := schema["const"]; ok && !sameJSON(expected, value) {
+	if expected, ok := schema["const"]; ok && !e.equal(expected, value, depth+1) {
 		return path + " is not the allowed value"
 	}
 	switch value := value.(type) {
 	case map[string]any:
-		return checkObject(schema, value, path)
+		return e.checkObject(schema, value, path, depth)
 	case []any:
 		if problem := checkCount(schema, "Items", len(value), path, "have %s %s items"); problem != "" {
 			return problem
 		}
 		for index, item := range value {
-			if problem := checkValue(schema["items"], item, fmt.Sprintf("%s[%d]", path, index)); problem != "" {
+			if problem := e.check(schema["items"], item, fmt.Sprintf("%s[%d]", path, index), depth+1); problem != "" {
 				return problem
+			}
+			if schema["uniqueItems"] == true {
+				for _, earlier := range value[:index] {
+					if e.equal(earlier, item, depth+1) {
+						return path + " must contain unique items"
+					}
+					if e.failure != "" {
+						return path + " " + e.failure
+					}
+				}
 			}
 		}
 	case string:
 		// JSON Schema counts a string's length in characters, not bytes.
-		return checkCount(schema, "Length", utf8.RuneCountInString(value), path, "be %s %s characters long")
+		if problem := checkCount(schema, "Length", utf8.RuneCountInString(value), path, "be %s %s characters long"); problem != "" {
+			return problem
+		}
+		if pattern, ok := schema["pattern"].(string); ok {
+			weight := max(1, len(pattern))
+			if len(value) > e.patternWork/weight {
+				e.failure = "exceeds the pattern validation work limit"
+				return path + " " + e.failure
+			}
+			e.patternWork -= len(value) * weight
+			re := e.patterns[pattern]
+			if re == nil {
+				var err error
+				re, err = regexp.Compile(pattern)
+				if err != nil {
+					e.failure = "has an unsupported pattern"
+					return path + " " + e.failure
+				}
+				e.patterns[pattern] = re
+			}
+			if !re.MatchString(value) {
+				return path + " does not match its pattern"
+			}
+		}
 	case json.Number:
 		return checkBounds(schema, value, path)
 	}
 	return ""
+}
+
+func (e *schemaEvaluation) equal(left, right any, depth int) bool {
+	if !e.step(depth) {
+		return false
+	}
+	if !e.supportedNumbers(left, right) {
+		return false
+	}
+	switch left := left.(type) {
+	case map[string]any:
+		right, ok := right.(map[string]any)
+		if !ok || len(left) != len(right) {
+			return false
+		}
+		for key, value := range left {
+			other, found := right[key]
+			if !found || !e.equal(value, other, depth+1) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		right, ok := right.([]any)
+		if !ok || len(left) != len(right) {
+			return false
+		}
+		for i, value := range left {
+			if !e.equal(value, right[i], depth+1) {
+				return false
+			}
+		}
+		return true
+	default:
+		return sameJSON(left, right)
+	}
+}
+
+func (e *schemaEvaluation) supportedNumbers(values ...any) bool {
+	for _, value := range values {
+		if number, ok := value.(json.Number); ok {
+			if _, _, _, valid := decimalParts(number); !valid {
+				e.failure = "contains a number outside the supported exponent range"
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // checkBounds applies minimum and maximum, and exclusiveMinimum and
@@ -188,7 +364,10 @@ func checkCount(schema map[string]any, keyword string, count int, path, phrase s
 	return ""
 }
 
-func checkObject(schema, value map[string]any, path string) string {
+func (e *schemaEvaluation) checkObject(schema, value map[string]any, path string, depth int) string {
+	if problem := checkCount(schema, "Properties", len(value), path, "have %s %s properties"); problem != "" {
+		return problem
+	}
 	required, _ := schema["required"].([]any)
 	for _, name := range required {
 		if name, ok := name.(string); ok {
@@ -206,7 +385,7 @@ func checkObject(schema, value map[string]any, path string) string {
 				return fmt.Sprintf("%s has unexpected property %q", path, key)
 			}
 		}
-		if problem := checkValue(rules, value[key], path+"."+key); problem != "" {
+		if problem := e.check(rules, value[key], path+"."+key, depth+1); problem != "" {
 			return problem
 		}
 	}
@@ -254,8 +433,9 @@ func hasType(value any, name string) bool {
 		number, ok := value.(json.Number)
 		return ok && isInteger(number)
 	}
-	// Unknown type names are not checked.
-	return true
+	// The request preflight rejects unknown type names; fail closed if called
+	// directly with a schema that did not go through that preflight.
+	return false
 }
 
 // isInteger accepts 3, 3.0 and 3e2 without rounding long digit strings.

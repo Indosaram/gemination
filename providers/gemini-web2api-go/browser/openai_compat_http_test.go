@@ -18,7 +18,7 @@ func TestOpenAISDKReplayFieldsAndValidation(t *testing.T) {
 			"type": "function",
 			"function": map[string]any{
 				"name": "read", "strict": true,
-				"parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
+				"parameters": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
 			},
 		}},
 		"messages": []any{
@@ -108,7 +108,9 @@ func TestModelGetEndpointKoreanFallbackAndDiskReload(t *testing.T) {
 
 	for _, id := range []string{"gemini-web", "gemini-web-mode-a1b2c3", "gemini-web-pro"} {
 		resp, body = g.request(t, httpRequest{method: http.MethodGet, path: "/v1/models/" + id, key: testAPIKey})
-		var meta struct{ ID string `json:"id"` }
+		var meta struct {
+			ID string `json:"id"`
+		}
 		if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &meta) != nil || meta.ID != id {
 			t.Fatalf("GET /v1/models/%s = %d %s", id, resp.StatusCode, body)
 		}

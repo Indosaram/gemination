@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { z } from "zod";
+import { browserTransportSource } from "./omp-transport";
 
 const MODELS_FILENAMES = ["models.yml", "models.yaml", "models.json"] as const;
 const EXTENSION_FILENAME = "gemination-provider.js";
@@ -158,13 +159,16 @@ class DiscoveryError extends Error {
   name = "GeminationDiscoveryError";
 }
 
-export default function (pi) {
+export default async function (pi) {
   // OMP otherwise resolves an unset environment variable name as a literal key.
-  if (!process.env[keyEnv]?.trim()) return;
+  const key = process.env[keyEnv]?.trim();
+  if (!key) return;
+  const stream = await discoverBrowserStream(key);
   pi.registerProvider("gemination", {
     baseUrl,
     api: ${JSON.stringify(PROVIDER.api)},
     apiKey: keyEnv,
+    ...(stream ? { stream } : {}),
     async fetchDynamicModels(apiKey) {
       const key = apiKey?.trim();
       if (!key) throw new DiscoveryError("Gemination provider API key is unavailable");
@@ -199,6 +203,8 @@ export default function (pi) {
 function isTokenLimit(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
+
+${browserTransportSource}
 `;
 }
 

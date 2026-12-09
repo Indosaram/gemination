@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/remorser58/gemination/providers/gemini-web2api-go/browser/internal/app"
@@ -73,9 +74,20 @@ func (cache *continuationCache) remember(entry continuationReceipt, ttl time.Dur
 // Bind persistent conversation settings (model, tools, user) while ignoring
 // per-request sampling/storage/token-limit hints that commonly vary between SDK calls.
 func continuationScope(body []byte) (continuationKey, bool) {
-	fields, ok := receiptObject(body, true)
+	rawFields, ok := receiptObject(body, false)
 	if !ok {
 		return continuationKey{}, false
+	}
+	// The request struct accepts case-insensitive top-level field names. Nested
+	// keys belong to tool schemas and other JSON values, where case is semantic.
+	// Folding those keys could bind a changed tool schema to an earlier chat.
+	fields := make(map[string]any, len(rawFields))
+	for key, value := range rawFields {
+		key = strings.ToLower(key)
+		if _, duplicate := fields[key]; duplicate {
+			return continuationKey{}, false
+		}
+		fields[key] = value
 	}
 	for _, key := range []string{
 		"messages", "stream", "stream_options",

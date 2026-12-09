@@ -42,7 +42,9 @@ type driverOutcome struct {
 }
 
 func validateResponseFormat(rf *responseFormat) *apiError {
-	if rf == nil { return nil }
+	if rf == nil {
+		return nil
+	}
 	switch rf.Type {
 	case "text", "json_object":
 		if rf.JSONSchema != nil {
@@ -56,6 +58,9 @@ func validateResponseFormat(rf *responseFormat) *apiError {
 		if !present(rf.JSONSchema.Schema) || !jsonObject(rf.JSONSchema.Schema) || !validToolSchema(rf.JSONSchema.Schema) {
 			return invalidRequest("response_format.json_schema.schema must be a valid JSON object schema.")
 		}
+		if problem := validateSchemaContract(rf.JSONSchema.Schema, rf.JSONSchema.Strict != nil && *rf.JSONSchema.Strict); problem != "" {
+			return invalidRequest("response_format.json_schema.schema: " + problem)
+		}
 		return nil
 	default:
 		return invalidRequest("Only text, json_object, and json_schema response_format values are supported.")
@@ -63,12 +68,16 @@ func validateResponseFormat(rf *responseFormat) *apiError {
 }
 
 func appendResponseFormatPrompt(prompt string, rf *responseFormat) string {
-	if rf == nil || rf.Type == "" || rf.Type == "text" { return prompt }
+	if rf == nil || rf.Type == "" || rf.Type == "text" {
+		return prompt
+	}
 	switch rf.Type {
 	case "json_object":
 		return prompt + "\n\n[Output constraint]: Reply ONLY with a single valid JSON object matching the user's request. Do not include markdown fences or commentary outside the JSON object."
 	case "json_schema":
-		if rf.JSONSchema == nil { return prompt }
+		if rf.JSONSchema == nil {
+			return prompt
+		}
 		var compact bytes.Buffer
 		schemaText := strings.TrimSpace(string(rf.JSONSchema.Schema))
 		if json.Compact(&compact, rf.JSONSchema.Schema) == nil {
@@ -88,7 +97,9 @@ func appendResponseFormatPrompt(prompt string, rf *responseFormat) string {
 }
 
 func validateStructuredReply(text string, rf *responseFormat) (string, *apiError) {
-	if rf == nil || rf.Type == "" || rf.Type == "text" { return text, nil }
+	if rf == nil || rf.Type == "" || rf.Type == "text" {
+		return text, nil
+	}
 	candidate := unwrapJSONReply(text)
 	var doc any
 	if err := decodeExact([]byte(candidate), &doc); err != nil {
@@ -115,14 +126,24 @@ func validateStructuredReply(text string, rf *responseFormat) (string, *apiError
 func unwrapJSONReply(text string) string {
 	trimmed := strings.TrimSpace(text)
 	var probe any
-	if decodeExact([]byte(trimmed), &probe) == nil { return trimmed }
-	if !strings.HasPrefix(trimmed, "```") || !strings.HasSuffix(trimmed, "```") { return trimmed }
+	if decodeExact([]byte(trimmed), &probe) == nil {
+		return trimmed
+	}
+	if !strings.HasPrefix(trimmed, "```") || !strings.HasSuffix(trimmed, "```") {
+		return trimmed
+	}
 	nl := strings.IndexByte(trimmed, '\n')
-	if nl < 0 || nl >= len(trimmed)-3 { return trimmed }
+	if nl < 0 || nl >= len(trimmed)-3 {
+		return trimmed
+	}
 	tag := strings.TrimSpace(trimmed[3:nl])
-	if tag != "" && !strings.EqualFold(tag, "json") && !strings.EqualFold(tag, "application/json") { return trimmed }
+	if tag != "" && !strings.EqualFold(tag, "json") && !strings.EqualFold(tag, "application/json") {
+		return trimmed
+	}
 	inner := strings.TrimSpace(trimmed[nl+1 : len(trimmed)-3])
-	if inner != "" && decodeExact([]byte(inner), &probe) == nil { return inner }
+	if inner != "" && decodeExact([]byte(inner), &probe) == nil {
+		return inner
+	}
 	return trimmed
 }
 
@@ -133,7 +154,9 @@ func browserJSONError(message string) *apiError {
 func sseStarted(sse sseStreamWriter) bool { return sse != nil && sse.Started() }
 
 func setGatewayResponseHeaders(w http.ResponseWriter, sse sseStreamWriter, continuationHit bool, compactedTurns int) {
-	if sseStarted(sse) { return }
+	if sseStarted(sse) {
+		return
+	}
 	if continuationHit {
 		w.Header().Set("X-Gemination-Continuation", "hit")
 	} else {
@@ -149,7 +172,9 @@ func failTurnResponse(w http.ResponseWriter, sse sseStreamWriter, noRetry bool, 
 		sse.Fail(errors.New(problem.message))
 		return
 	}
-	if noRetry { refuseRetry(w, 0) }
+	if noRetry {
+		refuseRetry(w, 0)
+	}
 	writeAPIError(w, problem)
 }
 
@@ -162,7 +187,7 @@ func (g *gateway) runDriverWithKeepalive(
 		reply, err := g.driver.run(ctx, input, lease)
 		done <- driverOutcome{reply: reply, err: err}
 	}()
-	if !stream || g.streamKeepalive <= 0 {
+	if !stream || g.streamKeepalive <= 0 || isJournalResponse(w) {
 		out := <-done
 		return out.reply, nil, out.err
 	}

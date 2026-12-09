@@ -1,0 +1,29 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const fixture = fileURLToPath(new URL("./fixtures/omp-transport-fixture.js", import.meta.url));
+
+test.each([
+  "stock", "stock-capabilities", "capability-error", "bad-contract", "missing-limit", "unset",
+  "recover", "fresh", "concurrent", "caller-key", "model-key", "conflict",
+  "validation", "auth", "busy", "cooldown", "quota", "unknown", "commit", "network", "cancel", "empty",
+])("generated OMP extension transport: %s", (scenario) => {
+  const root = mkdtempSync(join(tmpdir(), "gemination-omp-transport-"));
+  try {
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", fixture, scenario], {
+      cwd: root,
+      env: {
+        HOME: root, USERPROFILE: root, PI_CODING_AGENT_DIR: root, PI_CONFIG_DIR: "fixture-config",
+        GEMINATION_PROVIDER_API_KEY: "fixture-provider-key",
+      },
+      stdout: "pipe", stderr: "pipe", timeout: 5_000,
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({ scenario, ok: true });
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});

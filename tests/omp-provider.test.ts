@@ -191,7 +191,7 @@ describe("OMP provider registration", () => {
         // Load the extension just installed in the isolated agent directory.
         const { default: activate } = await import(pathToFileURL(path).href);
         let listing;
-        activate({ registerProvider(provider, config) {
+        await activate({ registerProvider(provider, config) {
           listing = config.fetchDynamicModels(process.env[config.apiKey] || config.apiKey).then(catalog => ({
             provider, api: config.api, models: catalog.map(({ id, contextWindow, maxTokens }) => ({ id, contextWindow, maxTokens })),
           }));
