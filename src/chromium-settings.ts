@@ -248,7 +248,7 @@ $native = $builder.CreateType()
 function Read-Entry($path) {
   # READ_CONTROL and FILE_READ_ATTRIBUTES, sharing read, write and delete;
   # OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS (a folder) and FILE_FLAG_OPEN_REPARSE_POINT.
-  $file = $native::CreateFileW($path, 0x20080, 7, [IntPtr]::Zero, 3, 0x2200000, [IntPtr]::Zero)
+  $file = $native::CreateFileW($path, 0x20080, 7, [IntPtr]::Zero, 3, 0x2000000, [IntPtr]::Zero)
   if ($file.IsInvalid) {
     # An entry that is there but cannot be opened ends the check.
     if ([System.IO.Directory]::Exists($path) -or [System.IO.File]::Exists($path)) { throw "cannot open $path" }
