@@ -171,3 +171,45 @@ func TestStreamKeepaliveEnvAndSSEPings(t *testing.T) {
 		})
 	}
 }
+
+// A structured reply must be exactly one JSON value. Text, a second value or a
+// comment after it fails the request instead of reaching the client as content
+// that does not parse.
+func TestStructuredReplyRejectsContentAfterTheJSON(t *testing.T) {
+	objRF := map[string]any{"type": "json_object"}
+	schemaRF := map[string]any{"type": "json_schema", "json_schema": map[string]any{
+		"name": "status_report",
+		"schema": map[string]any{
+			"type": "object", "required": []string{"ok"},
+			"properties": map[string]any{"ok": map[string]any{"type": "boolean"}},
+		},
+	}}
+	for _, tc := range []struct {
+		name, reply string
+		rf          map[string]any
+	}{
+		{"text after the object", "{\"ok\":true}\nHope this helps!", objRF},
+		{"a second JSON value", `{"ok":true}{"ok":false}`, objRF},
+		{"a comment after the JSON in a fenced block", "```json\n{\"ok\":true}\n// note\n```", objRF},
+		{"text after a schema-valid object", `{"ok":true} Let me know if you need more.`, schemaRF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := startTestGateway(t, driverPlan{Reply: tc.reply})
+			resp, body := g.sendChat(t, map[string]any{
+				"model": "gemini-web", "messages": []any{map[string]any{"role": "user", "content": "Return JSON"}},
+				"response_format": tc.rf,
+			})
+			assertAPIError(t, resp, body, http.StatusBadGateway, "invalid_browser_json_reply")
+		})
+	}
+}
+
+// Keepalive sends the 200 status early, so an error after the first ping loses
+// its status and no-retry headers. It stays off unless the operator sets it.
+func TestStreamKeepaliveIsOffByDefault(t *testing.T) {
+	_ = startTestGateway(t, driverPlan{})
+	t.Setenv(streamKeepaliveEnv, "")
+	if cfg, err := gatewaySettingsFromEnv(); err != nil || cfg.streamKeepalive != 0 {
+		t.Fatalf("default keepalive = %v err=%v, want off", cfg.streamKeepalive, err)
+	}
+}

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { canonicalizePath } from "../src/canonical-path.ts";
-import { defaultConfig, defaultWorkspaceCwd } from "../src/config.ts";
+import { defaultConfig, defaultWorkspaceCwd, loadConfig } from "../src/config.ts";
 import { startGeminationHttpServer } from "../src/http-server.ts";
 import { OAuthServer } from "../src/oauth.ts";
 import { renderOmpSkillMarkdown } from "../src/omp-integration.ts";
@@ -131,6 +131,33 @@ describe("readonlyRoots parity across MCP defaultCwd, Studio endpoints, and OMP 
       expect(await (await postLocal("roots", { action: "remove", path: extraRoot, readonly: true })).json())
         .toMatchObject({ ok: true, roots: [], readonlyRoots: [roRoot] });
       expect((await postLocal("roots", { action: "remove", path: roRoot, readonly: true })).status).toBe(400);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  // `config add-readonly-root` keeps a writable root in `roots`, so a folder can sit in both lists.
+  // Studio lists it once, with the read-only badge, and removing it must leave it in neither list.
+  test.each([true, false])("Studio remove with readonly %p drops a root listed as both writable and read-only", async (readonly) => {
+    const both = canonicalizePath(makeTempDir("gemination-studio-both-"));
+    const other = canonicalizePath(makeTempDir("gemination-studio-other-"));
+    const configDir = makeTempDir("gemination-studio-both-cfg-");
+    const config: GeminationConfig = { ...defaultConfig(), port: 0, roots: [both, other], readonlyRoots: [both] };
+    const server = startGeminationHttpServer({
+      config, configDir, oauth: new OAuthServer(configDir, config), audit: new AuditLogger(configDir), processManager: new ProcessManager(),
+    });
+    try {
+      const html = await (await fetch(server.studioBaseUrl)).text();
+      const token = /<meta name="gemination-csrf" content="([a-f0-9]+)">/.exec(html)?.[1];
+      if (!token) throw new Error("missing CSRF token");
+      const response = await fetch(`${server.studioBaseUrl}/_local/roots`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemination-Local-Token": token },
+        body: JSON.stringify({ action: "remove", path: both, readonly }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, roots: [other], readonlyRoots: [] });
+      expect(loadConfig(configDir)).toMatchObject({ roots: [other], readonlyRoots: [] });
     } finally {
       await server.stop();
     }

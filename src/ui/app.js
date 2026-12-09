@@ -156,6 +156,13 @@
     }
   }
 
+  // Every approved folder, writable ones first. Read-only folders can be browsed too.
+  function approvedRoots(config) {
+    const writable = Array.isArray(config.roots) ? config.roots : [];
+    const readonly = Array.isArray(config.readonlyRoots) ? config.readonlyRoots : [];
+    return Array.from(new Set([...writable, ...readonly]));
+  }
+
   function switchView(viewName) {
     if (!VIEW_TITLES[viewName]) return;
     currentView = viewName;
@@ -175,9 +182,10 @@
 
     closeMobileDrawer(false);
 
-    if (viewName === "files" && state && state.config.roots.length > 0) {
-      if (!explorerRoot || !state.config.roots.includes(explorerRoot)) {
-        explorerRoot = state.config.roots[0];
+    const browsable = state ? approvedRoots(state.config) : [];
+    if (viewName === "files" && browsable.length > 0) {
+      if (!explorerRoot || !browsable.includes(explorerRoot)) {
+        explorerRoot = browsable[0];
         explorerPath = explorerRoot;
         explorerParent = null;
       }
@@ -370,9 +378,13 @@
     setChecklistStatus("Root", ...(roots.length
       ? ["허용됨", formatRootOptionLabel(composerRootSelect.value), "is-ok"]
       : ["폴더 필요", "Gemini가 접근할 작업 폴더를 추가하세요.", "is-warn"]));
-    setChecklistStatus("Write", ...(data.config.allowWrite
-      ? ["허용됨", "지정한 작업 폴더의 파일을 쓰고 수정할 수 있습니다.", "is-ok"]
-      : ["읽기 전용", "파일 쓰기나 수정이 필요한 경우에만 권한을 켜세요."]));
+    // A folder in readonlyRoots stays read-only even when it is also listed as writable.
+    const selectedReadonly = Array.isArray(data.config.readonlyRoots) && data.config.readonlyRoots.includes(composerRootSelect.value);
+    setChecklistStatus("Write", ...(!data.config.allowWrite
+      ? ["읽기 전용", "파일 쓰기나 수정이 필요한 경우에만 권한을 켜세요."]
+      : selectedReadonly
+        ? ["읽기 전용 폴더", "선택한 작업 폴더는 읽기만 할 수 있습니다. 파일을 쓰려면 쓰기 가능한 폴더를 고르세요."]
+        : ["허용됨", "지정한 작업 폴더의 파일을 쓰고 수정할 수 있습니다.", "is-ok"]));
     if (!prefs) setChecklistStatus("Chat", "확인 불가", "Studio 설정을 읽지 못했습니다.", "is-warn");
     else if (chatUrl) setChecklistStatus("Chat", "저장됨", `${profile} 프로필에서 이 채팅을 다시 열 수 있습니다.`, "is-ok");
     else setChecklistStatus("Chat", "선택 사항", "이어갈 채팅이 있으면 Gemini 주소를 저장하세요.");
@@ -538,10 +550,9 @@
   function renderStatus(data) {
     consecutiveFailures = 0;
     state = data;
-    const writableRoots = Array.isArray(data.config.roots) ? data.config.roots : [];
     const readonlyRoots = Array.isArray(data.config.readonlyRoots) ? data.config.readonlyRoots : [];
     const readonlySet = new Set(readonlyRoots);
-    const roots = Array.from(new Set([...writableRoots, ...readonlyRoots]));
+    const roots = approvedRoots(data.config);
     const primaryRoot = roots[0] || "-";
     document.getElementById("topbarRoot").textContent = primaryRoot;
 
@@ -631,7 +642,7 @@
         rmBtn.disabled = roots.length <= 1;
         rmBtn.onclick = async () => {
           try {
-            await apiPost("/_local/roots", { action: "remove", path: root, readonly: isReadonly });
+            await apiPost("/_local/roots", { action: "remove", path: root });
             showToast("작업 폴더를 제거했습니다.");
             await refresh();
           } catch (err) {
