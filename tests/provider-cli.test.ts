@@ -627,6 +627,93 @@ test.if(process.platform === "win32")("a new Windows profile is refused when not
   expect({ refusal, marked: existsSync(join(root, "moved", profileMarker)) }).toEqual({ refusal: expect.stringContaining("Could not verify the owner"), marked: true });
 });
 
+// Runs the Windows profile check as Gemination starts it, in a PowerShell
+// session that first runs prelude and then the check's own program, unchanged.
+// seen collects what the session printed.
+function preludeBeforeCheck(prelude: string, env: Readonly<Record<string, string>>, seen: { stdout: string; stderr: string }) {
+  const realSpawn = Bun.spawnSync;
+  return spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) => {
+    const [command, options] = args;
+    const at = command.indexOf("-EncodedCommand");
+    if (at < 0) return realSpawn(...args);
+    const session = `$program = [System.Text.Encoding]::Unicode.GetString([System.Convert]::FromBase64String($env:GEMINATION_TEST_PROGRAM))\n${prelude}\nInvoke-Expression $program`;
+    const result = realSpawn([...command.slice(0, at + 1), Buffer.from(session, "utf16le").toString("base64")], {
+      env: { ...options?.env, ...env, GEMINATION_TEST_PROGRAM: command[at + 1] ?? "" }, timeout: options?.timeout, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    seen.stdout += result.stdout.toString();
+    seen.stderr += result.stderr.toString();
+    return result;
+  }) as typeof Bun.spawnSync);
+}
+
+// Another account that can change a folder above the profile could make it a
+// junction to a private folder while the check reads that folder, and turn it
+// back once the check has moved on. The check must read the folder as one entry.
+test.if(process.platform === "win32")("a Windows profile is refused below a folder that other accounts can change, even when that folder is a junction to a private folder right after its attributes are read", () => {
+  const parent = join(root, "parent");
+  mkdirSync(parent);
+  const profile = dedicatedDirectory(join(parent, "profile"), process.execPath);
+  // BUILTIN\Users may change the folder itself, not what it holds.
+  expect(Bun.spawnSync(["icacls", parent, "/grant", "*S-1-5-32-545:M"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+  const target = join(root, "private");
+  mkdirSync(target);
+  makePrivate(target);
+  const seen = { stdout: "", stderr: "" };
+  // Right after the check reads the attributes of the folder above the
+  // profile, that folder becomes the junction; right after it reads those of
+  // the next folder up, it is the folder again.
+  const spawn = preludeBeforeCheck(`$global:reads = 0
+$null = Set-PSBreakpoint -Variable attributes -Mode Write -Action {
+  $global:reads++
+  if ($global:reads -eq 1) {
+    [System.IO.Directory]::Move($env:GEMINATION_TEST_PARENT, $env:GEMINATION_TEST_ASIDE)
+    $null = New-Item -ItemType Junction -Path $env:GEMINATION_TEST_PARENT -Value $env:GEMINATION_TEST_TARGET
+    [Console]::Out.WriteLine('junction')
+  }
+  if ($global:reads -eq 2) {
+    [System.IO.Directory]::Delete($env:GEMINATION_TEST_PARENT)
+    [System.IO.Directory]::Move($env:GEMINATION_TEST_ASIDE, $env:GEMINATION_TEST_PARENT)
+    [Console]::Out.WriteLine('folder')
+  }
+}`, { GEMINATION_TEST_PARENT: parent, GEMINATION_TEST_ASIDE: join(root, "aside"), GEMINATION_TEST_TARGET: target }, seen);
+  let refusal = "";
+  try {
+    dedicatedDirectory(profile, process.execPath);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    refusal = error.message;
+  } finally {
+    spawn.mockRestore();
+  }
+  expect({ refusal, swaps: seen.stdout.split(/\r?\n/).filter(Boolean), errors: seen.stderr }).toEqual({
+    refusal: expect.stringContaining("can change a folder above the dedicated browser profile"), swaps: expect.arrayContaining(["junction"]), errors: expect.any(String),
+  });
+}, 30_000);
+
+// A system policy such as AppLocker or WDAC starts PowerShell in Constrained
+// Language mode, where the check cannot run.
+test.if(process.platform === "win32")("a Windows profile is refused while PowerShell runs in Constrained Language mode and accepted in Full Language mode", () => {
+  const profile = dedicatedDirectory(join(root, "profile"), process.execPath);
+  const check = (mode: "FullLanguage" | "ConstrainedLanguage") => {
+    const seen = { stdout: "", stderr: "" };
+    const spawn = preludeBeforeCheck(`$ExecutionContext.SessionState.LanguageMode = '${mode}'`, {}, seen);
+    let refusal = "";
+    try {
+      dedicatedDirectory(profile, process.execPath);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      refusal = error.message;
+    } finally {
+      spawn.mockRestore();
+    }
+    return { refusal, errors: seen.stderr };
+  };
+  expect({ full: check("FullLanguage"), constrained: check("ConstrainedLanguage") }).toEqual({
+    full: { refusal: "", errors: expect.any(String) },
+    constrained: { refusal: expect.stringContaining("Could not verify the owner"), errors: expect.any(String) },
+  });
+}, 30_000);
+
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.
 test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile in a network folder, by a mapped drive letter or a UNC path", () => {
   makeMockCli(cacheDamagedStockRelease(), browserFilename, "process.exit(0)");
