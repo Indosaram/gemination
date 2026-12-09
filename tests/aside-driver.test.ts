@@ -1858,7 +1858,7 @@ function pickerPage({
   const parsedSelectors = new Map<string, ComplexSelector[]>();
 
   // Parses the selector syntax the page uses: type, #id, .class and [name],
-  // [name="v"], [name^="v"] or [name*="v"] compounds joined by descendant or child
+  // [name="v"], [name^="v"], [name$="v"] or [name*="v"] compounds joined by descendant or child
   // combinators, in a comma-separated list. Anything else fails the test.
   function parseSelectorList(list: string): ComplexSelector[] {
     const known = parsedSelectors.get(list);
@@ -1874,7 +1874,7 @@ function pickerPage({
       compound = undefined;
       combinator = undefined;
     };
-    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\*=|=)"([^"]*)")?\]/y;
+    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\$=|\*=|=)"([^"]*)")?\]/y;
     while (pattern.lastIndex < list.length) {
       const match = pattern.exec(list);
       if (!match) throw new Error("unsupported selector: " + list);
@@ -1911,7 +1911,7 @@ function pickerPage({
       const actual = node.getAttribute(name);
       if (actual === null) return false;
       if (op === undefined) return true;
-      return op === "=" ? actual === value : op === "^=" ? actual.startsWith(value) : actual.includes(value);
+      return op === "=" ? actual === value : op === "^=" ? actual.startsWith(value) : op === "$=" ? actual.endsWith(value) : actual.includes(value);
     });
   }
 

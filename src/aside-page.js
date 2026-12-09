@@ -258,10 +258,37 @@ function checkLabel(label) {
   if (address?.toLowerCase() !== request.email) throw new Error("account_mismatch");
 }
 
-async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline) {
+// A tab the request just opened can show another account, or no address, on its
+// account link before it names the signed-in account. Before anything is entered
+// there, wait within the account window for a link whose label ends with this
+// account's address. Google shows addresses in lower case; another case only
+// waits out the window before the case-insensitive check. A link that never
+// names this account still ends the request with account_mismatch.
+async function settleAccountLink(until, deadline) {
+  const address = ("(" + request.email + ")").replace(/["\\]/g, "\\$&");
+  const named = tab.locator(`a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"]`);
+  const wait = Math.min(until - Date.now(), remainingTime(deadline));
+  if (wait <= 0) return;
+  try {
+    await named.waitFor({ state: "visible", timeout: wait });
+  } catch (error) {
+    if (!isTimeout(error)) throw error;
+    checkGooglePage(tab.url());
+    remainingTime(deadline);
+  }
+}
+
+// settle is for the first check in a tab the request just opened, before any
+// input. Every later check reads the label once.
+async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline, settle = false) {
+  const until = Date.now() + 12_000;
   checkAddress(tab.url(), freshChat, expectedHref);
   const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }), deadline);
+  if (settle) {
+    await settleAccountLink(until, deadline);
+    checkAddress(tab.url(), freshChat, expectedHref);
+  }
   const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline);
   checkLabel(label);
 }
@@ -1825,7 +1852,7 @@ globalThis.gemination = {
       step = "read_snapshot";
       await evaluateBeforeDeadline(() => snapshot(tab, { interactive: true }));
       step = "verify_account";
-      await verifyAccount(true);
+      await verifyAccount(true, savedHref, actionDeadline, true);
       // Select the protected path only at a read-only boundary before any
       // picker change, fill or Send. A late denial cannot replay a mutation.
       if (request.turnNonce && navigations === 1) {
