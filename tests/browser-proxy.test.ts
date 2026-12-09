@@ -181,11 +181,13 @@ test("an explicit second CDP attachment does not create a second auth owner", as
 test("profile preflight checks ownership without creating parents or claiming an empty profile", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-profile-preflight-"));
   try {
+    // Windows temporary roots can use an 8.3 alias; compare their native canonical path.
+    const canonicalDir = realpathSync.native(dir);
     const missing = join(dir, "parent", "profile");
-    expect(dedicatedDirectory(missing, process.execPath, { checkOnly: true })).toBe(join(realpathSync(dir), "parent", "profile"));
+    expect(dedicatedDirectory(missing, process.execPath, { checkOnly: true })).toBe(join(canonicalDir, "parent", "profile"));
     expect(existsSync(join(dir, "parent"))).toBe(false);
     const leaf = join(dir, "missing-leaf");
-    expect(dedicatedDirectory(leaf, process.execPath, { checkOnly: true })).toBe(join(realpathSync(dir), "missing-leaf"));
+    expect(dedicatedDirectory(leaf, process.execPath, { checkOnly: true })).toBe(join(canonicalDir, "missing-leaf"));
     expect(existsSync(leaf)).toBe(false);
     if (process.platform !== "win32") {
       const empty = join(dir, "empty");
