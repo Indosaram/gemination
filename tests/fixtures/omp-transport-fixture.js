@@ -118,7 +118,7 @@ const gateway = Bun.serve({
     const key = request.headers.get("idempotency-key");
     attempts.push({ key, body, trace: request.headers.get("x-fixture-trace"), account: request.headers.get("x-gemination-account") });
     if (scenario === "pool-journal-busy" && attempts.length === 1) {
-      return Response.json({ error: { code: "idempotency_journal_busy", message: "No dispatch; journal admission is busy." } }, {
+      return Response.json({ error: { code: "journal_busy", message: "No dispatch; journal admission is busy." } }, {
         status: 503, headers: { "Retry-After": "1", "X-Should-Retry": "true" },
       });
     }

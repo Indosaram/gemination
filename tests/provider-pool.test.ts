@@ -182,7 +182,8 @@ test("provider validate refuses an ordinary browser profile without changing its
 
 test("pool serve sends one bounded private stdin bootstrap and no member secrets in argv or gateway env", () => {
   const directory = join(root, "provider");
-  mkdirSync(directory);
+  // Match build-browser's private directory even with a desktop umask of 002.
+  mkdirSync(directory, { mode: 0o700 });
   const report = join(root, "startup.json");
   makeMockCli(directory, browserFilename, `
     const input = await Bun.stdin.text();
@@ -286,7 +287,7 @@ test("real CLI bootstrap starts the Go pool, authenticates status and cleans up 
   const go = Bun.which("go");
   if (!go) throw new Error("This integration test requires the existing Go toolchain.");
   const directory = join(root, "provider");
-  mkdirSync(directory);
+  mkdirSync(directory, { mode: 0o700 });
   const binary = join(directory, browserFilename);
   const built = Bun.spawnSync([go, "build", "-buildvcs=false", "-o", binary, "."], {
     cwd: join(repo, "providers", "gemini-web2api-go", "browser"), stdin: "ignore", stdout: "pipe", stderr: "pipe",

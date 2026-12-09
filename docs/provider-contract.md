@@ -176,7 +176,7 @@ the account pin under the same key is a conflict.
 Single-account mode preserves its namespace-wide serialization. A pool uses
 bounded request stripes and short store transactions so unrelated requests can
 run on different members. A stripe collision with no record for this key is a
-pre-dispatch 503 `idempotency_journal_busy` with `Retry-After` and
+pre-dispatch 503 `journal_busy` with `Retry-After` and
 `X-Should-Retry: true`. An existing pending/unknown request is never made
 retryable by that path.
 

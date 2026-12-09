@@ -200,7 +200,7 @@ Changing proxy credentials also starts a new receipt/model binding scope.
 
 To pin a request, send `X-Gemination-Account: alpha`. A pin disables selection of
 another account; repeated/invalid headers are rejected. The selected alias is
-returned in `X-Gemination-Account`. It is part of the request fingerprint, so
+returned in `X-Gemination-Account`. The explicit request pin is part of the fingerprint, so
 changing a pin under an existing key is a conflict.
 
 ## Durable replay and recovery
