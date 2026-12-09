@@ -184,6 +184,9 @@ test("profile preflight checks ownership without creating parents or claiming an
     const missing = join(dir, "parent", "profile");
     expect(dedicatedDirectory(missing, process.execPath, { checkOnly: true })).toBe(join(realpathSync(dir), "parent", "profile"));
     expect(existsSync(join(dir, "parent"))).toBe(false);
+    const leaf = join(dir, "missing-leaf");
+    expect(dedicatedDirectory(leaf, process.execPath, { checkOnly: true })).toBe(join(realpathSync(dir), "missing-leaf"));
+    expect(existsSync(leaf)).toBe(false);
     if (process.platform !== "win32") {
       const empty = join(dir, "empty");
       mkdirSync(empty, { mode: 0o700 });

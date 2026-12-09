@@ -204,9 +204,10 @@ export function unsafeProfileLocation(): boolean {
   return setting.data === "1";
 }
 // check: an existing profile, or on POSIX the parents of a missing one;
+// preflight: read-only checks before claiming a missing Windows profile;
 // claim: an existing empty profile (on Windows only the legacy one); create:
 // a new profile, made private as it is created.
-type ProfileAccess = "check" | "claim" | "create";
+type ProfileAccess = "check" | "preflight" | "claim" | "create";
 // Windows: the profile and each existing parent belong to the user,
 // Administrators (what an elevated process creates), SYSTEM or TrustedInstaller,
 // and every entry in the profile at any depth, the marker included, to the
@@ -312,6 +313,14 @@ function Test-Parents($made) {
     }
   }
 }
+if ($access -eq 'preflight') {
+  # Only a missing, unclaimed profile uses preflight. Read fresh entries before
+  # and after checking every existing ancestor; never create or change an ACL.
+  if ((Read-Entry $dir.FullName).Attributes -ne -1) { exit 5 }
+  Test-Parents $false
+  if ((Read-Entry $dir.FullName).Attributes -ne -1) { exit 5 }
+  exit 0
+}
 if ($dir.Exists -and ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value)) { exit 3 }
 # A profile to check or claim exists, and so does every folder above it.
 Test-Parents ($access -ne 'create')
@@ -389,6 +398,8 @@ function volumeKeepsOwnership(path: string): boolean {
 // made private before anything is written to it. A missing profile checks
 // only its parents.
 function keepPrivate(dir: string, access: ProfileAccess): void {
+  // POSIX already supports a read-only check of a missing profile's parents.
+  if (access === "preflight" && process.platform !== "win32") return keepPrivate(dir, "check");
   if (process.platform === "win32") {
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     let exitCode: number | null, exitedDueToTimeout: boolean | undefined;
@@ -404,8 +415,8 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
     // The walk visits every entry, so a slow check is not an ownership failure.
     if (exitedDueToTimeout) throw new ProviderError(checkTooSlow);
     if (exitCode === 3) throw new ProviderError(otherOwner);
-    if (exitCode === 4) throw new ProviderError(access === "check" ? openToOthers : cannotKeepPrivate);
-    if (exitCode === 5 && access === "create") throw new ProviderError(attachRefusal);
+    if (exitCode === 4) throw new ProviderError(access === "check" || access === "preflight" ? openToOthers : cannotKeepPrivate);
+    if (exitCode === 5 && (access === "create" || access === "preflight")) throw new ProviderError(attachRefusal);
     if (exitCode === 6) throw new ProviderError(parentShared);
     if (exitCode === 7) throw new ProviderError(linkInside);
     if (exitCode === 8) throw new ProviderError(parentLink);
@@ -530,7 +541,7 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // A pool validates every member before claiming any profile. This path is
   // strictly read-only, including Windows ACL checks and missing parents. An
   // existing public empty directory is refused here rather than chmodded.
-  if (access.checkOnly) { keepPrivate(dir, "check"); return dir; }
+  if (access.checkOnly) { keepPrivate(dir, "preflight"); return dir; }
   // POSIX creates nothing under a folder that fails the check. On macOS each
   // new parent inherits the access list of the folder above, which may let
   // other accounts replace what it holds, or open the parent itself to
