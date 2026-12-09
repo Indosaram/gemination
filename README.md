@@ -1,11 +1,8 @@
-<p align="center">
-  <strong>한국어</strong> ·
-  <a href="README.en.md">English</a> ·
-  <a href="README.zh-TW.md">繁體中文</a> ·
-  <a href="README.zh-CN.md">简体中文</a>
-</p>
+[English](README.en.md) | [日本語](docs/i18n/README.ja.md) | **한국어** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # Gemination — Gemini Web → Local PC MCP 커넥터
+
+Gemination connects Gemini Web and local MCP clients to an authorized workspace, with a Studio UI, OAuth-protected HTTP transport, stdio integration, and an OpenAI-compatible model gateway.
 
 `gemination`은 [gemini.google.com](https://gemini.google.com)의 **공식 MCP 커넥터(Custom Connector)**를 통해 웹 채팅창에서 내 로컬 PC(**macOS · Windows · Linux**)의 파일, 검색, Git, 셸 명령, 백그라운드 프로세스를 제어할 수 있게 해주는 로컬 MCP 서버입니다.
 

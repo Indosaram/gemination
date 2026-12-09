@@ -1,9 +1,4 @@
-<p align="center">
-  <a href="README.md">한국어</a> ·
-  <a href="README.en.md">English</a> ·
-  <a href="README.zh-TW.md">繁體中文</a> ·
-  <strong>简体中文</strong>
-</p>
+[English](README.en.md) | [日本語](docs/i18n/README.ja.md) | [한국어](README.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 # Gemination — Gemini Web → 本地 PC MCP 连接器
 
