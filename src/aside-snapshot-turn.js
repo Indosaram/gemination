@@ -28,19 +28,19 @@ function createSnapshotTurn() {
   async function priorText(chat, deadline) {
     const exchange = owners(chat).nth(turns - 1);
     const response = exchange.locator("user-query ~ model-response");
-    if (await exchange.locator("user-query").count() !== 1 || await response.count() !== 1) throw new Error("conversation_mismatch");
+    if (await exchange.locator("user-query").count() !== 1 || await response.count() !== 1) throw conversationMismatch("snapshot_prior_turn");
     return snapshotReply(response, deadline);
   }
 
   async function history(chat, deadline, first) {
     const location = snapshotAddress(chat, savedHref);
     if (await owners(chat).count() !== turns || await chat.locator("user-query").count() !== turns ||
-        await chat.locator("model-response").count() !== turns) throw new Error("conversation_mismatch");
+        await chat.locator("model-response").count() !== turns) throw conversationMismatch("snapshot_history_count");
     snapshotRequire(await chat.locator("user-query").filter({ hasText: nonce }).count() === 0);
     if (turns) {
       const text = await priorText(chat, deadline);
       if (first) previous = text;
-      else if (!historyAccepted || previous !== text) throw new Error("conversation_mismatch");
+      else if (!historyAccepted || previous !== text) throw conversationMismatch("snapshot_history_changed");
     }
     await snapshotIdentity(chat, deadline, location);
   }
@@ -99,7 +99,7 @@ function createSnapshotTurn() {
       snapshotRequire(dispatchedHref && identity.href === dispatchedHref);
       const response = await question(chat, deadline, spec.action === "reply");
       if (spec.action === "progress") return { ...identity, sent: true, turns: await chat.locator("model-response").count() };
-      if (turns && await priorText(chat, deadline) !== previous) throw new Error("conversation_mismatch");
+      if (turns && await priorText(chat, deadline) !== previous) throw conversationMismatch("snapshot_prior_changed");
       const text = await snapshotReply(response, deadline);
       await question(chat, deadline, true);
       snapshotRequire(await snapshotReply(response, deadline) === text);

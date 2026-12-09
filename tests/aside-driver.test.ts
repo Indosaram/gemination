@@ -29,7 +29,7 @@ const pageScript = {
 
 type PageState = Record<string, unknown> & {
   console?: { log(line: string): void };
-  gemination?: { readonly navigations: number; readonly googleSorry: boolean; readonly step?: string; prepare(): Promise<boolean>; submit(cooldown: boolean, freshUntil?: number): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
+  gemination?: { readonly navigations: number; readonly googleSorry: boolean; readonly step?: string; readonly mismatch?: { readonly step: string; readonly check: string }; prepare(): Promise<boolean>; submit(cooldown: boolean, freshUntil?: number): Promise<boolean>; finish(cooldown?: boolean): Promise<void>; cancel(): Promise<void> };
 };
 
 type ChatTurn = {
@@ -2440,6 +2440,8 @@ type HistoryFixture = {
   readonly links?: readonly string[];
   // The document's <base href>, which its links resolve against.
   readonly base?: string;
+  // The request's nonce, which a tool request's prompt carries.
+  readonly turnNonce?: string;
 };
 
 type HistoryView = {
@@ -2492,7 +2494,7 @@ function historyPage(options: HistoryFixture = {}) {
   } });
   const state: PageState = { ...page.state, setTimeout, clearTimeout, request: {
     email, prompt: options.prompt ?? "fixture", allowResend: true, includeConversation: options.includeConversation ?? true,
-    webModel: options.webModel, defaultModeId: options.defaultModeId, listModels: options.listModels,
+    webModel: options.webModel, defaultModeId: options.defaultModeId, listModels: options.listModels, turnNonce: options.turnNonce,
     continuation: options.fresh ? undefined : { id: savedId, turns: options.expectedTurns ?? 1, replyHash: options.hash ?? replyHash(quotedReply) },
   } };
   const oldResponse = () => element("div", element("blockquote", codeBlock(oldCall)));
@@ -2539,7 +2541,11 @@ function historyPage(options: HistoryFixture = {}) {
   let mountAt = options.loadAfterMs;
   const historyWaits: number[] = [];
   let onProgress: (() => void) | undefined;
-  let onReply: (() => void) | undefined;
+  // Each reply read runs the next of these first.
+  const onReplies: (() => void)[] = [];
+  // Each wait for a response that is missing runs these first, in order, as
+  // Gemini rendering the conversation meanwhile, until the response is attached.
+  const onResponseWaits: (() => void)[] = [];
   let afterProgress: (() => void) | undefined;
   let leaveOnSend: (() => void) | undefined;
   let beforeMount: (() => void) | undefined;
@@ -2680,7 +2686,7 @@ function historyPage(options: HistoryFixture = {}) {
       url: () => options.reportedHref ?? view.href,
       evaluate<T>(read: (input: never) => T, input?: { action?: string }, evaluateOptions?: EvaluateOptions) {
         if (input?.action === "progress") { onProgress?.(); onProgress = undefined; }
-        if (input?.action === "reply") { onReply?.(); onReply = undefined; }
+        if (input?.action === "reply") onReplies.shift()?.();
         const snapshot = evaluateInPage(read, view.href, { ...evaluateOptions, input, now: page.elapsed, document: doc, address: () => view.href,
           globals: { Element: FakeElement, crypto, TextEncoder, MutationObserver: TurnObserver, navigation: pageNavigation() } });
         if (input?.action === "progress") { afterProgress?.(); afterProgress = undefined; }
@@ -2695,18 +2701,26 @@ function historyPage(options: HistoryFixture = {}) {
       locator(selector: string) {
         if (selector === "model-response") return {
           count: () => responsesOf(transcript).length,
-          nth: (index: number) => ({ locator: () => ({ waitFor: ({ timeout }: { timeout: number }) => {
-            historyWaits.push(timeout);
-            if (responsesOf(transcript)[index]) return;
-            if (mountAt !== undefined && mountAt - page.elapsed() <= timeout) {
-              page.advance(mountAt - page.elapsed());
-              while (responsesOf(transcript).length <= index) transcript.push(oldResponse());
-              mountAt = undefined;
-              return;
-            }
-            page.advance(timeout);
-            throw new Error("timed out waiting for toolbar");
-          } }) }),
+          nth: (index: number) => ({
+            waitFor: ({ timeout }: { timeout: number }) => {
+              while (!responsesOf(transcript)[index] && onResponseWaits.length) onResponseWaits.shift()!();
+              if (responsesOf(transcript)[index]) return;
+              page.advance(timeout);
+              throw new Error("timed out waiting for the response");
+            },
+            locator: () => ({ waitFor: ({ timeout }: { timeout: number }) => {
+              historyWaits.push(timeout);
+              if (responsesOf(transcript)[index]) return;
+              if (mountAt !== undefined && mountAt - page.elapsed() <= timeout) {
+                page.advance(mountAt - page.elapsed());
+                while (responsesOf(transcript).length <= index) transcript.push(oldResponse());
+                mountAt = undefined;
+                return;
+              }
+              page.advance(timeout);
+              throw new Error("timed out waiting for toolbar");
+            } }),
+          }),
         };
         return tab.locator(selector);
       },
@@ -2728,7 +2742,8 @@ function historyPage(options: HistoryFixture = {}) {
   return { ...page, state, transcript, view, tabs, historyWaits,
     duringProgress(action: () => void) { onProgress = action; },
     afterProgress(action: () => void) { afterProgress = action; },
-    duringReply(action: () => void) { onReply = action; },
+    duringReply(action: () => void) { onReplies.push(action); },
+    duringResponseWait(action: () => void) { onResponseWaits.push(action); },
     navigateAfterAccountCheck(account: string) { nextDocumentAccount = account; },
     // The tab loads another document, which carries none of the page's bindings.
     reloadDocument(id = "tab-1") { reloads.get(id)!(); },
@@ -3608,16 +3623,93 @@ test.each(Object.entries(scriptRefusals))("reports an Aside %s script refusal wi
   expect(page.trace.closed).toHaveLength(1);
 });
 
-// Equal text is not identity: the reply must follow the user turn this Send mounted.
-test("fails closed when the submitted user turn is mounted again, as a re-rendered conversation would be", async () => {
+// Gemini renders a fresh chat's conversation again as it assigns the chat's ID.
+// Equal text is not identity: a plain prompt still needs the very user turn this
+// Send mounted. A tool request's prompt carries its nonce, which no other chat
+// can display, so its turn is followed to the element Gemini renders in its
+// place in the same chat.
+const toolNonce = "gm-" + "0123456789abcdef".repeat(2);
+const toolPrompt = `Run the tool.\n{"nonce": "${toolNonce}"}`;
+const replies = (page: { trace: { frames: string[] } }) =>
+  page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 ")).map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)));
+
+test.each([false, true])("fails closed when a plain request's turn is mounted again, as a re-rendered conversation would be (answer started %p)", async started => {
   const page = historyPage({ fresh: true });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
+  if (started) page.transcript.push(element("div", "new answer"));
   page.view.href = savedRoot + "/" + savedId;
   page.transcript.splice(0, page.transcript.length, userTurn("fixture"), element("div", "new answer"));
   await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
-  expect(page.trace.frames).toEqual([]);
+  expect({ frames: page.trace.frames, mismatch: page.state.gemination!.mismatch })
+    .toEqual({ frames: [], mismatch: { step: "read_reply", check: "turn_replaced" } });
+});
+
+test.each([
+  { scenario: "after its answer streamed at the chat root", started: true },
+  { scenario: "before its answer started", started: false },
+])("reads a fresh tool request's reply when Gemini renders its turn again in the chat it assigns $scenario", async ({ started }) => {
+  const page = historyPage({ fresh: true, prompt: toolPrompt, turnNonce: toolNonce });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  if (started) page.transcript.push(element("div", "new answer"));
+  page.view.href = savedRoot + "/" + savedId;
+  page.transcript.splice(0, page.transcript.length, userTurn(toolPrompt), element("div", "new answer"));
+  await page.state.gemination!.finish();
+  expect({ replies: replies(page), sends: page.trace.sends.length, mismatch: page.state.gemination!.mismatch })
+    .toEqual({ replies: [{ text: "new answer", conversation: { id: savedId, turns: 1 } }], sends: 1, mismatch: undefined });
+});
+
+// The nonce admits only this turn rendered again: in the chat path Gemini
+// assigned, as the only turn, displaying the prompt, with nothing after it.
+test.each([
+  { scenario: "shows another nonce", href: savedRoot + "/" + savedId, turns: () => [userTurn(toolPrompt.replace(toolNonce, "gm-" + "f".repeat(32))), element("div", "new answer")], check: "turn_text_differs" },
+  { scenario: "follows an earlier turn", href: savedRoot + "/" + savedId, turns: () => [userTurn("earlier"), element("div", "earlier answer"), userTurn(toolPrompt), element("div", "new answer")], check: "turn_replaced" },
+  { scenario: "is followed by another question", href: savedRoot + "/" + savedId, turns: () => [userTurn(toolPrompt), element("div", "new answer"), userTurn("next question")], check: "turn_replaced" },
+  { scenario: "appears before Gemini assigns a chat ID", href: savedRoot, turns: () => [userTurn(toolPrompt), element("div", "new answer")], check: "turn_replaced" },
+])("refuses a tool request's turn rendered again when it $scenario", async ({ href, turns, check }) => {
+  const page = historyPage({ fresh: true, prompt: toolPrompt, turnNonce: toolNonce });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.transcript.push(element("div", "new answer"));
+  page.view.href = href;
+  page.transcript.splice(0, page.transcript.length, ...turns());
+  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  expect({ frames: page.trace.frames, sends: page.trace.sends.length, mismatch: page.state.gemination!.mismatch })
+    .toEqual({ frames: [], sends: 1, mismatch: { step: "read_reply", check } });
+});
+
+// A read between the two renderings finds no response. The page waits for it
+// to be attached again with its turn and reads again, within the reply
+// deadline and without another send.
+test("re-reads a fresh tool request's reply while Gemini renders its conversation again", async () => {
+  const page = historyPage({ fresh: true, prompt: toolPrompt, turnNonce: toolNonce });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.transcript.push(element("div", "new answer"));
+  page.view.href = savedRoot + "/" + savedId;
+  page.duringReply(() => { page.transcript.splice(0); });
+  page.duringResponseWait(() => { page.transcript.push(userTurn(toolPrompt), element("div", "new answer")); });
+  await page.state.gemination!.finish();
+  expect({ replies: replies(page), sends: page.trace.sends.length })
+    .toEqual({ replies: [{ text: "new answer", conversation: { id: savedId, turns: 1 } }], sends: 1 });
+});
+
+test("ends a reply read that never finds the whole turn again without another send", async () => {
+  const page = historyPage({ fresh: true, prompt: toolPrompt, turnNonce: toolNonce });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.transcript.push(element("div", "new answer"));
+  page.view.href = savedRoot + "/" + savedId;
+  page.duringReply(() => { page.transcript.splice(0); });
+  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
+  expect({ frames: page.trace.frames, sends: page.trace.sends.length, mismatch: page.state.gemination!.mismatch })
+    .toEqual({ frames: [], sends: 1, mismatch: { step: "read_reply", check: "turn_not_settled" } });
 });
 
 test.each(["another prompt", "fixture report", "fixture"])("reads a plain request's reply only after its own user turn when a chat for %p opens first", async prompt => {
@@ -5518,7 +5610,8 @@ test.each(["original", "regenerated"])('host checks the exact protected history 
       return text('GEMINATION_REPLY/1 {"text":"accepted"}');
     }`);
     const result = await runDriver(aside, "tool result", false, { continuation: { id: "saved", turns: 1, replyHash: replyHash(original) } });
-    if (variant === "regenerated") expect(result).toEqual({ raw: "", error: "navigations=2\nconversation_mismatch", code: 66 });
+    if (variant === "regenerated") expect(result).toEqual({ raw: "", code: 66, error: "navigations=2\n" +
+      'failure={"step":"verify_history","name":"Error","message":"conversation_mismatch","check":"history_hash"}\nconversation_mismatch' });
     else {
       expect(result.code).toBe(0);
       expect(JSON.parse(result.raw).text).toBe("accepted");
@@ -5635,6 +5728,39 @@ test("names the REPL error that ends a request as browser_session_failed", async
     expect(await runDriver(aside, "fixture")).toEqual({
       raw: "", error: 'navigations=1\nfailure={"step":"repl","message":"Error: TypeError: reply.text is not a function"}\nbrowser_session_failed', code: 1,
     });
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
+// After a conversation_mismatch the driver's cleanup reads, in the page's
+// session, the step and the comparison that found another conversation. A
+// comparison name outside the fixed vocabulary is left out.
+test.each([
+  { label: "a named comparison at finish", stage: "finish", mismatch: { step: "read_reply", check: "turn_replaced" } as const, named: true },
+  { label: "a named comparison at submit", stage: "submit", mismatch: { step: "send", check: "composer_changed" } as const, named: true },
+  { label: "a name outside the vocabulary", stage: "finish", mismatch: { step: "read_reply", check: "Turn Replaced" } as const, named: false },
+  { label: "no comparison", stage: "finish", mismatch: undefined, named: false },
+])("names the step and comparison behind conversation_mismatch: $label", async ({ stage, mismatch, named }) => {
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `async (code, profile, call) => {
+      const text = value => ({ content: [{ type: "text", text: value }] });
+      if (code.includes("gemination?.cancel()")) {
+        const { Script } = await import("node:vm");
+        const frames = [];
+        await new Script("(async () => {\\n" + code + "\\n})()").runInNewContext({
+          console: { log: line => frames.push(line) },
+          gemination: { cancel() {}, googleSorry: false, mismatch: ${JSON.stringify(mismatch)} },
+        });
+        return text(frames.join("\\n"));
+      }
+      if (call === 0 || (call === 1 && ${JSON.stringify(stage)} === "finish")) return text("GEMINATION_SUBMIT/1 1");
+      if (call === 1) return text("GEMINATION_SUBMIT/1 1 conversation_mismatch");
+      return { content: [{ type: "text", text: "Error: Error: conversation_mismatch\\n    at <eval> (repl.js:1:1)" }], isError: true };
+    }`);
+    const failure = named ? `failure={"step":"${mismatch!.step}","name":"Error","message":"conversation_mismatch","check":"${mismatch!.check}"}\n` : "";
+    expect(await runDriver(aside, "fixture")).toEqual({ raw: "", code: 66, error: "navigations=1\n" + failure + "conversation_mismatch" });
   } finally {
     await removeMockCliDir(dir);
   }

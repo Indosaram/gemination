@@ -36,9 +36,6 @@ const continueFrame = "GEMINATION_CONTINUE/1";
 const waitForSendFrame = "GEMINATION_WAIT_FOR_SEND/1";
 const recheckCooldownFrame = "GEMINATION_RECHECK_COOLDOWN/1";
 const cooldownFrame = "GEMINATION_COOLDOWN/1";
-const cleanupCode = `
-  try { await globalThis.gemination?.cancel(); }
-  finally { if (globalThis.gemination?.googleSorry === true) console.log(${JSON.stringify(cooldownFrame)}); }`;
 const submitPrefix = "GEMINATION_SUBMIT/1 ";
 const submitStatus = new RegExp("^" + submitPrefix + "([0-2])(?: ([a-z_]+))?$");
 const pageReason = /^(?:account_unavailable|account_mismatch|expected_new_chat|empty_response|browser_timeout|browser_login_required|google_sorry|google_sorry_cooldown|web_model_mismatch|conversation_mismatch|aside_scripts_blocked)$/;
@@ -54,8 +51,22 @@ const failureDetail = z.strictObject({
   step: z.string().min(1).max(64),
   name: z.string().min(1).max(failureNameLimit).optional(),
   message: z.string().max(failureMessageLimit),
+  // The comparison behind a conversation_mismatch, from a fixed vocabulary.
+  check: z.string().regex(/^[a-z_]{1,48}$/).optional(),
 });
 export type FailureDetail = z.infer<typeof failureDetail>;
+
+// Cleanup runs in the page's session after a request fails. It also prints the
+// step and comparison the page keeps for a conversation_mismatch.
+const cleanupCode = `
+  try { await globalThis.gemination?.cancel(); }
+  finally {
+    if (globalThis.gemination?.googleSorry === true) console.log(${JSON.stringify(cooldownFrame)});
+    const mismatch = globalThis.gemination?.mismatch;
+    if (mismatch) console.log(${JSON.stringify(failurePrefix)} + JSON.stringify({
+      step: String(mismatch.step), name: "Error", message: "conversation_mismatch", check: String(mismatch.check),
+    }));
+  }`;
 
 // Errors can come from another realm, so their fields are read, not their class.
 export function failureFrom(step: string, error: unknown): FailureDetail {
@@ -103,7 +114,8 @@ const exitCodes: Record<string, number> = {
 };
 
 export class BrowserDriverError extends Error {
-  constructor(message: string, readonly exitCode = 1, readonly detail?: FailureDetail) {
+  // A conversation_mismatch gains its detail after the page's cleanup call.
+  constructor(message: string, readonly exitCode = 1, public detail?: FailureDetail) {
     super(message);
   }
 }
@@ -111,6 +123,12 @@ export class BrowserDriverError extends Error {
 export function pageFailure(reason = "", detail?: FailureDetail): BrowserDriverError {
   const code = pageReason.test(reason) ? reason : "browser_session_failed";
   return new BrowserDriverError(code, exitCodes[code] ?? 1, code === "browser_session_failed" ? detail : undefined);
+}
+
+// A conversation_mismatch the driver itself finds, with the step and comparison.
+function driverMismatch(step: string, check: string): BrowserDriverError {
+  return new BrowserDriverError("conversation_mismatch", exitCodes.conversation_mismatch,
+    { step, name: "Error", message: "conversation_mismatch", check });
 }
 
 // The page's one description of an error that is none of its reasons.
@@ -191,11 +209,12 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     const previous = lines.filter(line => line.startsWith(historyPrefix));
     if (previous.length) {
       if (!protectedSession || !continuation || !program || previous.length !== 1 || !lines.includes(continueFrame) ||
-          lines.includes(waitForSendFrame) || lines.includes(recheckCooldownFrame)) throw pageFailure("conversation_mismatch");
+          lines.includes(waitForSendFrame) || lines.includes(recheckCooldownFrame)) throw driverMismatch("verify_history", "history_frame");
       let text: unknown;
       try { text = JSON.parse(previous[0].slice(historyPrefix.length)); }
-      catch { throw pageFailure("conversation_mismatch"); }
-      if (typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== continuation.replyHash) throw pageFailure("conversation_mismatch");
+      catch { throw driverMismatch("verify_history", "history_text"); }
+      if (typeof text !== "string") throw driverMismatch("verify_history", "history_text");
+      if (createHash("sha256").update(text, "utf8").digest("hex") !== continuation.replyHash) throw driverMismatch("verify_history", "history_hash");
       return "history";
     }
     if (lines.includes(recheckCooldownFrame)) {
@@ -236,6 +255,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
   let pageStarted = false;
   let pageSettled = false;
   let confirmedSorry = false;
+  let failure: unknown;
   try {
     await session.connect(options);
     const input = JSON.stringify({
@@ -254,7 +274,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
     if (lines.includes(resendFrame)) {
       if (protectedSession) throw pageFailure("aside_scripts_blocked");
-      if (!allowResend) throw pageFailure("conversation_mismatch");
+      if (!allowResend) throw driverMismatch("read_reply", "resend_not_allowed");
       if (await sharedCooldownActive(cooldownPath)) {
         lines = await repl("await gemination.finish(true);");
       } else {
@@ -272,6 +292,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     pageSettled = true;
     return { ...reply, sends, lastSendAgeMs };
   } catch (error) {
+    failure = error;
     if (error instanceof BrowserDriverError && error.exitCode === sorryExit) {
       // The page has already run its cleanup before returning this status.
       // Preserve the confirmed network cooldown even at the driver deadline.
@@ -292,6 +313,10 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
       try {
         const status = await repl(cleanupCode, { signal: cleanup, timeout: 6_000 });
         confirmedSorry = status.includes(cooldownFrame);
+        // The page names the step and comparison behind its conversation_mismatch.
+        if (failure instanceof BrowserDriverError && failure.message === "conversation_mismatch" && !failure.detail) {
+          failure.detail = reportedFailure(status);
+        }
       } catch {
         // A disconnected Aside session can no longer accept a cleanup command.
       }

@@ -69,6 +69,11 @@ const finalReadBudget = 1_000;
 // under a second, so two seconds is a wide margin that still leaves the other
 // chat nearly all of its time to verify.
 const candidateReadBudget = 2_000;
+// Gemini renders a fresh chat's conversation again as it assigns its ID. A
+// reply read that finds the request's response missing meanwhile waits for it
+// to be attached again, for at most settleBudget and never past its deadline,
+// and reads again.
+const settleBudget = 3_000;
 // Gemini marks a response's footer complete once it has finished writing it.
 // The mark need not be displayed, so waits require it attached.
 const replyComplete = ".response-footer.complete";
@@ -103,6 +108,22 @@ let snapshotUnsafe = false;
 // The step the request has reached. A submit failure that is none of the
 // page's reasons reports it with the original error.
 let step = "load";
+// The first comparison that found another conversation and the step it ran
+// in. The driver's cleanup reports both after a conversation_mismatch. The
+// names are fixed, so no page content reaches them.
+let mismatchCheck;
+let mismatchStep;
+function conversationMismatch(check) {
+  if (!mismatchCheck) {
+    mismatchCheck = check;
+    mismatchStep = step;
+  }
+  return new Error("conversation_mismatch");
+}
+// The page's own name for a comparison, or a fixed one when it names none.
+function pageMismatch(result, fallback) {
+  return conversationMismatch(typeof result.check === "string" && /^[a-z_]{1,48}$/.test(result.check) ? result.check : fallback);
+}
 let snapshotTurn;
 let pendingHistoryEditor;
 let readyTab;
@@ -178,7 +199,7 @@ function checkAddress(href, freshChat, expectedLocation = savedHref) {
   if (url.origin !== "https://gemini.google.com" || !correctPath) throw new Error("account_mismatch");
   if (!expectedLocation) return;
   if (href !== (typeof expectedLocation === "string" ? expectedLocation : expectedLocation.root)) {
-    throw new Error("conversation_mismatch");
+    throw conversationMismatch("address_changed");
   }
 }
 
@@ -189,7 +210,7 @@ function checkBoundDocument(read, location) {
     snapshotRequire(usingSnapshots && !location.watch.changed && read.href === location.root);
     return;
   }
-  if (typeof location?.root === "string" && read.rootToken !== location.token) throw new Error("conversation_mismatch");
+  if (typeof location?.root === "string" && read.rootToken !== location.token) throw conversationMismatch("root_document_changed");
 }
 
 function chatIdFromPath(url) {
@@ -215,9 +236,9 @@ function observeReplyAddress(chat, href, fromDocument) {
   if (!id) {
     checkAddress(href, true);
     // The tab handle can still report the root after the DOM acquired an ID.
-    if (fromDocument && assigned) throw new Error("conversation_mismatch");
+    if (fromDocument && assigned) throw conversationMismatch("reply_address_root");
   } else if (assigned && id !== assigned) {
-    throw new Error("conversation_mismatch");
+    throw conversationMismatch("reply_address_changed");
   } else {
     replyChatIds.set(chat, id);
   }
@@ -227,7 +248,7 @@ function observeReplyAddress(chat, href, fromDocument) {
 async function chatStarted(chat, deadline) {
   const state = await inspectChat("progress", deadline, chat);
   if (state.turns || chatIdFromPath(new URL(state.href))) return true;
-  if (bindEditor && !state.sent) throw new Error("conversation_mismatch");
+  if (bindEditor && !state.sent) throw conversationMismatch("turn_not_sent");
   return false;
 }
 
@@ -396,7 +417,7 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   checkAddress(state.href, false, location);
   checkLabel(state.account);
   if (state.expired) throw new Error("browser_timeout");
-  if (!state.delivered) throw new Error("conversation_mismatch");
+  if (!state.delivered) throw conversationMismatch("picker_document_changed");
 }
 
 async function openPicker(deadline, location, forRestore) {
@@ -936,7 +957,7 @@ async function openRootTab() {
   }
   checkAddress(bound.href, true);
   checkLabel(bound.label);
-  if (!roots.includes(bound.href) || !bound.token) throw new Error("conversation_mismatch");
+  if (!roots.includes(bound.href) || !bound.token) throw conversationMismatch("root_not_bound");
   return { root: bound.href, token: bound.token };
 }
 
@@ -1067,8 +1088,10 @@ function inspectTurn(root, spec) {
   // composer and the shared cooldown before another send.
   if (spec.action === "send" && !spec.legacy && root?.isConnected === false) return { ...identity, waitingForSend: true };
   const editorAction = spec.action !== "progress" && spec.action !== "reply";
-  if ((!spec.legacy && ((editorAction && (root?.ownerDocument !== document || !root.isConnected)) || document.defaultView?.document !== document)) ||
-      (spec.href && identity.href !== spec.href)) return { ...identity, error: "conversation_mismatch" };
+  if (!spec.legacy && ((editorAction && (root?.ownerDocument !== document || !root.isConnected)) || document.defaultView?.document !== document)) {
+    return { ...identity, error: "conversation_mismatch", check: "editor_document" };
+  }
+  if (spec.href && identity.href !== spec.href) return { ...identity, error: "conversation_mismatch", check: "address_changed" };
   const responses = document.querySelectorAll("model-response");
   const turns = responses.length;
   // Gemini adds the user turn it sends, then its response. The first user turn
@@ -1084,20 +1107,44 @@ function inspectTurn(root, spec) {
   if (bound?.sent) {
     // A document that fails these checks never again proves its chat for the
     // request, so neither a later read nor cleanup can treat it as the
-    // request's chat.
-    const mismatch = () => {
-      bound.mismatched = true;
-      return { ...identity, error: "conversation_mismatch" };
+    // request's chat. Each later read names the first failed comparison.
+    const mismatch = check => {
+      bound.mismatched ||= check;
+      return { ...identity, error: "conversation_mismatch", check: bound.mismatched };
     };
-    if (bound.mismatched || bound.movedAway || (bound.chatPath && location.pathname !== bound.chatPath)) return mismatch();
+    if (bound.mismatched) return mismatch(bound.mismatched);
+    if (bound.movedAway) return mismatch("chat_moved_away");
+    if (bound.chatPath && location.pathname !== bound.chatPath) return mismatch("chat_path_changed");
+    // Gemini renders a fresh chat's conversation again as it assigns the
+    // chat's ID. Each turn's container holds its question and response, so a
+    // reply read between the two renderings finds this turn's response
+    // missing and reads again.
+    const whole = spec.turns + 1;
+    if (spec.action === "reply" && turns < whole) return { ...identity, settling: true };
     const response = responses[spec.turns];
     if (response) {
       const order = Array.from(document.querySelectorAll("user-query, model-response"));
       const at = order.indexOf(response);
-      if (!bound.query || bound.chatChanged || order[at - 1] !== bound.query ||
-          words(shownText(bound.query)) !== words(spec.prompt) || order.slice(at + 1).some(node => node.matches("user-query"))) {
-        return mismatch();
+      const query = order[at - 1];
+      if (!bound.query) return mismatch("turn_not_recorded");
+      if (bound.chatChanged) return mismatch("chat_changed");
+      if (query !== bound.query) {
+        // Equal text is not identity, except for this turn rendered again in
+        // its own chat: the element Send mounted left the document, the one
+        // before the response is new since Send, the chat path is the one the
+        // first navigation after Send fixed, the chat holds exactly this many
+        // turns, and the prompt carries this request's nonce, which no other
+        // chat can display. The displayed prompt and the absence of a later
+        // question are checked below, as for the element Send mounted.
+        const marked = typeof spec.nonce === "string" && /^gm-[a-f0-9]{32}$/.test(spec.nonce) && spec.prompt.includes(spec.nonce);
+        if (!marked || bound.query.isConnected || !query?.matches("user-query") || !bound.earlier || bound.earlier.has(query) ||
+            !bound.chatPath || turns !== whole || document.querySelectorAll("user-query").length !== whole) {
+          return mismatch("turn_replaced");
+        }
+        bound.query = query;
       }
+      if (words(shownText(query)) !== words(spec.prompt)) return mismatch("turn_text_differs");
+      if (order.slice(at + 1).some(node => node.matches("user-query"))) return mismatch("later_turn");
     }
   }
   if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
@@ -1109,7 +1156,7 @@ function inspectTurn(root, spec) {
     return { ...identity, turns, loading };
   }
   if (spec.legacy && turns && spec.action !== "reply") return { ...identity, error: "expected_new_chat" };
-  if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch" };
+  if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch", check: "turn_count" };
   const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
   // This tab belongs to one request. Keep the authenticated text and editor in
@@ -1119,28 +1166,30 @@ function inspectTurn(root, spec) {
       document[binding] = { editor: root, href: identity.href, sent: false };
       return identity;
     }
-    if (!previous) return { ...identity, error: "conversation_mismatch" };
+    if (!previous) return { ...identity, error: "conversation_mismatch", check: "history_missing" };
     return crypto.subtle.digest("SHA-256", new TextEncoder().encode(previous)).then(buffer => {
       const hash = Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");
-      if (hash !== spec.replyHash) return { ...identity, error: "conversation_mismatch" };
+      if (hash !== spec.replyHash) return { ...identity, error: "conversation_mismatch", check: "history_changed" };
       document[binding] = { editor: root, href: identity.href, previous, sent: false };
       return identity;
     });
   }
   // A reply, including a fresh chat's first one, needs the document that sent it.
-  if ((spec.turns || spec.action === "reply") && (!bound || previous !== bound.previous || bound.sent !== (spec.action === "reply"))) {
-    return { ...identity, error: "conversation_mismatch" };
+  if (spec.turns || spec.action === "reply") {
+    if (!bound) return { ...identity, error: "conversation_mismatch", check: "binding_missing" };
+    if (previous !== bound.previous) return { ...identity, error: "conversation_mismatch", check: "previous_changed" };
+    if (bound.sent !== (spec.action === "reply")) return { ...identity, error: "conversation_mismatch", check: "send_state" };
   }
   if (spec.action === "send" || spec.action === "ready") {
     if (!spec.legacy && (!bound || bound.sent || bound.href !== identity.href || bound.editor !== root || !visible(root) || !draftMatches(root))) {
-      return { ...identity, error: "conversation_mismatch" };
+      return { ...identity, error: "conversation_mismatch", check: "composer_changed" };
     }
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
     if (!spec.legacy && buttons.length === 1) {
       const composerOf = node => node.closest("input-area-v2") ?? node.form ?? node.closest("form");
       const button = buttons[0];
       const owner = composerOf(root);
-      if (owner !== composerOf(button)) return { ...identity, error: "conversation_mismatch" };
+      if (owner !== composerOf(button)) return { ...identity, error: "conversation_mismatch", check: "composer_owner" };
       if (!owner) {
         // Without a declared owner, verify the editor container has one textbox
         // and contains the same Send control that was present at readiness.
@@ -1151,7 +1200,7 @@ function inspectTurn(root, spec) {
           'input:not([type]), input:is([type="text"], [type="search"], [type="email"], [type="url"], [type="tel"])',
         );
         if (!container?.contains(button) || editors.length !== 1 || editors[0] !== root ||
-            (spec.action === "send" && bound.readyButton !== button)) return { ...identity, error: "conversation_mismatch" };
+            (spec.action === "send" && bound.readyButton !== button)) return { ...identity, error: "conversation_mismatch", check: "composer_container" };
         if (spec.action === "ready") bound.readyButton = button;
       }
     }
@@ -1199,7 +1248,8 @@ function inspectTurn(root, spec) {
     // another chat's turn in the same dispatch, before this listener runs; and
     // a chat not linked at Send, opened by an in-app push or replace before
     // the ID arrives, passes only if Gemini reuses this request's turn
-    // elements for it.
+    // elements for it, or if its only turn displays this request's nonce,
+    // which no chat but this request's own holds.
     const sent = bound ?? {};
     const navigation = globalThis.navigation;
     let observer;
@@ -1211,6 +1261,7 @@ function inspectTurn(root, spec) {
     if (navigation) {
       const path = location.pathname;
       const earlier = new Set(document.querySelectorAll("user-query"));
+      sent.earlier = earlier;
       const isNew = node => node && !earlier.has(node);
       // A link and a navigation name the same chat when their paths do after
       // percent-decoding, with or without a trailing slash. A malformed escape
@@ -1309,7 +1360,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
   else if (dispatch) checkAddress(reportedHref, true);
   const spec = {
     action, legacy, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
-    replyHash: continuation?.replyHash, prompt: request.prompt, deadline, challengeSelector, freshUntil,
+    replyHash: continuation?.replyHash, prompt: request.prompt, nonce: request.turnNonce, deadline, challengeSelector, freshUntil,
     model: action === "send" ? wanted : undefined,
     sendButton: '[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])',
   };
@@ -1339,7 +1390,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
   }
   checkAddress(result.href, action === "history" || dispatch);
   checkLabel(result.label);
-  if (result.error && action !== "send") throw new Error(result.error);
+  if (result.error && action !== "send") throw result.error === "conversation_mismatch" ? pageMismatch(result, action) : new Error(result.error);
   if (freshReply) observeReplyAddress(chat, result.href, true);
   if (action !== "send") remainingTime(deadline);
   return result;
@@ -1356,7 +1407,7 @@ async function verifySavedHistory() {
       checkGooglePage(tab.url());
       const state = await inspectChat("historyState");
       if (state.turns > continuation.turns || (!state.loading && state.turns < continuation.turns)) {
-        throw new Error("conversation_mismatch");
+        throw conversationMismatch("history_turns");
       }
       if (!state.loading) throw new Error("browser_timeout");
     }
@@ -1518,18 +1569,36 @@ async function firstCompleted(chats) {
 // Reads the reply once its response is marked complete and Gemini has
 // stopped generating, with the address, account and user turn of one document.
 // While another candidate remains, the whole read of the chosen chat has one
-// short deadline, so it cannot spend the other's time to verify.
+// short deadline, so it cannot spend the other's time to verify. A read that
+// finds the response missing, while Gemini renders the chat again, waits for it
+// within that deadline and settleBudget and reads again; nothing is sent again.
 async function readReply(deadline) {
   const limit = deadline ?? actionDeadline;
-  await beforeDeadline(timeout => completedReply().waitFor({ state: "attached", timeout }), limit);
-  const stop = tab.getByRole("button", { name: stopButton });
-  await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }), limit);
-  if (!continuation) observeReplyAddress(tab, tab.url(), false);
-  await verifyAccount(false, savedHref, limit);
-  active();
-  const result = await inspectChat("reply", deadline ?? replyDeadline);
-  if (!result.text) throw new Error("empty_response");
-  return result;
+  const index = continuation?.turns ?? 0;
+  let settleBy;
+  for (;;) {
+    const until = settleBy === undefined ? limit : Math.min(limit, settleBy);
+    try {
+      if (settleBy !== undefined) {
+        await beforeDeadline(timeout => tab.locator("model-response").nth(index).waitFor({ state: "attached", timeout }), until);
+      }
+      await beforeDeadline(timeout => completedReply().waitFor({ state: "attached", timeout }), until);
+      const stop = tab.getByRole("button", { name: stopButton });
+      await beforeDeadline(timeout => stop.waitFor({ state: "hidden", timeout }), until);
+    } catch (error) {
+      if (settleBy !== undefined && error?.message === "browser_timeout" && Date.now() < limit) throw conversationMismatch("turn_not_settled");
+      throw error;
+    }
+    if (!continuation) observeReplyAddress(tab, tab.url(), false);
+    await verifyAccount(false, savedHref, limit);
+    active();
+    const result = await inspectChat("reply", deadline ?? replyDeadline);
+    if (!result.settling) {
+      if (!result.text) throw new Error("empty_response");
+      return result;
+    }
+    settleBy ??= Date.now() + settleBudget;
+  }
 }
 
 function completedReply() {
@@ -1713,6 +1782,8 @@ globalThis.gemination = {
   get navigations() { return navigations; },
   get googleSorry() { return googleSorry; },
   get step() { return step; },
+  // The step and comparison behind the request's conversation_mismatch.
+  get mismatch() { return mismatchCheck ? { step: mismatchStep, check: mismatchCheck } : undefined; },
   cancel() {
     cancelled = true;
     if (!cleanup) {
@@ -1738,7 +1809,7 @@ globalThis.gemination = {
         return await prepareDraft(editor);
       }
       if (usingSnapshots && navigations) throw new Error("aside_scripts_blocked");
-      if (continuation && navigations) throw new Error("conversation_mismatch");
+      if (continuation && navigations) throw conversationMismatch("continuation_reopened");
       step = "resume_first_chat";
       if (await resumeFirstChat()) return false;
       step = "open_tab";
@@ -1810,7 +1881,7 @@ globalThis.gemination = {
     try {
       step = "check_ready";
       active();
-      if (!prepared) throw new Error("conversation_mismatch");
+      if (!prepared) throw conversationMismatch("not_prepared");
       prepared = false;
       if (cooldown) {
         // A started first reply is still read. Nothing else is sent.
@@ -1857,7 +1928,7 @@ globalThis.gemination = {
       // Losing the call's result leaves the click uncertain.
       return failSubmit(error);
     }
-    if (result.error) return failSubmit(new Error(result.error), true);
+    if (result.error) return failSubmit(result.error === "conversation_mismatch" ? pageMismatch(result, "send") : new Error(result.error), true);
     // The document ran the send action after the cooldown read went stale.
     if (result.stale) return deferSubmit("GEMINATION_RECHECK_COOLDOWN/1");
     if (result.waitingForSend) {
