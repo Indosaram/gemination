@@ -201,10 +201,16 @@ type ProfileAccess = "check" | "claim" | "create";
 // volume root, where every signed-in user may create folders, it may only add
 // them. The path names the folder that Windows opens (see dedicatedDirectory),
 // so its root is a volume root, not a folder that a drive letter stands for,
-// and no parent is a reparse point: Windows would read a link's or mount
-// point's owner and list where it leads, and one is left only if it appeared
-// since or mounts a volume that has no drive letter. Folders that cloud sync
-// such as OneDrive manages are reparse points too.
+// and no parent is a reparse point: the path goes on through a link or mount
+// point to where it leads, which the check does not read, and one is left only
+// if it appeared since or mounts a volume that has no drive letter. Folders
+// that cloud sync such as OneDrive manages are reparse points too. A parent's
+// attributes, owner and access list come from one handle on the entry itself,
+// never on where a link leads, so it cannot read as one folder for some of
+// them and as another for the rest. PowerShell compiles the reader for that
+// handle (Add-Type) on each run; Constrained Language mode, which a system
+// policy such as AppLocker or WDAC sets, blocks it, so there the check fails
+// and the profile is refused.
 // A claim replaces the profile's access list with full control for the
 // user, Administrators and SYSTEM, as Windows protects a user profile folder;
 // a new profile and each missing parent are created with that list, so no
@@ -224,19 +230,72 @@ $owners = @($user, 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-18
 $allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 $access = $env:GEMINATION_PROFILE_ACCESS
 $dir = [System.IO.DirectoryInfo]::new($env:GEMINATION_PROFILE_PATH)
-# Attributes are the entry's own, not those of where a link leads, and -1 for
-# a missing name. Only a run that has yet to create the profile may skip one:
+# Read opens an entry itself, never where a link leads, and returns its
+# attributes with its owner and access list from that one handle; for a
+# missing name, attributes -1.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public sealed class GeminationEntry {
+  public int Attributes = -1;
+  public byte[] Security;
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern SafeFileHandle CreateFileW(string name, int access, int share, IntPtr security, int disposition, int flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, [Out] int[] info, int size);
+  [DllImport("advapi32.dll")]
+  static extern int GetSecurityInfo(SafeFileHandle file, int type, int info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+  [DllImport("advapi32.dll")]
+  static extern int GetSecurityDescriptorLength(IntPtr descriptor);
+  [DllImport("kernel32.dll")]
+  static extern IntPtr LocalFree(IntPtr memory);
+  public static GeminationEntry Read(string path) {
+    GeminationEntry entry = new GeminationEntry();
+    // READ_CONTROL and FILE_READ_ATTRIBUTES, sharing read, write and delete;
+    // OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS (a folder) and FILE_FLAG_OPEN_REPARSE_POINT.
+    using (SafeFileHandle file = CreateFileW(path, 0x20080, 7, IntPtr.Zero, 3, 0x2200000, IntPtr.Zero)) {
+      if (file.IsInvalid) {
+        int error = Marshal.GetLastWin32Error();
+        // ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND.
+        if (error == 2 || error == 3) return entry;
+        throw new Win32Exception(error);
+      }
+      // FileAttributeTagInfo: the attributes, then the reparse tag.
+      int[] tag = new int[2];
+      if (!GetFileInformationByHandleEx(file, 9, tag, 8)) throw new Win32Exception(Marshal.GetLastWin32Error());
+      // SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION and DACL_SECURITY_INFORMATION.
+      IntPtr descriptor;
+      int status = GetSecurityInfo(file, 1, 5, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor);
+      if (status != 0) throw new Win32Exception(status);
+      try {
+        entry.Security = new byte[GetSecurityDescriptorLength(descriptor)];
+        Marshal.Copy(descriptor, entry.Security, 0, entry.Security.Length);
+      } finally {
+        LocalFree(descriptor);
+      }
+      entry.Attributes = tag[0];
+      return entry;
+    }
+  }
+}
+'@
+# Only a run that has yet to create the profile may skip a missing parent:
 # once the profile exists or Create has run ($made), every parent exists.
 function Test-Parents($made) {
   for ($parent = $dir.Parent; $parent; $parent = $parent.Parent) {
-    $attributes = [int]$parent.Attributes
+    $entry = [GeminationEntry]::Read($parent.FullName)
+    $attributes = $entry.Attributes
     if ($attributes -eq -1) { if ($made) { exit 9 } else { continue } }
     if ($attributes -band 0x400) { exit 8 }
     if (-not ($attributes -band 0x10)) { exit 9 }
-    if ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorBinaryForm($entry.Security)
+    if ($owners -notcontains $security.GetOwner($sid).Value) { exit 3 }
     # Write data, append data, delete children, delete, change permissions, take ownership, generic write and all.
     $change = if ($parent.Parent) { 0x500D0046 } else { 0x100C0040 }
-    foreach ($rule in $parent.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {
+    foreach ($rule in $security.GetAccessRules($true, $true, $sid)) {
       $account = $rule.IdentityReference.Value
       if ($rule.AccessControlType -eq 'Allow' -and -not ([int]$rule.PropagationFlags -band 2) -and ($allowed -notcontains $account) -and
           -not $account.StartsWith('S-1-15-') -and ([int]$rule.FileSystemRights -band $change)) { exit 6 }
