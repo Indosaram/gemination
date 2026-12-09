@@ -630,7 +630,9 @@ test.if(process.platform === "win32")("a new Windows profile is refused when not
 // Runs the Windows profile check as Gemination starts it, in a PowerShell
 // session that first runs prelude and then the check's own program, unchanged.
 // seen collects what the session printed. The session's cmdlets load their
-// modules, which takes seconds on a CI runner, so its tests allow a minute.
+// modules: the session sees only the modules that come with Windows PowerShell,
+// so loading one does not scan every module a CI runner has, and it has two
+// minutes, as the tests that use it have five.
 function preludeBeforeCheck(prelude: string, env: Readonly<Record<string, string>>, seen: { stdout: string; stderr: string }) {
   const realSpawn = Bun.spawnSync;
   return spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) => {
@@ -639,7 +641,8 @@ function preludeBeforeCheck(prelude: string, env: Readonly<Record<string, string
     if (at < 0) return realSpawn(...args);
     const session = `$program = [System.Text.Encoding]::Unicode.GetString([System.Convert]::FromBase64String($env:GEMINATION_TEST_PROGRAM))\n${prelude}\nInvoke-Expression $program`;
     const result = realSpawn([...command.slice(0, at + 1), Buffer.from(session, "utf16le").toString("base64")], {
-      env: { ...options?.env, ...env, GEMINATION_TEST_PROGRAM: command[at + 1] ?? "" }, timeout: options?.timeout, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      env: { ...options?.env, ...env, PSModulePath: join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "Modules"), GEMINATION_TEST_PROGRAM: command[at + 1] ?? "" },
+      timeout: 120_000, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     seen.stdout += result.stdout.toString();
     seen.stderr += result.stderr.toString();
@@ -662,9 +665,10 @@ test.if(process.platform === "win32")("a Windows profile is refused below a fold
   const seen = { stdout: "", stderr: "" };
   // Right after the check reads the attributes of the folder above the
   // profile, that folder becomes the junction; right after it reads those of
-  // the next folder up, it is the folder again.
+  // the next folder up, it is the folder again. The attributes are read before
+  // $attributes is set, or, on one handle, before $descriptor is.
   const spawn = preludeBeforeCheck(`$global:reads = 0
-$null = Set-PSBreakpoint -Variable attributes -Mode Write -Action {
+$null = Set-PSBreakpoint -Variable attributes, descriptor -Mode Write -Action {
   $global:reads++
   if ($global:reads -eq 1) {
     [System.IO.Directory]::Move($env:GEMINATION_TEST_PARENT, $env:GEMINATION_TEST_ASIDE)
@@ -689,7 +693,7 @@ $null = Set-PSBreakpoint -Variable attributes -Mode Write -Action {
   expect({ refusal, swaps: seen.stdout.split(/\r?\n/).filter(Boolean), errors: seen.stderr }).toEqual({
     refusal: expect.stringContaining("can change a folder above the dedicated browser profile"), swaps: expect.arrayContaining(["junction"]), errors: expect.any(String),
   });
-}, 60_000);
+}, 300_000);
 
 // A system policy such as AppLocker or WDAC starts PowerShell in Constrained
 // Language mode, where the check cannot run.
@@ -713,7 +717,7 @@ test.if(process.platform === "win32")("a Windows profile is refused while PowerS
     full: { refusal: "", errors: expect.any(String) },
     constrained: { refusal: expect.stringContaining("Could not verify the owner"), errors: expect.any(String) },
   });
-}, 60_000);
+}, 300_000);
 
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.
 test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile in a network folder, by a mapped drive letter or a UNC path", () => {

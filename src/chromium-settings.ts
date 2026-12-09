@@ -207,11 +207,15 @@ type ProfileAccess = "check" | "claim" | "create";
 // that cloud sync such as OneDrive manages are reparse points too. A parent's
 // attributes, owner and access list come from one handle on the entry itself,
 // never on where a link leads, so it cannot read as one folder for some of
-// them and as another for the rest. The program declares the native calls for
-// that handle as it runs, without the C# compiler or a cmdlet, either of which
-// added seconds to every check. Constrained Language mode, which a system
-// policy such as AppLocker or WDAC sets, blocks them and the program's other
-// .NET calls, so there the check fails and the profile is refused.
+// them and as another for the rest. They are judged as they are when read: a
+// handle that another account opened earlier, while it could still remove the
+// folder, does not show in them. The program declares the native calls for
+// that handle as it runs: Add-Type would load its cmdlet module on every
+// check, which took over 20 seconds on a CI runner, and compiling C# starts
+// the compiler and writes temporary files. Constrained Language mode, which a
+// system policy such as AppLocker or WDAC sets, blocks these calls and the
+// program's other .NET calls, so there the check fails and the profile is
+// refused.
 // A claim replaces the profile's access list with full control for the
 // user, Administrators and SYSTEM, as Windows protects a user profile folder;
 // a new profile and each missing parent are created with that list, so no
