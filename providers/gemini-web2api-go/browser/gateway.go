@@ -31,6 +31,7 @@ type gateway struct {
 	sorryPath         string
 	continuationPath  string
 	modelsPath        string
+	requests          requestJournal
 	active            chan struct{}
 	// The fields below belong to the request that holds active.
 	receipts           continuationCache
@@ -52,6 +53,7 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
 		sorryPath: googleCooldownPath(settings.traffic.stateDir), continuationPath: contPath, modelsPath: modelsPath,
+		requests: newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey))),
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
 	}
 }
@@ -73,7 +75,8 @@ func (g *gateway) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/models", g.authenticated(g.listModels))
 	mux.HandleFunc("GET /v1/models/{id}", g.authenticated(g.getModel))
-	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.complete))
+	mux.HandleFunc("GET /v1/capabilities", g.authenticated(g.capabilities))
+	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.idempotentCompletion))
 	return mux
 }
 
@@ -190,17 +193,30 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	g.webModelsMu.Lock()
 	listModels := len(g.webModels) == 0
 	g.webModelsMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		failTurnResponse(w, nil, true, browserError(err))
+		return
+	}
+	if err := prepareJournalDispatch(w); err != nil {
+		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The dispatch marker could not be persisted. Nothing was sent.")
+		return
+	}
 	reply, sse, err := g.runDriverWithKeepalive(ctx, w, request.stream, request.model, continuation != nil, compacted.compactedTurns, driverInput{
 		Prompt:              prompt,
 		TurnNonce:           request.tools.nonce,
 		IncludeConversation: request.trackConversation,
 		Continuation:        continuation,
-		AllowResend:         continuation == nil && g.errorReplies == 0,
+		AllowResend:         continuation == nil && g.errorReplies == 0 && !isJournalResponse(w),
 		MinSendIntervalMS:   (min(g.policy.minInterval, browserTimeout) + time.Millisecond - 1).Milliseconds(),
 		CooldownPath:        g.sorryPath,
 		WebModel:            choice,
 		ListModels:          listModels,
 	}, lease)
+	if err == nil {
+		observeJournalReply(w)
+	} else {
+		observeJournalNoSend(w, err)
+	}
 	if continuation != nil && g.receipts.consume(receipt.key) {
 		// Even a failed send may have advanced the native conversation.
 		saveContinuationCache(g.continuationPath, g.receipts, g.now())
@@ -262,9 +278,10 @@ func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
 	usage, completionBytes := estimateCompletionUsage(effectivePromptBytes, msg)
-	// A rejection note exists only in the public transcript. Replay that transcript
-	// on the next request so Gemini sees which calls did not run.
-	if !parsed.hasRejectionNote {
+	// Rejection notes, argument normalization and suppressed parallel calls alter
+	// the public transcript. Replay it on the next request so the native web turn
+	// cannot retain calls or arguments that the client never received.
+	if !parsed.hasRejectionNote && !parsed.transcriptChanged {
 		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
 		replyHash := sha256.Sum256([]byte(reply.text))
 		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, effectivePromptBytes+completionBytes, g.continuationTTL, g.now()) {

@@ -33,8 +33,12 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 	}
 	formatted := make([]map[string]any, 0, len(messages))
 	pending := make(map[string]string)
+	seenCalls := make(map[string]struct{})
 	hasInput := false
 	for i, message := range messages {
+		if len(pending) > 0 && message.Role != "tool" {
+			return nil, invalidRequest("Each assistant tool-call batch must be followed immediately by one result for every call before any other message.")
+		}
 		if present(message.Audio) {
 			return nil, invalidRequest("Audio message payloads are unsupported.")
 		}
@@ -63,7 +67,7 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 			entry["role"] = "system"
 		case "system", "user":
 		case "assistant":
-			calls, problem := formatHistoryCalls(message.ToolCalls, pending)
+			calls, problem := formatHistoryCalls(message.ToolCalls, pending, seenCalls)
 			if problem != nil {
 				return nil, problem
 			}
@@ -94,6 +98,9 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 		messages[i].Audio = nil
 		messages[i].FunctionCall = nil
 		formatted = append(formatted, entry)
+	}
+	if len(pending) > 0 {
+		return nil, invalidRequest("Every assistant tool call must have one tool result before requesting another completion.")
 	}
 	if !hasInput {
 		return nil, invalidRequest("Messages must contain text or tool calls.")
@@ -192,14 +199,15 @@ func textContent(content any) (string, bool) {
 	}
 }
 
-func formatHistoryCalls(calls []app.ToolCall, pending map[string]string) ([]any, *apiError) {
+func formatHistoryCalls(calls []app.ToolCall, pending map[string]string, seen map[string]struct{}) ([]any, *apiError) {
 	formatted := make([]any, 0, len(calls))
 	for _, call := range calls {
-		_, duplicate := pending[call.ID]
+		_, duplicate := seen[call.ID]
 		if duplicate || strings.TrimSpace(call.ID) == "" || call.Type != "function" ||
 			!toolNamePattern.MatchString(call.Function.Name) || !jsonObject([]byte(call.Function.Arguments)) {
-			return nil, invalidRequest("Assistant tool calls need unique IDs, function names, and JSON object arguments.")
+			return nil, invalidRequest("Assistant tool calls need unique IDs across the entire history, function names, and JSON object arguments.")
 		}
+		seen[call.ID] = struct{}{}
 		pending[call.ID] = call.Function.Name
 		formatted = append(formatted, map[string]any{
 			"function": map[string]any{"name": call.Function.Name, "arguments": call.Function.Arguments},

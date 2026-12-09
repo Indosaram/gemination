@@ -166,7 +166,7 @@ func TestChatChecksCallsAgainstTheToolSchema(t *testing.T) {
 		{"enum number past float precision", boundCall("seek", `{"offset":0,"whence":9007199254740993}`), "",
 			`[Gemination did not run tool call "seek": arguments.whence is not one of the allowed values]`},
 		{"exponent beyond int64", boundCall("seek", `{"offset":1e99999999999999999999}`), "",
-			`[Gemination did not run tool call "seek": arguments.offset must be integer]`},
+			`[Gemination did not run tool call "seek": arguments contains a number outside the supported exponent range]`},
 		{"above maximum", boundCall("list", `{"depth":6}`), "",
 			`[Gemination did not run tool call "list": arguments.depth must be at most 5]`},
 		{"below minimum", boundCall("list", `{"depth":0}`), "",

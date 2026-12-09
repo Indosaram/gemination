@@ -275,12 +275,21 @@ func unwrapCodexResult(text string) (code, output string, ok bool) {
 // including quoted, indented, nested, unclosed, and malformed ones, stays in
 // the text unchanged.
 func parseToolCalls(text, nonce string) (string, []ToolCall) {
+	clean, calls, _ := ParseToolCallsWithRejections(text, nonce)
+	return clean, calls
+}
+
+// ParseToolCallsWithRejections also reports malformed top-level envelopes that
+// contain this turn's decoded nonce. Strict batches cannot dispatch a valid
+// sibling merely because the rejected envelope escaped its nonce as JSON.
+func ParseToolCallsWithRejections(text, nonce string) (string, []ToolCall, bool) {
 	if nonce == "" {
-		return strings.TrimSpace(text), nil
+		return strings.TrimSpace(text), nil, false
 	}
 	lines := strings.Split(text, "\n")
 	kept := make([]string, 0, len(lines))
 	var calls []ToolCall
+	rejected := false
 	for i := 0; i < len(lines); i++ {
 		marker, size, indent, ok := openingFence(lines[i])
 		if !ok {
@@ -297,6 +306,9 @@ func parseToolCalls(text, nonce string) (string, []ToolCall) {
 		if end == len(lines) {
 			// An unclosed fence runs to the end of the document.
 			kept = append(kept, lines[i:]...)
+			if indent == 0 && envelopeClaimsNonce(strings.Join(lines[i+1:], "\n"), nonce) {
+				rejected = true
+			}
 			break
 		}
 		var call *ToolCall
@@ -307,10 +319,49 @@ func parseToolCalls(text, nonce string) (string, []ToolCall) {
 			calls = append(calls, *call)
 		} else {
 			kept = append(kept, lines[i:end+1]...)
+			if indent == 0 && topLevel && envelopeClaimsNonce(strings.Join(lines[i+1:end], "\n"), nonce) {
+				rejected = true
+			}
 		}
 		i = end
 	}
-	return strings.TrimSpace(strings.Join(kept, "\n")), calls
+	return strings.TrimSpace(strings.Join(kept, "\n")), calls, rejected
+}
+
+func envelopeClaimsNonce(body, nonce string) bool {
+	// The envelope is already known to be invalid, so a JSON token decoder
+	// would stop before a later escaped nonce. Examine adjacent unescaped quote
+	// boundaries instead; each interval is scanned once and decoded as a string.
+	// Inconclusive oversized envelopes reject a strict batch conservatively.
+	if len(body) > 1<<20 {
+		return true
+	}
+	start, remaining := -1, 100000
+	for end := 0; end < len(body); end++ {
+		if body[end] == '\\' {
+			end++
+			continue
+		}
+		if body[end] != '"' {
+			continue
+		}
+		if start >= 0 {
+			remaining--
+			if remaining < 0 {
+				return true
+			}
+			// A JSON-escaped nonce cannot be longer than six bytes per input
+			// byte, plus its quotes. Avoid decoding unrelated long prose.
+			if end-start+1 <= 6*len(nonce)+2 {
+				var value string
+				if json.Unmarshal([]byte(body[start:end+1]), &value) == nil && value == nonce {
+					return true
+				}
+			}
+		}
+		start = end
+	}
+	return false
 }
 
 // openingFence reports a CommonMark fence opening indented by at most three
@@ -379,18 +430,64 @@ func objectArguments(raw json.RawMessage) (string, bool) {
 	return compact.String(), true
 }
 
-// singleObject decodes data when it is exactly one JSON object.
+// singleObject accepts one bounded, unambiguous JSON object. Duplicate names
+// must be rejected before decoding an envelope into a map (which keeps only the
+// last occurrence), including duplicates inside its argument objects.
 func singleObject(data []byte, target any) bool {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || data[0] != '{' {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	if decoder.Decode(target) != nil {
+	decoder.UseNumber()
+	remaining := 100000
+	if !uniqueJSONValue(decoder, 0, &remaining) {
 		return false
 	}
 	_, err := decoder.Token()
-	return errors.Is(err, io.EOF)
+	return errors.Is(err, io.EOF) && json.Unmarshal(data, target) == nil
+}
+
+func uniqueJSONValue(decoder *json.Decoder, depth int, remaining *int) bool {
+	*remaining = *remaining - 1
+	if depth > 64 || *remaining < 0 {
+		return false
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	switch token {
+	case json.Delim('{'):
+		seen := make(map[string]bool)
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return false
+			}
+			name, ok := key.(string)
+			if !ok || seen[name] {
+				return false
+			}
+			seen[name] = true
+			if !uniqueJSONValue(decoder, depth+1, remaining) {
+				return false
+			}
+		}
+		end, err := decoder.Token()
+		return err == nil && end == json.Delim('}')
+	case json.Delim('['):
+		for decoder.More() {
+			if !uniqueJSONValue(decoder, depth+1, remaining) {
+				return false
+			}
+		}
+		end, err := decoder.Token()
+		return err == nil && end == json.Delim(']')
+	default:
+		_, delimiter := token.(json.Delim)
+		return !delimiter
+	}
 }
 
 // parseToolChoice 解析 OpenAI 的 tool_choice。

@@ -83,7 +83,7 @@ func TestContinuationChainsCanonicalOMPToolCallsBeyondFullPromptLimit(t *testing
 	partial := slices.Clone(history[:len(history)-1])
 	partial[len(partial)-1].Content = strings.Repeat("z", 15<<10)
 	response, body = g.sendChat(t, receiptChat(partial))
-	assertAPIError(t, response, body, http.StatusBadRequest, "context_length_exceeded")
+	assertAPIError(t, response, body, http.StatusBadRequest, "invalid_request")
 	oversize := slices.Clone(history)
 	oversize[len(oversize)-1].Content = strings.Repeat("y", rawLimit)
 	response, body = g.sendChat(t, receiptChat(oversize))
@@ -277,20 +277,31 @@ func TestContinuationPreservesMixedToolRejection(t *testing.T) {
 		name    string
 		after   []requestMessage
 		ordered []string
+		reject  bool
 	}{
-		{"latest batch", []requestMessage{second, first}, []string{"first result", "second result"}},
+		{"latest batch", []requestMessage{second, first}, []string{"first result", "second result"}, false},
 		{
 			"earlier batch", []requestMessage{second, first, {Role: "assistant", Content: "Done."}, followUp},
 			[]string{"first result", "second result", "Done.", "Summarize both."},
+			false,
 		},
-		{"partial batch", []requestMessage{second}, []string{"read (batch 2, call 2)]: second result"}},
+		{"partial batch", []requestMessage{second}, nil, true},
 		{
 			"interleaved batch", []requestMessage{second, followUp, first},
-			[]string{"read (batch 2, call 2)]: second result", "Summarize both.", "read (batch 2, call 1)]: first result"},
+			nil,
+			true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			runs := g.runs(t)
 			response, body := g.sendChat(t, receiptChat(append(history, tc.after...)))
+			if tc.reject {
+				assertAPIError(t, response, body, http.StatusBadRequest, "invalid_request")
+				if g.runs(t) != runs {
+					t.Fatal("an incomplete or interleaved tool batch reached the browser")
+				}
+				return
+			}
 			readCompletion(t, response, body)
 			prompt := g.prompt(t)
 			prefix := []string{task, *note, `{"path":"first.txt"}`, `{"path":"second.txt"}`}
@@ -302,6 +313,55 @@ func TestContinuationPreservesMixedToolRejection(t *testing.T) {
 				if strings.Contains(prompt, private) {
 					t.Fatal("mixed completion replay exposed an identifier or rejected argument")
 				}
+			}
+		})
+	}
+}
+
+func TestContinuationReplaysPublicHistoryAfterToolTransform(t *testing.T) {
+	const task = "Read the fixture with the public tool arguments."
+	const definition = `{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"],"additionalProperties":false}}}`
+	for _, tc := range []struct {
+		name      string
+		reply     string
+		forbidden string
+	}{
+		{
+			"optional null normalized",
+			boundCall("read", `{"path":"first.txt","limit":null}`),
+			`"limit":null`,
+		},
+		{
+			"sequential calls truncated",
+			boundCall("read", `{"path":"first.txt"}`) + "\n\n" + boundCall("read", `{"path":"not-issued-second.txt"}`),
+			"not-issued-second.txt",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := startTestGateway(t, receiptPlan(1, tc.reply))
+			history := []requestMessage{{Role: "user", Content: task}}
+			request := func(messages []requestMessage) map[string]any {
+				body := receiptChat(messages)
+				body["tools"] = json.RawMessage("[" + definition + "]")
+				body["parallel_tool_calls"] = false
+				return body
+			}
+			response, body := g.sendChat(t, request(history))
+			issued := issuedCalls(t, response, body, 1)
+			if issued.ToolCalls[0].Function.Arguments != `{"path":"first.txt"}` {
+				t.Fatalf("public arguments = %q", issued.ToolCalls[0].Function.Arguments)
+			}
+			history = append(history, issued, requestMessage{Role: "tool", ToolCallID: issued.ToolCalls[0].ID, Content: "verified first result"})
+			g.replan(t, driverPlan{Reply: "Done."})
+			response, body = g.sendChat(t, request(history))
+			readCompletion(t, response, body)
+			if g.continuation(t) != nil || response.Header.Get("X-Gemination-Continuation") != "new" {
+				t.Fatal("a transformed public tool turn reused the different native transcript")
+			}
+			prompt := g.prompt(t)
+			assertOrderedPromptParts(t, prompt, []string{task, `{"path":"first.txt"}`, "verified first result"})
+			if strings.Contains(prompt, tc.forbidden) {
+				t.Fatalf("unissued native arguments leaked into replay: %s", prompt)
 			}
 		})
 	}
