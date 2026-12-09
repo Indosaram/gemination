@@ -175,6 +175,8 @@ const sharedVolume = "The dedicated browser profile is on a volume that ignores 
 const unverifiedVolume = "Could not verify that the volume of the dedicated browser profile keeps ownership.";
 const networkFolder = "Keep the dedicated browser profile on a drive of this computer, not in a network folder.";
 const missingDrive = "The drive of the dedicated browser profile does not exist. Choose a folder on a drive of this computer.";
+const parentLink = "A folder above the dedicated browser profile is a link, a mount point or a folder that cloud sync such as OneDrive manages. Choose a location below ordinary folders.";
+const unnamedVolume = "Windows cannot name the drive of the dedicated browser profile, as with some RAM disks and virtual disks. Choose a folder on another drive.";
 const unsafeLocationWarning = "Warning: GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION=1 skips the checks that keep other users of this Mac from opening or replacing the dedicated browser profile: that its volume keeps ownership and that no other user can change a folder above it. Use it only on a Mac that no one else uses.";
 const unsafeLocationSetting = z.enum(["", "1"]).optional();
 
@@ -186,9 +188,9 @@ export function unsafeProfileLocation(): boolean {
   if (!setting.success) throw new ProviderError("GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION must be 1 or unset.");
   return setting.data === "1";
 }
-// check: an existing profile, or the parents of a missing one; claim: an
-// existing empty profile (on Windows only the legacy one); create: a new
-// profile, made private as it is created.
+// check: an existing profile, or on POSIX the parents of a missing one;
+// claim: an existing empty profile (on Windows only the legacy one); create:
+// a new profile, made private as it is created.
 type ProfileAccess = "check" | "claim" | "create";
 // Windows: the profile and each existing parent belong to the user,
 // Administrators (what an elevated process creates), SYSTEM or TrustedInstaller,
@@ -198,13 +200,31 @@ type ProfileAccess = "check" | "claim" | "create";
 // add, remove or rename entries in a parent or change its access list; at a
 // volume root, where every signed-in user may create folders, it may only add
 // them. The path names the folder that Windows opens (see dedicatedDirectory),
-// so its root is a volume root, not a folder that a drive letter stands for.
+// so its root is a volume root, not a folder that a drive letter stands for,
+// and no parent is a reparse point: the path goes on through a link or mount
+// point to where it leads, which the check does not read, and one is left only
+// if it appeared since or mounts a volume that has no drive letter. Folders
+// that cloud sync such as OneDrive manages are reparse points too. A parent's
+// attributes, owner and access list come from one handle on the entry itself,
+// never on where a link leads, so it cannot read as one folder for some of
+// them and as another for the rest. They are judged as they are when read: a
+// handle that another account opened earlier, while it could still remove the
+// folder, does not show in them. The program declares the native calls for
+// that handle as it runs: Add-Type would load its cmdlet module on every
+// check, which took over 20 seconds on a CI runner, and compiling C# starts
+// the compiler and writes temporary files. Constrained Language mode, which a
+// system policy such as AppLocker or WDAC sets, blocks these calls and the
+// program's other .NET calls, so there the check fails and the profile is
+// refused.
 // A claim replaces the profile's access list with full control for the
 // user, Administrators and SYSTEM, as Windows protects a user profile folder;
 // a new profile and each missing parent are created with that list, so no
 // other account can open them in between. Exit 3: another owner; 4: another
 // account can open the profile; 5: the profile to create exists, or the one to
-// claim is missing; 6: another account can change a parent; 7: a link.
+// claim is missing; 6: another account can change a parent; 7: a link in the
+// profile; 8: a parent that is a reparse point; 9: a parent that is no folder,
+// or is missing in a check or claim run or after Create, or a profile to check
+// that is gone.
 // CREATOR OWNER and OWNER RIGHTS stand for the trusted owner; app container
 // SIDs (S-1-15-) for the user's sandboxed processes. Encoded, so no
 // command-line quoting reaches it.
@@ -215,13 +235,62 @@ $owners = @($user, 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-18
 $allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 $access = $env:GEMINATION_PROFILE_ACCESS
 $dir = [System.IO.DirectoryInfo]::new($env:GEMINATION_PROFILE_PATH)
-function Test-Parents {
+# Native calls for Read-Entry, declared as the program runs.
+$builder = [AppDomain]::CurrentDomain.DefineDynamicAssembly([System.Reflection.AssemblyName]::new('GeminationNative'), 'Run').DefineDynamicModule('GeminationNative').DefineType('GeminationNative', 'Public, Sealed')
+$handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+foreach ($call in @(
+    @('kernel32.dll', 'CreateFileW', $handle, @([string], [int], [int], [IntPtr], [int], [int], [IntPtr])),
+    @('kernel32.dll', 'GetFileInformationByHandleEx', [bool], @($handle, [int], [int[]], [int])),
+    @('advapi32.dll', 'GetSecurityInfo', [int], @($handle, [int], [int], [IntPtr], [IntPtr], [IntPtr], [IntPtr], [IntPtr].MakeByRefType())),
+    @('advapi32.dll', 'GetSecurityDescriptorLength', [int], @([IntPtr])),
+    @('kernel32.dll', 'LocalFree', [IntPtr], @([IntPtr])))) {
+  $builder.DefinePInvokeMethod($call[1], $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[2], [Type[]]$call[3], 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
+}
+$native = $builder.CreateType()
+# An entry's own attributes, owner and access list, all from one handle that
+# never follows a link; attributes -1 for a missing name.
+function Read-Entry($path) {
+  # READ_CONTROL and FILE_READ_ATTRIBUTES, sharing read, write and delete;
+  # OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS (a folder) and FILE_FLAG_OPEN_REPARSE_POINT.
+  $file = $native::CreateFileW($path, 0x20080, 7, [IntPtr]::Zero, 3, 0x2200000, [IntPtr]::Zero)
+  if ($file.IsInvalid) {
+    # An entry that is there but cannot be opened ends the check.
+    if ([System.IO.Directory]::Exists($path) -or [System.IO.File]::Exists($path)) { throw "cannot open $path" }
+    return @{ Attributes = -1 }
+  }
+  try {
+    # FileAttributeTagInfo: the attributes, then the reparse tag.
+    $tag = [int[]]::new(2)
+    if (-not $native::GetFileInformationByHandleEx($file, 9, $tag, 8)) { throw "cannot read the attributes of $path" }
+    # SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION and DACL_SECURITY_INFORMATION.
+    $descriptor = [IntPtr]::Zero
+    if ($native::GetSecurityInfo($file, 1, 5, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$descriptor) -ne 0) { throw "cannot read who may change $path" }
+    try {
+      $form = [byte[]]::new($native::GetSecurityDescriptorLength($descriptor))
+      [System.Runtime.InteropServices.Marshal]::Copy($descriptor, $form, 0, $form.Length)
+    } finally {
+      $null = $native::LocalFree($descriptor)
+    }
+    return @{ Attributes = $tag[0]; Security = $form }
+  } finally {
+    $file.Dispose()
+  }
+}
+# Only a run that has yet to create the profile may skip a missing parent:
+# once the profile exists or Create has run ($made), every parent exists.
+function Test-Parents($made) {
   for ($parent = $dir.Parent; $parent; $parent = $parent.Parent) {
-    if (-not $parent.Exists) { continue }
-    if ($owners -notcontains $parent.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
+    $entry = Read-Entry $parent.FullName
+    $attributes = $entry.Attributes
+    if ($attributes -eq -1) { if ($made) { exit 9 } else { continue } }
+    if ($attributes -band 0x400) { exit 8 }
+    if (-not ($attributes -band 0x10)) { exit 9 }
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorBinaryForm($entry.Security)
+    if ($owners -notcontains $security.GetOwner($sid).Value) { exit 3 }
     # Write data, append data, delete children, delete, change permissions, take ownership, generic write and all.
     $change = if ($parent.Parent) { 0x500D0046 } else { 0x100C0040 }
-    foreach ($rule in $parent.GetAccessControl('Access').GetAccessRules($true, $true, $sid)) {
+    foreach ($rule in $security.GetAccessRules($true, $true, $sid)) {
       $account = $rule.IdentityReference.Value
       if ($rule.AccessControlType -eq 'Allow' -and -not ([int]$rule.PropagationFlags -band 2) -and ($allowed -notcontains $account) -and
           -not $account.StartsWith('S-1-15-') -and ([int]$rule.FileSystemRights -band $change)) { exit 6 }
@@ -229,8 +298,9 @@ function Test-Parents {
   }
 }
 if ($dir.Exists -and ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value)) { exit 3 }
-Test-Parents
-if ($access -eq 'check' -and -not $dir.Exists) { exit 0 }
+# A profile to check or claim exists, and so does every folder above it.
+Test-Parents ($access -ne 'create')
+if ($access -eq 'check' -and -not $dir.Exists) { exit 9 }
 if (($access -eq 'create' -and $dir.Exists) -or ($access -eq 'claim' -and -not $dir.Exists)) { exit 5 }
 if ($access -ne 'check') {
   $acl = [System.Security.AccessControl.DirectorySecurity]::new()
@@ -242,8 +312,8 @@ if ($access -ne 'check') {
   if ($access -eq 'create') { $dir.Create($acl) } else { $dir.SetAccessControl($acl) }
   # Creating a folder that another account made meanwhile changes nothing.
   if ($owners -notcontains $dir.GetAccessControl('Owner').GetOwner($sid).Value) { exit 3 }
-  # A parent that another account made meanwhile.
-  Test-Parents
+  # A parent that another account made, removed or linked meanwhile.
+  Test-Parents $true
 }
 $pending = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
 $pending.Push($dir)
@@ -323,6 +393,7 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
     if (exitCode === 5 && access === "create") throw new ProviderError(attachRefusal);
     if (exitCode === 6) throw new ProviderError(parentShared);
     if (exitCode === 7) throw new ProviderError(linkInside);
+    if (exitCode === 8) throw new ProviderError(parentLink);
     if (exitCode !== 0) throw new ProviderError(unverifiedOwner);
     return;
   }
@@ -370,17 +441,21 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // resolves through its parent. Windows names the folder that it opens
   // through a junction, or a drive letter that subst or a network mapping
   // made: by the drive letter of its volume, or in a network share by its UNC
-  // path. A missing drive ends at its root.
-  const canonical = (dir: string): string => {
-    if (!existsSync(dir)) return dirname(dir) === dir ? dir : join(canonical(dirname(dir)), basename(dir));
+  // path. A missing drive ends at its root. A volume that bypasses the Windows
+  // mount manager, as some RAM disks do, has no such name (EISDIR): the
+  // profile cannot be checked there, and any other folder there is compared
+  // by the name it was given, since a profile that resolved cannot lie below.
+  const canonical = (dir: string, unnamed: (folder: string) => string = given => given): string => {
+    if (!existsSync(dir)) return dirname(dir) === dir ? dir : join(canonical(dirname(dir), unnamed), basename(dir));
     try {
       return process.platform === "win32" ? realpathSync.native(dir) : canonicalizePath(dir);
     } catch (error) {
+      if (process.platform === "win32" && getErrnoCode(error) === "EISDIR") return unnamed(dir);
       if (getErrnoCode(error) !== "EPERM" || lstatSync(dir).isSymbolicLink() || dirname(dir) === dir) throw error;
-      return join(canonical(dirname(dir)), basename(dir));
+      return join(canonical(dirname(dir), unnamed), basename(dir));
     }
   };
-  const dir = canonical(resolve(path));
+  const dir = canonical(resolve(path), () => { throw new ProviderError(unnamedVolume); });
   if (process.platform === "win32") {
     // The computer that holds a network folder decides who may change it.
     if (dir.startsWith("\\\\")) throw new ProviderError(networkFolder);
@@ -437,16 +512,33 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // open before the claim may still hold their handles. Only a folder
   // Gemination creates is private from the start.
   if (existing && (readdirSync(dir).length || process.platform === "win32") && !legacy) throw new ProviderError(attachRefusal);
-  // POSIX creates nothing under a folder that fails the check, and on macOS
-  // removes the access list that each new parent inherits. On Windows the
-  // same PowerShell run checks the parents and creates any missing one with
-  // the profile's access list.
+  // POSIX creates nothing under a folder that fails the check. On macOS each
+  // new parent inherits the access list of the folder above, which may let
+  // other accounts replace what it holds, or open the parent itself to
+  // everyone, until that list is gone. So the new parents become private from
+  // the top: each is checked once nobody else can change the folder that
+  // holds it, loses its own list (never that of where a link leads), and is
+  // checked again before the next one is trusted. They are listed before the
+  // check, so one that appears meanwhile is checked too. On Windows the same
+  // PowerShell run checks the parents and creates any missing one with the
+  // profile's access list.
   if (!existing && process.platform !== "win32") {
+    const missing: string[] = [];
+    for (let parent = dirname(dir); !existsSync(parent); parent = dirname(parent)) missing.unshift(parent);
     keepPrivate(dir, "check");
-    const first = mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
-    for (let made = dirname(dir); first !== undefined && process.platform === "darwin"; made = dirname(made)) {
-      if (Bun.spawnSync(["/bin/chmod", "-N", made], { env: {}, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode !== 0) throw new ProviderError(cannotKeepPrivate);
-      if (made === first) break;
+    mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+    if (process.platform === "darwin") {
+      const ownFolder = (path: string): Stats => {
+        const stat = lstatSync(path, { throwIfNoEntry: false });
+        if (stat?.isSymbolicLink()) throw new ProviderError(parentLink);
+        if (!stat?.isDirectory() || stat.uid !== process.getuid?.()) throw new ProviderError(otherOwner);
+        return stat;
+      };
+      for (const parent of missing) {
+        ownFolder(parent);
+        if (Bun.spawnSync(["/bin/chmod", "-h", "-N", parent], { env: {}, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode !== 0) throw new ProviderError(cannotKeepPrivate);
+        if ((ownFolder(parent).mode & 0o077) !== 0 || macAccessEntries(parent).length > 0) throw new ProviderError(parentShared);
+      }
     }
   }
   // Also checks parents made meanwhile.
