@@ -663,19 +663,19 @@ test.if(process.platform === "win32")("a Windows profile is refused below a fold
   mkdirSync(target);
   makePrivate(target);
   const seen = { stdout: "", stderr: "" };
-  // Right after the check reads the attributes of the folder above the
-  // profile, that folder becomes the junction; right after it reads those of
-  // the next folder up, it is the folder again. The attributes are read before
-  // $attributes is set, or, on one handle, before $descriptor is.
+  // Right after the check opens the folder above the profile ($file), or reads
+  // its attributes without a handle ($attributes), that folder becomes the
+  // junction, and it stays one while the check judges it. It is the folder
+  // again at the third of those writes, once the check has moved further up.
   const spawn = preludeBeforeCheck(`$global:reads = 0
-$null = Set-PSBreakpoint -Variable attributes, descriptor -Mode Write -Action {
+$null = Set-PSBreakpoint -Variable file, attributes -Mode Write -Action {
   $global:reads++
   if ($global:reads -eq 1) {
     [System.IO.Directory]::Move($env:GEMINATION_TEST_PARENT, $env:GEMINATION_TEST_ASIDE)
     $null = New-Item -ItemType Junction -Path $env:GEMINATION_TEST_PARENT -Value $env:GEMINATION_TEST_TARGET
     [Console]::Out.WriteLine('junction')
   }
-  if ($global:reads -eq 2) {
+  if ($global:reads -eq 3) {
     [System.IO.Directory]::Delete($env:GEMINATION_TEST_PARENT)
     [System.IO.Directory]::Move($env:GEMINATION_TEST_ASIDE, $env:GEMINATION_TEST_PARENT)
     [Console]::Out.WriteLine('folder')
