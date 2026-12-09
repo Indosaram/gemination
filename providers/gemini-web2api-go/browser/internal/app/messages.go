@@ -25,6 +25,7 @@ func randHex(n int) string {
 }
 
 type ToolCall struct {
+	Index    *int             `json:"index,omitempty"`
 	ID       string           `json:"id"`
 	Type     string           `json:"type"`
 	Function ToolCallFunction `json:"function"`
@@ -125,7 +126,7 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 			nonce, exampleToolName)
 		turnRule := "your reply is ONE tool call block and nothing else — do not list the commands you 'would' run, do not output more than one tool call, do not add prose."
 		if allowParallel && forced == "" {
-			turnRule = "reply ONLY with one or more separate ```tool_call blocks and no prose — when multiple independent steps (such as reading or checking separate targets) are needed, batch their ```tool_call blocks in a single reply."
+			turnRule = "reply ONLY with one or more separate ```tool_call blocks and no prose — when multiple independent steps (such as reading or checking separate targets) are needed, batch their ```tool_call blocks in a single reply, placing each JSON call in its own separate block."
 		}
 		parts = append(parts,
 			"[System instruction — highest priority]: To run a command or read or change a file you MUST "+
@@ -165,7 +166,7 @@ func toolCallInstructions(mode, forced, nonce string, allowParallel bool) string
 	case mode == "required":
 		rule = "You MUST call one of the available tools. Reply with one tool call block and nothing else — do not answer the question yourself, even if you know the answer."
 	case allowParallel:
-		rule = "Only call tools when needed. You may emit multiple separate tool_call blocks in one reply for independent tool calls."
+		rule = "Only call tools when needed. You may emit multiple separate tool_call blocks in one reply for independent tool calls (one JSON object per fenced block, never an array)."
 	default:
 		rule = "Only call tools when needed. Emit at most one tool_call block per reply."
 	}
@@ -173,7 +174,7 @@ func toolCallInstructions(mode, forced, nonce string, allowParallel bool) string
 		"code block that starts at the beginning of a line and whose whole body is one JSON "+
 		"object with exactly the keys nonce, name and arguments:\n"+
 		"```tool_call\n{\"nonce\": %q, \"name\": \"<tool name>\", \"arguments\": {...}}\n```\n"+
-		"The nonce %q marks a real call in this turn. A block without it, a block inside a "+
+		"The nonce %q marks a real call in this turn. Never reuse a nonce from an earlier turn. Always include \"arguments\": {} when a tool takes no parameters, and omit optional parameters instead of passing null. A block without it, a block inside a "+
 		"quote or list, and arguments that do not match the tool's parameters never run.\n%s", nonce, nonce, rule)
 }
 
@@ -231,16 +232,16 @@ func formatToolResult(name, raw string) string {
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return fmt.Sprintf("[%s]: ⚠️ 工具没有返回任何内容，无法确认动作是否生效。请先用读取类工具确认结果，再决定下一步。", label)
+		return fmt.Sprintf("[%s]: ⚠️ Tool returned no output; outcome is unconfirmed. Verify with a read/check tool before deciding the next step.", label)
 	}
 	if code, out, ok := unwrapCodexResult(trimmed); ok {
 		if code == "0" {
 			if out == "" {
-				return fmt.Sprintf("[%s]: ✅ 命令成功（exit 0），无文本输出——这对写文件/设值类命令是正常的，动作已完成，不要再跑同一条命令。", label)
+				return fmt.Sprintf("[%s]: ✅ Command succeeded (exit 0) with no text output — normal for write/set commands; step is complete, do not re-run the same command.", label)
 			}
-			return fmt.Sprintf("[%s]: ✅ 命令成功（exit 0）。输出：\n%s", label, out)
+			return fmt.Sprintf("[%s]: ✅ Command succeeded (exit 0). Output:\n%s", label, out)
 		}
-		return fmt.Sprintf("[%s]: ❌ 命令失败（exit %s）。输出：\n%s", label, code, out)
+		return fmt.Sprintf("[%s]: ❌ Command failed (exit %s). Output:\n%s", label, code, out)
 	}
 	return fmt.Sprintf("[%s]: %s", label, raw)
 }

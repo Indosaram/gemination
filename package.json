@@ -1,6 +1,6 @@
 {
   "name": "gemination",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Gemini Web -> Local PC official MCP connector with Studio GUI (Streamable HTTP + OAuth 2.1 + Tailscale Funnel / Cloudflare Tunnel)",

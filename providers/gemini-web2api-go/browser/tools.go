@@ -17,15 +17,17 @@ const maxSchemaDepth = 32
 var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type requestTool struct {
-	Type     string          `json:"type"`
-	Function requestFunction `json:"function"`
+	Type         string          `json:"type"`
+	Function     requestFunction `json:"function"`
+	CacheControl json.RawMessage `json:"cache_control"`
 }
 
 type requestFunction struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Parameters  json.RawMessage `json:"parameters"`
-	Strict      bool            `json:"strict"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	Parameters   json.RawMessage `json:"parameters"`
+	Strict       bool            `json:"strict"`
+	CacheControl json.RawMessage `json:"cache_control"`
 }
 
 type namedToolChoice struct {
@@ -63,11 +65,15 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 		if _, duplicate := policy.allowed[fn.Name]; duplicate {
 			return toolPolicy{}, invalidRequest("Tool names must be unique.")
 		}
+		params := fn.Parameters
+		if !present(params) {
+			params = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
 		policy.allowed[fn.Name] = fn.Parameters
 		policy.definitions = append(policy.definitions, map[string]any{
 			"type": "function",
 			"function": map[string]any{
-				"name": fn.Name, "description": fn.Description, "parameters": fn.Parameters,
+				"name": fn.Name, "description": fn.Description, "parameters": params,
 			},
 		})
 	}
@@ -161,6 +167,7 @@ func (policy toolPolicy) parseReply(text string) (parsedToolReply, bool) {
 	for _, call := range calls {
 		problem := "it is not an allowed tool"
 		if schema, ok := policy.allowed[call.Function.Name]; ok {
+			call.Function.Arguments = normalizeArguments(schema, call.Function.Arguments)
 			problem = checkArguments(schema, call.Function.Arguments)
 		}
 		if problem == "" {
@@ -174,7 +181,10 @@ func (policy toolPolicy) parseReply(text string) (parsedToolReply, bool) {
 	if len(notes) > 0 {
 		clean = strings.TrimSpace(clean + "\n\n" + strings.Join(notes, "\n"))
 	}
-	if len(permitted) == 0 && (policy.requireCall || clean == "") || len(permitted) > 1 && !policy.allowParallel {
+	if len(permitted) > 1 && !policy.allowParallel {
+		permitted = permitted[:1]
+	}
+	if len(permitted) == 0 && (policy.requireCall || clean == "") {
 		return parsedToolReply{}, false
 	}
 	return parsedToolReply{text: clean, calls: permitted, hasRejectionNote: len(notes) > 0}, true

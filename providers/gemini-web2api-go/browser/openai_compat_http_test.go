@@ -161,3 +161,62 @@ func TestProactiveNativeContextRolloverAndTrailingToolTruncation(t *testing.T) {
 		t.Fatalf("expected bounded prompt with tool truncation, len=%d", len(g2.prompt(t)))
 	}
 }
+
+func TestHarnessMetadataReplayNullToolContentAndContinuation(t *testing.T) {
+	clock := newTestClock()
+	g := launchTestGateway(t, receiptPlan(1, boundCall("read", `{"path":"a.txt"}`)), clock.now)
+	tools := []any{map[string]any{
+		"type":          "function",
+		"cache_control": map[string]any{"type": "ephemeral"},
+		"function": map[string]any{
+			"name":          "read",
+			"description":   "Read file",
+			"cache_control": map[string]any{"type": "ephemeral"},
+			"parameters":    map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
+		},
+	}}
+	turn1 := map[string]any{
+		"model":    "gemini-web",
+		"tools":    tools,
+		"messages": []any{map[string]any{"role": "user", "content": "Read a.txt", "cache_control": map[string]any{"type": "ephemeral"}}},
+	}
+	resp, body := g.sendChat(t, turn1)
+	choice1 := readCompletion(t, resp, body)
+	if len(choice1.Message.ToolCalls) != 1 {
+		t.Fatalf("turn 1 tool_calls = %+v", choice1)
+	}
+	callID := choice1.Message.ToolCalls[0].ID
+
+	g.replan(t, receiptPlan(2, "All verified."))
+	turn2 := map[string]any{
+		"model": "gemini-web",
+		"tools": tools,
+		"messages": []any{
+			map[string]any{"role": "user", "content": "Read a.txt"},
+			map[string]any{
+				"role":                     "assistant",
+				"content":                  "",
+				"reasoning":                "step-thought",
+				"thinking_blocks":          []any{map[string]any{"type": "thinking", "thinking": "x"}},
+				"provider_specific_fields": map[string]any{"k": "v"},
+				"providerOptions":          map[string]any{"google": map[string]any{"p": 1}},
+				"tool_calls": []any{map[string]any{
+					"index":    0,
+					"id":       callID,
+					"type":     "function",
+					"function": map[string]any{"name": "read", "arguments": `{"path":"a.txt"}`},
+				}},
+			},
+			map[string]any{"role": "tool", "tool_call_id": callID, "content": nil},
+		},
+	}
+	resp, body = g.sendChat(t, turn2)
+	choice2 := readCompletion(t, resp, body)
+	if choice2.Message.Content == nil || *choice2.Message.Content != "All verified." || resp.Header.Get("X-Gemination-Continuation") != "hit" {
+		t.Fatalf("expected continuation hit on harness replay, cont=%q choice=%+v", resp.Header.Get("X-Gemination-Continuation"), choice2)
+	}
+	prompt := g.prompt(t)
+	if !strings.Contains(prompt, "Verify with a read/check tool") || strings.Contains(prompt, "没有返回") {
+		t.Fatalf("unexpected localized empty-tool prompt text: %q", prompt)
+	}
+}

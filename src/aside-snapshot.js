@@ -1,7 +1,7 @@
 // Runs in the driver's local REPL, not in the page. Protected tabs expose the
 // visible UI through Aside's snapshots and locators; never inject page code or
 // read form values, hidden content, clipboard data or the tab's full markup.
-const snapshotAccount = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
+const snapshotAccount = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]';
 const snapshotEditor = 'rich-textarea .ql-editor[role="textbox"][contenteditable="true"]';
 
 function snapshotRequire(ok) {
@@ -37,7 +37,7 @@ async function snapshotIdentity(chat, deadline, expected) {
   }
   const account = chat.locator(snapshotAccount);
   snapshotRequire(await account.count() === 1 && await account.isVisible());
-  const label = await account.getAttribute("aria-label", { timeout: remainingTime(deadline) });
+  const label = await readAccountLocatorLabel(account, deadline, chat);
   checkLabel(label);
   snapshotRequire(snapshotAddress(chat, expected) === href);
   return { href, label };

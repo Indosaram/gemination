@@ -16,7 +16,7 @@ const html = await Bun.file(join(import.meta.dir, "fixtures/chromium-chat.html")
 const second = { id: "2222222222222222", label: "Second" };
 const first = { id: "1111111111111111", label: "First" };
 const email = "fixture@example.test";
-type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out";
+type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out" | "korean-labelledby-rerender";
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -40,7 +40,17 @@ function interceptLocalPages(screen: Screen = "chat") {
     const tab = this;
     const body = screen === "other account" ? html.replace(email, "wrong@example.test")
       : screen === "captcha" ? html.replace('<div id="turns">', '<form id="captcha-form">Verify</form><div id="turns">')
-      : screen === "signed out" ? '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>' : html;
+      : screen === "signed out" ? '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>'
+      : screen === "korean-labelledby-rerender" ? html
+        .replace(
+          `<a class="mavatar-footer-left" aria-label="Google Account: Fixture (${email})" href="https://accounts.google.com/">Fixture account</a>`,
+          `<a class="mavatar-footer-left" aria-label="Google 계정" aria-labelledby="ogb-name ogb-tier" href="https://accounts.google.com/">Account</a><span id="ogb-name">Google 계정: Fixture (${email})</span><span id="ogb-tier">Ultra</span>`,
+        )
+        .replace(
+          "if (fresh) window.history.pushState({},'',location.pathname + '/fixture-chat');",
+          "if (fresh) { window.history.pushState({},'',location.pathname + '/fixture-chat'); document.querySelector('#turns').replaceChildren(); showTurn(prompt, reply); }",
+        )
+      : html;
     tab.on("Fetch.requestPaused", raw => {
       const { requestId, resourceType } = z.object({ requestId: z.string(), resourceType: z.string() }).parse(raw);
       void tab.send("Fetch.fulfillRequest", { requestId, responseCode: 200,
@@ -174,5 +184,15 @@ for (const kind of kinds) {
       await pipe.close();
       await removeMockCliDir(dir);
     }
+  }, 60_000);
+  test(`${kind}: resolves Korean aria-labelledby account links and re-rendered tool-less fresh turns`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-ko-"));
+    const launch = fixtureLaunch(executable, dir, headless);
+    const request = { prompt: "korean plain prompt", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown"), includeConversation: true };
+    using fixture = interceptLocalPages("korean-labelledby-rerender");
+    try {
+      const reply = await runDriver(request, AbortSignal.timeout(45_000), new ChromiumSession(launch, email));
+      expect(reply).toMatchObject({ text: "Read: korean plain prompt", sends: 1 });
+    } finally { await removeMockCliDir(dir); }
   }, 60_000);
 }

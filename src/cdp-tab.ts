@@ -13,7 +13,7 @@ export type Role = { readonly role: string; readonly name: RegExp };
 function needsLogin() {
   const visible = (node: Element) => !node.closest('[inert], [aria-hidden="true"]') && getComputedStyle(node).visibility === "visible" && [...node.getClientRects()].some(r => r.width > 0 && r.height > 0);
   if ([...document.querySelectorAll('iframe[src^="https://accounts.google.com/"][src*="challenge"]')].some(visible)) return true;
-  return !document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]') &&
+  return !document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]') &&
     [...document.querySelectorAll('a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://accounts.google.com/v3/signin/"]')].some(visible);
 }
 // Terminal across all owned tabs, including while another tab is cleaning up.

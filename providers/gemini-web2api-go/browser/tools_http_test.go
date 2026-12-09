@@ -234,7 +234,7 @@ func TestPromptKeepsShellOutputAfterTheCodexHeader(t *testing.T) {
 	readCompletion(t, response, body)
 	assertOrderedPromptParts(t, g.prompt(t), []string{
 		"[Assistant called tool `shell` with arguments {\"command\":\"run\"}]",
-		"[Tool result for shell]: ✅ 命令成功（exit 0）。输出：\nProcess exited with code 1\nOutput:\nsecond",
+		"[Tool result for shell]: ✅ Command succeeded (exit 0). Output:\nProcess exited with code 1\nOutput:\nsecond",
 		"And now?",
 	})
 }
@@ -260,7 +260,7 @@ func TestPromptKeepsAnEmptyToolResultOutcomeUnknown(t *testing.T) {
 		readCompletion(t, response, body)
 		prompt := g.prompt(t)
 		assertOrderedPromptParts(t, prompt, []string{
-			"[Tool result for write_file]: ⚠️ 工具没有返回任何内容，无法确认动作是否生效。",
+			"[Tool result for write_file]: ⚠️ Tool returned no output; outcome is unconfirmed.",
 			"And now?",
 		})
 		if strings.Contains(prompt, "✅") {
@@ -365,5 +365,74 @@ func TestSSEFramesCompletedTextAndAllowedToolCalls(t *testing.T) {
 	assertLookupCall(t, calls[0].ToolCall, "雪")
 	if reason := chunks[3].Choices[0].FinishReason; reason == nil || *reason != "tool_calls" {
 		t.Fatalf("stream finish frame = %q", frames[3])
+	}
+}
+
+func TestChatNormalizesOptionalNullArgumentsSequentialCallsAndZeroParamTools(t *testing.T) {
+	defs := fileToolDefinitions + `,{"type":"function","function":{"name":"status"}}` +
+		`,{"type":"function","function":{"name":"annotate","parameters":{"type":"object","properties":{"note":{"type":["string","null"]}}}}}`
+	tests := []struct {
+		name, reqExtra, reply, wantName, wantArgs, wantNote string
+	}{
+		{
+			name:     "strips optional nulls while preserving large int",
+			reply:    boundCall("seek", `{"offset":9007199254740993,"whence":null}`),
+			wantName: "seek", wantArgs: `{"offset":9007199254740993}`,
+		},
+		{
+			name:     "strips optional null properties on list",
+			reply:    boundCall("list", `{"depth":2,"after":null,"ratio":null,"name":null,"tags":null}`),
+			wantName: "list", wantArgs: `{"depth":2}`,
+		},
+		{
+			name:     "preserves explicit null when nullable",
+			reply:    boundCall("annotate", `{"note":null}`),
+			wantName: "annotate", wantArgs: `{"note":null}`,
+		},
+		{
+			name:     "rejects null for required property",
+			reply:    boundCall("read", `{"path":null}`),
+			wantNote: `[Gemination did not run tool call "read": arguments.path must be string]`,
+		},
+		{
+			name:     "rejects null for undeclared additional property",
+			reply:    boundCall("read", `{"path":"a.txt","extra":null}`),
+			wantNote: `[Gemination did not run tool call "read": arguments has unexpected property "extra"]`,
+		},
+		{
+			name:     "parallel_tool_calls false takes first valid call instead of 502",
+			reqExtra: `,"parallel_tool_calls":false`,
+			reply:    boundCall("read", `{"path":"a.txt"}`) + "\n\n" + boundCall("status", `{}`),
+			wantName: "read", wantArgs: `{"path":"a.txt"}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := startTestGateway(t, driverPlan{Reply: tc.reply})
+			req := strings.TrimSuffix(toolChat(defs, "Run tools."), "}") + tc.reqExtra + "}"
+			resp, body := g.chat(t, req)
+			choice := readCompletion(t, resp, body)
+			if tc.wantNote != "" {
+				if len(choice.Message.ToolCalls) != 0 || choice.Message.Content == nil || *choice.Message.Content != tc.wantNote {
+					t.Fatalf("expected rejection note %q, got %+v", tc.wantNote, choice)
+				}
+				return
+			}
+			if choice.FinishReason != "tool_calls" || len(choice.Message.ToolCalls) != 1 {
+				t.Fatalf("expected 1 tool call, got %+v", choice)
+			}
+			got := choice.Message.ToolCalls[0].Function
+			if got.Name != tc.wantName || got.Arguments != tc.wantArgs {
+				t.Fatalf("got %s(%s), want %s(%s)", got.Name, got.Arguments, tc.wantName, tc.wantArgs)
+			}
+		})
+	}
+
+	gZero := startTestGateway(t, driverPlan{Reply: boundCall("status", `{}`)})
+	resp, body := gZero.chat(t, toolChat(defs, "Check status."))
+	choice := readCompletion(t, resp, body)
+	if len(choice.Message.ToolCalls) != 1 || choice.Message.ToolCalls[0].Function.Name != "status" ||
+		!strings.Contains(gZero.prompt(t), `"parameters": {`) || strings.Contains(gZero.prompt(t), `"parameters": null`) {
+		t.Fatalf("expected default object schema for zero-param tool, prompt=%q choice=%+v", gZero.prompt(t), choice)
 	}
 }

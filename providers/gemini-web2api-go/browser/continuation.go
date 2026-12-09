@@ -105,6 +105,7 @@ func (s submission) transcriptKey(history []requestMessage, mode *webModeChoice)
 			// escapes, whitespace and object key order without rounding number literals.
 			msg.ToolCalls = slices.Clone(msg.ToolCalls)
 			for i := range msg.ToolCalls {
+				msg.ToolCalls[i].Index = nil
 				fn := &msg.ToolCalls[i].Function
 				args, ok := receiptObject([]byte(fn.Arguments), false)
 				if !ok {

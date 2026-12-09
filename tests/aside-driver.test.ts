@@ -138,14 +138,17 @@ function chatTurns(): ChatTurns {
 // address is the document's live location; a click mounts the submitted turn
 // unless send reports that the tab left this chat first.
 function evaluateInPage<T>(read: (input: never) => T, href: string, {
-  label = "Google Account: Example (" + email + ")", input, send, ready, now = Date.now, document, globals, chat = chatTurns(), address = () => href, world = "main",
+  label = "Google Account: Example (" + email + ")", ariaLabelledBy, labelledBy, input, send, ready, now = Date.now, document, globals, chat = chatTurns(), address = () => href, world = "main",
 }: {
-  label?: string | null; input?: unknown; send?: () => boolean | void; ready?: () => boolean;
+  label?: string | null; ariaLabelledBy?: string | null;
+  labelledBy?: Readonly<Record<string, { readonly text: string; readonly inChat?: boolean }>>;
+  input?: unknown; send?: () => boolean | void; ready?: () => boolean;
   now?: () => number; document?: object; globals?: object; chat?: ChatTurns; address?: () => string;
   world?: PageWorld;
 } = {}): T {
-  const selector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]';
-  const account = label === null ? null : { getAttribute: (name: string) => name === "aria-label" ? label : null };
+  const account = label === null && ariaLabelledBy == null ? null : {
+    getAttribute: (name: string) => name === "aria-label" ? label : name === "aria-labelledby" ? (ariaLabelledBy ?? null) : null,
+  };
   const click = () => {
     if (send?.() !== false) chat.ask((input as { prompt?: string } | undefined)?.prompt ?? "");
   };
@@ -157,7 +160,15 @@ function evaluateInPage<T>(read: (input: never) => T, href: string, {
   const page = {
     get [symbols.for("gemination.verifiedTurn")]() { return chat.bindings[world]; },
     set [symbols.for("gemination.verifiedTurn")](binding: unknown) { chat.bindings[world] = binding; },
-    querySelector: (candidate: string) => candidate === selector ? account : null,
+    getElementById: (id: string) => {
+      const target = labelledBy?.[id];
+      if (!target) return null;
+      return {
+        textContent: target.text,
+        closest: (selector: string) => target.inChat && selector.includes("user-query") ? {} : null,
+      };
+    },
+    querySelector: (candidate: string) => candidate.startsWith("a.mavatar-footer-left") ? account : null,
     querySelectorAll: (candidate: string): object[] => {
       const turns = chat.select(candidate, page);
       if (turns) return turns;
@@ -319,6 +330,102 @@ test.each([
   const browserState = settlingState(labels, seen);
   await pageScript.runInNewContext(browserState);
   await expect(browserState.gemination!.prepare()).rejects.toThrow(error);
+  expect(seen).toEqual({ fills: 0, clicks: 0, closed: 1 });
+});
+
+type LabelledByMap = Readonly<Record<string, { readonly text: string; readonly inChat?: boolean }>>;
+
+function labelledByState({ directLabel = "Google 계정", frames, waitOnLabelledBy = true, failPoll }: {
+  readonly directLabel?: string | null;
+  readonly frames: readonly LabelledByMap[];
+  readonly waitOnLabelledBy?: boolean;
+  readonly failPoll?: boolean;
+}): { state: PageState; seen: Settling; advance: () => void } {
+  let step = 0;
+  const seen: Settling = { fills: 0, clicks: 0, closed: 0 };
+  const current = () => frames[Math.min(step, frames.length - 1)] ?? {};
+  const state: PageState = {
+    URL,
+    setTimeout,
+    clearTimeout,
+    request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    snapshot: () => ({ tree: "", diff: "" }),
+    openTab: (url: string) => ({
+      url: () => url,
+      evaluate: <T>(read: (input: never) => T, input?: unknown, options?: EvaluateOptions) =>
+        evaluateInPage(read, url, {
+          ...options, input, label: directLabel, ariaLabelledBy: Object.keys(current()).join(" "), labelledBy: current(),
+          send: () => { seen.clicks++; },
+        }),
+      locator: (selector: string) => {
+        const idMatch = selector.match(/^\[id="([^"]+)"\]$/);
+        const scopedMatch = selector.match(/user-query \[id="([^"]+)"\]/);
+        return {
+          waitFor: ({ timeout }: { timeout?: number } = {}) => {
+            if (!waitOnLabelledBy && selector.includes("[aria-label$=")) throw new Error(`Timeout ${timeout}ms exceeded`);
+            if (failPoll && selector.includes("[aria-label$=")) {
+              step = Math.max(step, 0);
+            }
+          },
+          count: () => {
+            if (idMatch?.[1] !== undefined) return current()[idMatch[1]] ? 1 : 0;
+            if (scopedMatch?.[1] !== undefined) return current()[scopedMatch[1]]?.inChat ? 1 : 0;
+            return 0;
+          },
+          getAttribute: (name: string) => {
+            if (!selector.startsWith("a.mavatar-footer-left")) return null;
+            if (name === "aria-label") return directLabel;
+            if (name === "aria-labelledby") return Object.keys(current()).join(" ");
+            return null;
+          },
+          textContent: () => (idMatch?.[1] !== undefined ? current()[idMatch[1]]?.text : null) ?? null,
+        };
+      },
+      getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => { seen.fills++; } }),
+      keyboard: { insertText: () => {} },
+    }),
+    closeTab: () => { seen.closed++; },
+  };
+  return { state, seen, advance: () => { step++; } };
+}
+
+test("accepts aria-label='Google 계정' when aria-labelledby resolves this account across split header nodes", async () => {
+  const { state, seen } = labelledByState({
+    frames: [{
+      "ogb-name": { text: `Google 계정: 홍길동 (${email})` },
+      "ogb-tier": { text: "Ultra" },
+    }],
+  });
+  await pageScript.runInNewContext(state);
+  if (!state.gemination) throw new Error("page program missing");
+  expect(await state.gemination.prepare()).toBe(true);
+  expect(seen).toEqual({ fills: 1, clicks: 0, closed: 0 });
+});
+
+test("waits within the account window when aria-labelledby hydrates from placeholder text to this account", async () => {
+  const { state, seen, advance } = labelledByState({
+    frames: [
+      { "ogb-name": { text: "Google 계정" } },
+      { "ogb-name": { text: `Google 계정: 홍길동 (${email})` } },
+    ],
+  });
+  await pageScript.runInNewContext(state);
+  if (!state.gemination) throw new Error("page program missing");
+  setTimeout(advance, 30);
+  expect(await state.gemination.prepare()).toBe(true);
+  expect(seen).toEqual({ fills: 1, clicks: 0, closed: 0 });
+});
+
+test.each<{ readonly scenario: string; readonly directLabel: string | null; readonly frame: LabelledByMap }>([
+  { scenario: "points inside user-query", directLabel: "Google 계정", frame: { "ogb-spoof": { text: `Spoof (${email})`, inChat: true } } },
+  { scenario: "conflicts with another address in aria-label", directLabel: "Google Account (other@example.org)", frame: { "ogb-name": { text: `Real (${email})` } } },
+  { scenario: "names another account after wait", directLabel: null, frame: { "ogb-name": { text: "Other (other@example.org)" } } },
+])("fails closed with account_mismatch when aria-labelledby $scenario", async ({ directLabel, frame }) => {
+  const { state, seen } = labelledByState({ directLabel, frames: [frame], waitOnLabelledBy: false });
+  await pageScript.runInNewContext(state);
+  if (!state.gemination) throw new Error("page program missing");
+  await expect(state.gemination.prepare()).rejects.toThrow("account_mismatch");
   expect(seen).toEqual({ fills: 0, clicks: 0, closed: 1 });
 });
 
@@ -3635,13 +3742,19 @@ test.each(["progress", "after progress", "final reply"] as const)("refuses anoth
   expect(page.trace.frames).toEqual([]);
 });
 
-test.each([
+test.each<{
+  readonly scenario: string;
+  readonly started: boolean;
+  readonly move: string;
+  readonly prompt: string;
+  readonly links?: readonly string[];
+}>([
   { scenario: "after Gemini starts the submitted response", started: true, move: "same document", prompt: "another prompt" },
   { scenario: "after Gemini starts the submitted response", started: true, move: "new document", prompt: "another prompt" },
   { scenario: "before Gemini adds the submitted response", started: false, move: "same document", prompt: "another prompt" },
-  { scenario: "with the same prompt after Gemini shows the submitted turn", started: false, move: "same document", prompt: "fixture" },
-])("refuses another chat's first ID and reply when the fresh tab opens it $scenario ($move)", async ({ started, move, prompt }) => {
-  const page = historyPage({ fresh: true });
+  { scenario: "from the sidebar with the same prompt after Gemini shows the submitted turn", started: false, move: "same document", prompt: "fixture", links: [savedRoot + "/another-chat"] },
+])("refuses another chat's first ID and reply when the fresh tab opens it $scenario ($move)", async ({ started, move, prompt, links }) => {
+  const page = historyPage({ fresh: true, links });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
   await submitPage(page.state);
@@ -3693,16 +3806,19 @@ test.each(Object.entries(scriptRefusals))("reports an Aside %s script refusal wi
 });
 
 // Gemini renders a fresh chat's conversation again as it assigns the chat's ID.
-// Equal text is not identity: a plain prompt still needs the very user turn this
-// Send mounted. A tool request's prompt carries its nonce, which no other chat
-// can display, so its turn is followed to the element Gemini renders in its
-// place in the same chat.
+// Once the original turn leaves the document, the chat stays on its newly
+// assigned path with only this turn, the prompt (including any tool nonce)
+// matches exactly, and no later turn exists, both plain and tool turns follow
+// the re-rendered turn in that same chat.
 const toolNonce = "gm-" + "0123456789abcdef".repeat(2);
 const toolPrompt = `Run the tool.\n{"nonce": "${toolNonce}"}`;
 const replies = (page: { trace: { frames: string[] } }) =>
   page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 ")).map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)));
 
-test.each([false, true])("fails closed when a plain request's turn is mounted again, as a re-rendered conversation would be (answer started %p)", async started => {
+test.each([
+  { scenario: "after its answer streamed at the chat root", started: true },
+  { scenario: "before its answer started", started: false },
+])("reads a plain request's reply when Gemini renders its turn again in the chat it assigns $scenario", async ({ started }) => {
   const page = historyPage({ fresh: true });
   page.view.answered = false;
   await pageScript.runInNewContext(page.state);
@@ -3710,9 +3826,31 @@ test.each([false, true])("fails closed when a plain request's turn is mounted ag
   if (started) page.transcript.push(element("div", "new answer"));
   page.view.href = savedRoot + "/" + savedId;
   page.transcript.splice(0, page.transcript.length, userTurn("fixture"), element("div", "new answer"));
-  await expect(page.state.gemination!.finish()).rejects.toThrow("conversation_mismatch");
-  expect({ frames: page.trace.frames, mismatch: page.state.gemination!.mismatch })
-    .toEqual({ frames: [], mismatch: { step: "read_reply", check: "turn_replaced" } });
+  const api = page.state.gemination;
+  if (!api) throw new Error("page program missing");
+  await api.finish();
+  expect({ replies: replies(page), sends: page.trace.sends.length, mismatch: api.mismatch })
+    .toEqual({ replies: [{ text: "new answer", conversation: { id: savedId, turns: 1 } }], sends: 1, mismatch: undefined });
+});
+
+test.each([
+  { scenario: "shows different prompt text", href: savedRoot + "/" + savedId, turns: () => [userTurn("other fixture"), element("div", "new answer")], check: "turn_text_differs" },
+  { scenario: "follows an earlier turn", href: savedRoot + "/" + savedId, turns: () => [userTurn("earlier"), element("div", "earlier answer"), userTurn("fixture"), element("div", "new answer")], check: "turn_replaced" },
+  { scenario: "is followed by another question", href: savedRoot + "/" + savedId, turns: () => [userTurn("fixture"), element("div", "new answer"), userTurn("next question")], check: "turn_replaced" },
+  { scenario: "appears before Gemini assigns a chat ID", href: savedRoot, turns: () => [userTurn("fixture"), element("div", "new answer")], check: "turn_replaced" },
+])("refuses a plain request's turn rendered again when it $scenario", async ({ href, turns, check }) => {
+  const page = historyPage({ fresh: true });
+  page.view.answered = false;
+  await pageScript.runInNewContext(page.state);
+  await submitPage(page.state);
+  page.transcript.push(element("div", "new answer"));
+  page.view.href = href;
+  page.transcript.splice(0, page.transcript.length, ...turns());
+  const api = page.state.gemination;
+  if (!api) throw new Error("page program missing");
+  await expect(api.finish()).rejects.toThrow("conversation_mismatch");
+  expect({ frames: page.trace.frames, sends: page.trace.sends.length, mismatch: api.mismatch })
+    .toEqual({ frames: [], sends: 1, mismatch: { step: "read_reply", check } });
 });
 
 test.each([

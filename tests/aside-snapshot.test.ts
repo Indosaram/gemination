@@ -368,3 +368,22 @@ test("protected cancellation stops an ordinary picker selection already waiting 
   expect(browser.fills).toEqual([]);
   expect(browser.sends).toEqual([]);
 });
+
+test("protected path resolves aria-labelledby on a localized 'Google 계정' link", async () => {
+  const browser = new FixtureBrowser();
+  const opened = browser.open.bind(browser);
+  browser.open = url => {
+    const tab = opened(url);
+    const link = tab.document.querySelector("a.mavatar-footer-left");
+    if (!link) throw new Error("account link missing");
+    link.setAttribute("aria-label", "Google 계정");
+    link.setAttribute("aria-labelledby", "ogb-account ogb-tier");
+    link.insertAdjacentHTML("afterend", `<span id="ogb-account">Google 계정: Tester (${account})</span><span id="ogb-tier">Ultra</span>`);
+    return tab;
+  };
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(replies(frames)).toEqual([`GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}`]);
+});

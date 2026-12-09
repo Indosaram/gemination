@@ -77,7 +77,7 @@ const settleBudget = 3_000;
 // Gemini marks a response's footer complete once it has finished writing it.
 // The mark need not be displayed, so waits require it attached.
 const replyComplete = ".response-footer.complete";
-const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기))$/i;
+const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기)|停止(?:回應|回答|生成)?)$/i;
 // A dedicated Chromium profile has one login, at /u/0. The slot is only
 // a route: the visible account and the document that clicks Send prove identity.
 async function asideAccountId() {
@@ -252,6 +252,8 @@ async function chatStarted(chat, deadline) {
   return false;
 }
 
+const accountSelector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]';
+
 // Throws account_mismatch unless the account link's label names this account.
 function checkLabel(label) {
   const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
@@ -261,21 +263,69 @@ function checkLabel(label) {
 // A tab the request just opened can show another account, or no address, on its
 // account link before it names the signed-in account. Before anything is entered
 // there, wait within the account window for a link whose label ends with this
-// account's address. Google shows addresses in lower case; another case only
-// waits out the window before the case-insensitive check. A link that never
-// names this account still ends the request with account_mismatch.
+// account's address (or exposes aria-labelledby so readAccountLocatorLabel can
+// settle its text targets). Google shows addresses in lower case; another case
+// only waits out the window before the case-insensitive check. A link that
+// never names this account still ends the request with account_mismatch.
 async function settleAccountLink(until, deadline) {
   const address = ("(" + request.email + ")").replace(/["\\]/g, "\\$&");
-  const named = tab.locator(`a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"]`);
+  const named = tab.locator(`a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]`);
   const wait = Math.min(until - Date.now(), remainingTime(deadline));
-  if (wait <= 0) return;
+  if (wait <= 0) return false;
   try {
     await named.waitFor({ state: "visible", timeout: wait });
+    return true;
   } catch (error) {
     if (!isTimeout(error)) throw error;
     checkGooglePage(tab.url());
     remainingTime(deadline);
+    return false;
   }
+}
+
+// Resolves the account link's accessible label from aria-label and WAI-ARIA
+// aria-labelledby, ignoring any labelledby targets inside user/assistant turns
+// or the composer, and rejecting conflicting email addresses.
+async function readAccountLocatorLabel(account, deadline = actionDeadline, chat = tab, settleUntil = undefined) {
+  let direct = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline, chat);
+  if (direct && /\(([^()\s]+@[^()\s]+)\)\s*$/.test(direct)) return direct;
+  if (typeof account.getAttribute !== "function") return direct;
+  const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+  const unsafeScope = id => 'user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
+  const resolveOnce = async () => {
+    const rawIds = await beforeDeadline(timeout => account.getAttribute("aria-labelledby", { timeout }), deadline, chat);
+    const ids = typeof rawIds === "string" && rawIds !== direct
+      ? rawIds.trim().split(/\s+/).filter(id => /^[\w:-]+$/.test(id))
+      : [];
+    const parts = [];
+    for (const id of ids) {
+      const item = chat.locator('[id="' + id + '"]');
+      if (typeof item.textContent !== "function") continue;
+      if (await withinDeadline(() => item.count(), deadline) !== 1) continue;
+      if (await withinDeadline(() => chat.locator(unsafeScope(id)).count(), deadline) !== 0) continue;
+      const text = ((await beforeDeadline(timeout => item.textContent({ timeout }), deadline, chat)) ?? "").replace(/\s+/g, " ").trim();
+      if (text) parts.push(text);
+    }
+    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+    if (emails.length > 1) return { label: null, conflict: true };
+    return {
+      label: candidates.find(emailOf) ?? (parts.join(" ") || direct),
+      email: emails[0],
+      conflict: false,
+    };
+  };
+  let observed = await resolveOnce();
+  while (settleUntil !== undefined && !observed.conflict && observed.email !== request.email) {
+    const wait = Math.min(100, settleUntil - Date.now(), remainingTime(deadline));
+    if (wait <= 0) break;
+    await new Promise(resolve => setTimeout(resolve, wait));
+    checkGooglePage(chat.url());
+    remainingTime(deadline);
+    direct = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline, chat);
+    observed = await resolveOnce();
+  }
+  return observed.label;
 }
 
 // settle is for the first check in a tab the request just opened, before any
@@ -283,13 +333,14 @@ async function settleAccountLink(until, deadline) {
 async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline, settle = false) {
   const until = Date.now() + 12_000;
   checkAddress(tab.url(), freshChat, expectedHref);
-  const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat ? Math.min(12_000, timeout) : timeout }), deadline);
+  const account = tab.locator(accountSelector);
+  await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat || settle ? Math.min(12_000, timeout) : timeout }), deadline);
+  let settled = false;
   if (settle) {
-    await settleAccountLink(until, deadline);
+    settled = await settleAccountLink(until, deadline);
     checkAddress(tab.url(), freshChat, expectedHref);
   }
-  const label = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline);
+  const label = await readAccountLocatorLabel(account, deadline, tab, settle && settled ? until : undefined);
   checkLabel(label);
 }
 
@@ -306,11 +357,25 @@ const isolatedWorld = { world: "isolated" };
 async function readDocument(chat, deadline) {
   if (usingSnapshots) return withinDeadline(() => snapshotIdentity(chat, deadline), deadline);
   const current = await beforeDeadline(() => evaluateBeforeDeadline(() => chat.evaluate(selector => {
-    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+    const label = (() => {
+      if (!account) return undefined;
+      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+      const direct = account.getAttribute("aria-label");
+      const rawIds = account.getAttribute("aria-labelledby");
+      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+      const parts = ids.map(id => document.getElementById?.(id))
+        .filter(node => node && !node.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+        .map(node => (node.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+      if (emails.length > 1) return null;
+      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+    })();
     const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
       !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
       Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
-    return { href: location.href, label: account?.getAttribute("aria-label"), challenge };
+    return { href: location.href, label, challenge };
   }, challengeSelector, isolatedWorld), deadline), deadline, chat);
   if (current.challenge) {
     googleSorry = true;
@@ -416,8 +481,22 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   const state = await evaluateBeforeDeadline(() => locator.evaluate((node, expected) => {
     const page = node.ownerDocument;
     const view = page.defaultView;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-    const state = { href: page.location.href, account: account?.getAttribute("aria-label") };
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+    const label = (() => {
+      if (!account) return undefined;
+      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+      const direct = account.getAttribute("aria-label");
+      const rawIds = account.getAttribute("aria-labelledby");
+      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+      const parts = ids.map(id => page.getElementById?.(id))
+        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+      if (emails.length > 1) return null;
+      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+    })();
+    const state = { href: page.location.href, account: label };
     if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
         !item.closest('[aria-hidden="true"], [inert]') && view?.getComputedStyle(item).visibility === "visible" &&
         Array.from(item.getClientRects()).some(rect => rect.width > 0 && rect.height > 0))) return { ...state, challenge: true };
@@ -490,7 +569,21 @@ async function openLevels(deadline, location, forRestore) {
   // Bind all levels, the owning mode and the account to the same DOM read.
   const observed = usingSnapshots ? await withinDeadline(() => snapshotLevels(menu, deadline), deadline) : await evaluateBeforeDeadline(() => first.evaluate((node, menuId) => {
     const page = node.ownerDocument;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+    const resolvedAccountLabel = (() => {
+      if (!account) return undefined;
+      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+      const direct = account.getAttribute("aria-label");
+      const rawIds = account.getAttribute("aria-labelledby");
+      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+      const parts = ids.map(id => page.getElementById?.(id))
+        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+      if (emails.length > 1) return null;
+      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+    })();
     const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
     const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
     const menu = page.getElementById(menuId);
@@ -500,7 +593,7 @@ async function openLevels(deadline, location, forRestore) {
     })) : [];
     const mode = row?.getAttribute("aria-controls") === menuId && checked.length === 1 ? checked[0].getAttribute("data-mode-id") : undefined;
     const bound = page[Symbol.for("gemination.rootRestoration")];
-    return { href: page.location.href, label: account?.getAttribute("aria-label"), mode, levels, rootToken: bound && !bound.moved ? bound.token : undefined };
+    return { href: page.location.href, label: resolvedAccountLabel, mode, levels, rootToken: bound && !bound.moved ? bound.token : undefined };
   }, menu), deadline);
   const { levels } = observed;
   const labels = new Set(levels.map(level => level.label));
@@ -517,10 +610,24 @@ function readMode(node, includeDocument) {
   };
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
-  const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+  const accountLabel = (() => {
+    if (!account) return undefined;
+    const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+    const direct = account.getAttribute("aria-label");
+    const rawIds = account.getAttribute("aria-labelledby");
+    const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+    const parts = ids.map(id => page.getElementById?.(id))
+      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+      .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+    if (emails.length > 1) return null;
+    return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+  })();
   // The token of a cleanup tab's bound root document, until it navigates.
   const bound = page[Symbol.for("gemination.rootRestoration")];
-  return { ...mode, href: page.location.href, account: account?.getAttribute("aria-label"), rootToken: bound && !bound.moved ? bound.token : undefined };
+  return { ...mode, href: page.location.href, account: accountLabel, rootToken: bound && !bound.moved ? bound.token : undefined };
 }
 
 function observeMode(item, withDocument, deadline) {
@@ -646,8 +753,22 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     label: restoring ? undefined : wanted.label, level: restoring?.level?.selected };
   const current = usingSnapshots ? await withinDeadline(() => snapshotPickerOption(target, expected, clickDeadline, Boolean(restoring)), clickDeadline) : await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
     const page = node.ownerDocument;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-    const state = { href: page.location.href, account: account?.getAttribute("aria-label"), clicked: false };
+    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+    const resolvedAccountLabel = (() => {
+      if (!account) return undefined;
+      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+      const direct = account.getAttribute("aria-label");
+      const rawIds = account.getAttribute("aria-labelledby");
+      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+      const parts = ids.map(id => page.getElementById?.(id))
+        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+      if (emails.length > 1) return null;
+      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+    })();
+    const state = { href: page.location.href, account: resolvedAccountLabel, clicked: false };
     const view = page.defaultView;
     if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
         !item.closest('[aria-hidden="true"], [inert]') && view?.getComputedStyle(item).visibility === "visible" &&
@@ -959,13 +1080,26 @@ async function openRootTab() {
   checkGooglePage(tab.url());
   // The account link shows once Gemini has loaded. This wait only paces the
   // read below, which checks the document it binds.
-  const account = tab.locator('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
+  const account = tab.locator(accountSelector);
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
   if (usingSnapshots) return withinDeadline(() => watchSnapshotRoot(tab, actionDeadline));
   const roots = accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
   const bound = await evaluateBeforeDeadline(() => tab.evaluate(({ email, roots, selector }) => {
-    const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-    const label = link?.getAttribute("aria-label");
+    const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+    const label = (() => {
+      if (!link) return undefined;
+      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+      const direct = link.getAttribute("aria-label");
+      const rawIds = link.getAttribute("aria-labelledby");
+      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+      const parts = ids.map(id => document.getElementById?.(id))
+        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+      if (emails.length > 1) return null;
+      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+    })();
     const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
       !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
       Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
@@ -1095,8 +1229,22 @@ function inspectTurn(root, spec) {
     return draftText(editor)?.replace(/\r\n/g, "\n") === spec.prompt.replace(/\r\n/g, "\n");
   }
 
-  const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-  const identity = { href: location.href, label: account?.getAttribute("aria-label") };
+  const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+  const resolvedAccount = (() => {
+    if (!account) return undefined;
+    const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+    const direct = account.getAttribute("aria-label");
+    const rawIds = account.getAttribute("aria-labelledby");
+    const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+    const parts = ids.map(id => document.getElementById?.(id))
+      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+      .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
+    if (emails.length > 1) return null;
+    return candidates.find(emailOf) ?? (parts.join(" ") || direct);
+  })();
+  const identity = { href: location.href, label: resolvedAccount };
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
     Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
@@ -1160,11 +1308,12 @@ function inspectTurn(root, spec) {
         // its own chat: the element Send mounted left the document, the one
         // before the response is new since Send, the chat path is the one the
         // first navigation after Send fixed, the chat holds exactly this many
-        // turns, and the prompt carries this request's nonce, which no other
-        // chat can display. The displayed prompt and the absence of a later
-        // question are checked below, as for the element Send mounted.
-        const marked = typeof spec.nonce === "string" && /^gm-[a-f0-9]{32}$/.test(spec.nonce) && spec.prompt.includes(spec.nonce);
-        if (!marked || bound.query.isConnected || !query?.matches("user-query") || !bound.earlier || bound.earlier.has(query) ||
+        // turns, and when a tool nonce was issued the prompt still holds it.
+        // The displayed prompt and the absence of a later question are checked
+        // below, as for the element Send mounted.
+        const invalidNonce = spec.nonce !== undefined &&
+          (typeof spec.nonce !== "string" || !/^gm-[a-f0-9]{32}$/.test(spec.nonce) || !spec.prompt.includes(spec.nonce));
+        if (invalidNonce || bound.query.isConnected || !query?.matches("user-query") || !bound.earlier || bound.earlier.has(query) ||
             !bound.chatPath || turns !== whole || document.querySelectorAll("user-query").length !== whole) {
           return mismatch("turn_replaced");
         }
@@ -1456,7 +1605,7 @@ async function openSavedChat() {
   // A tab that opens after cancellation started waits for nothing: cancel
   // reads it for Google's refusal as soon as this operation stops.
   active();
-  await verifyAccount(false);
+  await verifyAccount(false, savedHref, actionDeadline, true);
   const opened = await readPicker(() => true, { original });
   canResume &&= opened.levels !== undefined;
 }

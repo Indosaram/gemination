@@ -15,6 +15,59 @@ import (
 	"unicode/utf8"
 )
 
+// normalizeArguments strips explicit null fields for declared optional
+// properties whose schema forbids null while preserving required nulls,
+// undeclared keys, and exact numeric literals.
+func normalizeArguments(schema json.RawMessage, arguments string) string {
+	if !present(schema) {
+		return arguments
+	}
+	var rules any
+	var fields map[string]json.RawMessage
+	if decodeExact(schema, &rules) != nil || decodeExact([]byte(arguments), &fields) != nil || len(fields) == 0 {
+		return arguments
+	}
+	rulesMap, ok := rules.(map[string]any)
+	if !ok {
+		return arguments
+	}
+	props, ok := rulesMap["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
+		return arguments
+	}
+	required := make(map[string]bool)
+	if reqList, ok := rulesMap["required"].([]any); ok {
+		for _, name := range reqList {
+			if key, ok := name.(string); ok {
+				required[key] = true
+			}
+		}
+	}
+	dropped := false
+	for key, raw := range fields {
+		if required[key] || !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		propRules, declared := props[key]
+		if declared && checkValue(propRules, nil, "arguments."+key) != "" {
+			delete(fields, key)
+			dropped = true
+		}
+	}
+	if !dropped {
+		return arguments
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return arguments
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, encoded) != nil {
+		return arguments
+	}
+	return compact.String()
+}
+
 // checkArguments reports why arguments break a tool's parameters schema, or
 // "" when they fit. It applies the keywords tool schemas rely on: type, enum,
 // const, properties, required, additionalProperties, items, minimum, maximum,

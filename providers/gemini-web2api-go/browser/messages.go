@@ -10,16 +10,21 @@ import (
 )
 
 type requestMessage struct {
-	Role             string          `json:"role"`
-	Content          any             `json:"content"`
-	Name             string          `json:"name"`
-	Refusal          *string         `json:"refusal"`
-	Annotations      json.RawMessage `json:"annotations"`
-	ReasoningContent *string         `json:"reasoning_content"`
-	Audio            json.RawMessage `json:"audio"`
-	FunctionCall     json.RawMessage `json:"function_call"`
-	ToolCalls        []app.ToolCall  `json:"tool_calls"`
-	ToolCallID       string          `json:"tool_call_id"`
+	Role                   string          `json:"role"`
+	Content                any             `json:"content"`
+	Name                   string          `json:"name"`
+	Refusal                *string         `json:"refusal"`
+	Annotations            json.RawMessage `json:"annotations"`
+	Reasoning              *string         `json:"reasoning"`
+	ReasoningContent       *string         `json:"reasoning_content"`
+	CacheControl           json.RawMessage `json:"cache_control"`
+	ThinkingBlocks         json.RawMessage `json:"thinking_blocks"`
+	ProviderSpecificFields json.RawMessage `json:"provider_specific_fields"`
+	ProviderOptions        json.RawMessage `json:"providerOptions"`
+	Audio                  json.RawMessage `json:"audio"`
+	FunctionCall           json.RawMessage `json:"function_call"`
+	ToolCalls              []app.ToolCall  `json:"tool_calls"`
+	ToolCallID             string          `json:"tool_call_id"`
 }
 
 func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
@@ -37,7 +42,7 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 			return nil, invalidRequest("Use tool_calls instead of deprecated function_call.")
 		}
 		text, ok := textContent(message.Content)
-		if !ok || (message.Content == nil && message.Refusal == nil && (message.Role != "assistant" || len(message.ToolCalls) == 0)) {
+		if !ok || (message.Content == nil && message.Refusal == nil && message.Role != "tool" && (message.Role != "assistant" || len(message.ToolCalls) == 0)) {
 			return nil, invalidRequest("Message content must be text or text parts. Tool-calling assistants may omit it.")
 		}
 		if text == "" && message.Refusal != nil {
@@ -80,7 +85,12 @@ func formatMessages(messages []requestMessage) ([]map[string]any, *apiError) {
 		messages[i].Content = text
 		messages[i].Refusal = nil
 		messages[i].Annotations = nil
+		messages[i].Reasoning = nil
 		messages[i].ReasoningContent = nil
+		messages[i].CacheControl = nil
+		messages[i].ThinkingBlocks = nil
+		messages[i].ProviderSpecificFields = nil
+		messages[i].ProviderOptions = nil
 		messages[i].Audio = nil
 		messages[i].FunctionCall = nil
 		formatted = append(formatted, entry)

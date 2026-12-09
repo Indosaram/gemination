@@ -72,6 +72,7 @@ export class ChromiumLocator {
   }
   evaluate<A, R>(fn: (node: HTMLElement, arg: A) => R, arg: A) { return this.perform(fn, arg, undefined); }
   getAttribute(name: string, { timeout }: Timing) { return this.perform((node, attr) => node.getAttribute(attr), name, timeout); }
+  textContent({ timeout }: Timing = {}) { return this.perform(node => node.textContent, undefined, timeout); }
   click({ timeout }: Timing) {
     return this.perform(node => {
       node.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -92,10 +93,19 @@ export class ChromiumLocator {
   }
   fill(text: string, { timeout }: Timing) {
     return this.perform((node, expected) => {
-      const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"]');
-      const address = link?.getAttribute("aria-label")?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+      const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
+      const direct = link?.getAttribute("aria-label") ?? null;
+      const rawIds = link?.getAttribute("aria-labelledby") ?? null;
+      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
+      const parts = ids.map(id => document.getElementById(id))
+        .filter((el): el is HTMLElement => Boolean(el && !el.closest('user-query, model-response, message-content, rich-textarea, [role="textbox"]')))
+        .map(el => (el.textContent ?? "").replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      const emailOf = (s: string | null | undefined) => s?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+      const emails = [...new Set([...parts, parts.join(" "), direct].map(emailOf).filter((e): e is string => Boolean(e)))];
+      const address = emails.length === 1 ? emails[0] : undefined;
       const turn = Reflect.get(document, Symbol.for("gemination.verifiedTurn"));
-      if (address?.toLowerCase() !== expected.email || !turn || turn.sent || turn.editor !== node || turn.href !== location.href) throw new Error("unverified_editor");
+      if (address !== expected.email || !turn || turn.sent || turn.editor !== node || turn.href !== location.href) throw new Error("unverified_editor");
       const rect = node.getBoundingClientRect();
       if (!rect.width || !rect.height || getComputedStyle(node).visibility !== "visible" || node.matches(":disabled,[readonly]")) return "not_ready";
       node.focus();
