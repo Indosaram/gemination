@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const fixture = new URL("./fixtures/omp-transport-fixture.js", import.meta.url).pathname;
+const fixture = fileURLToPath(new URL("./fixtures/omp-transport-fixture.js", import.meta.url));
 
 test.each([
   "stock", "stock-capabilities", "capability-error", "bad-contract", "missing-limit", "unset",
