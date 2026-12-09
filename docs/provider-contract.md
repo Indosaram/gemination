@@ -5,6 +5,10 @@ This contract applies to Gemination's **Aside/Chromium browser gateway**, served
 Chat Completions tool loop while the gateway translates requests to Gemini Web.
 The client owns tool execution and approval.
 
+Optional [account pools and proxy bindings](provider-pool.md) use this same
+contract. Pool capabilities retain `backend: "browser"` and add pooling
+metadata; they do not select another OMP adapter or change tool execution.
+
 The separately downloaded `gemini-web2api-go` stock gateway is another backend.
 Its protocol surface, retry policy, and upstream tool parser are not changed by
 this contract. Discover capabilities instead of inferring them from `/v1/models`.
@@ -156,16 +160,25 @@ The fingerprint includes HTTP method, path and JSON bytes with insignificant
 whitespace removed. **Member order, case, escapes and numeric spelling remain
 significant.** This avoids collisions between requests decoded using
 case-insensitive API field names. Exact duplicate JSON members are rejected.
+In pool mode the validated `X-Gemination-Account` pin is included too; changing
+the account pin under the same key is a conflict.
 
 | Request state | Result |
 | --- | --- |
 | New, valid request | Persist a pending marker, invoke the driver, commit the complete response, then deliver it |
 | Same key/body, committed response | Replay stored HTTP status, application headers and body, including original call IDs |
 | Same key, different body | 409 `idempotency_key_conflict`; no browser send |
-| A keyed request holds the namespace lock | 409 `idempotency_in_progress`; no concurrent dispatch |
+| A keyed request holds the relevant lock | 409 `idempotency_in_progress`; no concurrent dispatch of that request |
 | Previous dispatch has no committed result | 409 `idempotency_outcome_unknown`; never resend automatically |
 | Invalid request or proven pre-dispatch failure | No generation recorded; the same key can be retried after correction |
 | Journal unavailable, full, corrupt or commit failed | 503; fail closed without releasing uncommitted tool calls |
+
+Single-account mode preserves its namespace-wide serialization. A pool uses
+bounded request stripes and short store transactions so unrelated requests can
+run on different members. A stripe collision with no record for this key is a
+pre-dispatch 503 `idempotency_journal_busy` with `Retry-After` and
+`X-Should-Retry: true`. An existing pending/unknown request is never made
+retryable by that path.
 
 The first uncertain driver failure preserves its original error and adds
 `X-Gemination-Idempotency: unknown`. A subsequent retry finds the marker and
@@ -183,7 +196,9 @@ timeouts to allow the browser generation to finish.
 
 Records live under `$XDG_STATE_HOME/gemination/requests/<namespace>`, with the same
 state-directory fallback as the browser gateway. Namespace and encryption keys
-are derived from the configured API key and browser account lock identity.
+are derived from the configured API key and browser account lock identity in
+single-account mode. Pool mode uses the stable configured pool ID and API key,
+independent of membership order, account removal or proxy changes.
 Records use AES-GCM with a random nonce and filename binding; filenames do not
 contain the request key. The journal stores a request fingerprint and response,
 not the original prompt.
@@ -192,10 +207,18 @@ not the original prompt.
 | --- | --- |
 | Completed response retention | 24 hours from completion |
 | Uncertain dispatch retention | No automatic expiry |
-| Records per account/API-key namespace | 256 |
-| Storage per namespace | 128 MiB, reserving room for a maximum-size new record |
+| Records per journal namespace | 256 |
+| Single-account namespace storage | 128 MiB, reserving room for a maximum-size new record |
+| Pool namespace storage | 512 MiB, reserving a maximum-size record for every pending request |
 | Delivered response body | At most 8 MiB for a keyed request |
 | Encrypted record | At most 12 MiB |
+
+Pool journal lookup precedes account/model selection. Complete replay remains
+available after removing its original member. Pending records preserve the
+selected alias when known for recovery. Pool native receipts are still scoped
+to the individual account/browser/egress binding, and migrating a new turn
+uses full public history. Every pool request disables internal browser resend
+and early keepalive, including requests without a durable key.
 
 Expired completed records are removed as requests access the journal. A key can
 cause a new generation after its completed retention window ends. Uncertain

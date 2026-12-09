@@ -25,9 +25,13 @@ var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,12
 // its existing behavior. Keyed responses, including SSE, are buffered until
 // the completed response has been persisted; no executable call escapes first.
 func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
+	g.withIdempotency(w, r, g.complete, "")
+}
+
+func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, complete http.HandlerFunc, pin string) {
 	keys := r.Header.Values(idempotencyHeader)
 	if len(keys) == 0 {
-		g.complete(w, r)
+		complete(w, r)
 		return
 	}
 	if len(keys) != 1 || !idempotencyKeyPattern.MatchString(keys[0]) {
@@ -51,18 +55,50 @@ func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, invalidRequest("Keyed requests need one JSON object without duplicate members and within the nesting/entry limit."))
 		return
 	}
+	if g.requests.parallel {
+		sum := sha256.Sum256([]byte(fingerprint + "\x00account:" + pin))
+		fingerprint = hex.EncodeToString(sum[:])
+	}
 	journal := g.requests
-	lease, err := journal.acquire()
+	name := journal.recordName(keys[0])
+	lease, err := journal.acquireRequest(keys[0])
 	if err != nil {
 		if errors.Is(err, errDriverBusy) {
-			writeIdempotencyError(w, http.StatusConflict, "idempotency_in_progress", "A keyed request is still using this account's journal. Retry the same key after it finishes.")
+			if journal.parallel {
+				saved, loadErr := journal.load(name)
+				if loadErr != nil {
+					writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The saved request cannot be verified. Nothing was resent.")
+					return
+				}
+				if saved == nil {
+					// A stripe collision has no dispatch record for this key.
+					// Retrying this same key is safe even if its first caller
+					// is currently validating, before publishing a marker.
+					w.Header().Set("Retry-After", "1")
+					w.Header().Set("X-Should-Retry", "true")
+					writeAPIError(w, &apiError{http.StatusServiceUnavailable, "capacity_error", "journal_busy", "The request journal slot is busy. Retry this same key after the indicated delay; this request has not been sent."})
+					return
+				}
+				if saved.Account != "" {
+					w.Header().Set(poolAccountHeader, saved.Account)
+				}
+				if saved.Fingerprint != fingerprint {
+					writeIdempotencyError(w, http.StatusConflict, "idempotency_key_conflict", "This key already identifies a different request.")
+					return
+				}
+				if saved.Response != nil && g.now().Sub(time.Unix(saved.Completed, 0)) < idempotencyRetention {
+					w.Header().Set("X-Gemination-Idempotency", "replayed")
+					saved.Response.writeTo(w)
+					return
+				}
+			}
+			writeIdempotencyError(w, http.StatusConflict, "idempotency_in_progress", "A keyed request is still using this journal slot. Retry the same key after it finishes.")
 		} else {
 			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The request journal is unavailable. Nothing was sent.")
 		}
 		return
 	}
 	defer lease.Close()
-	name := journal.recordName(keys[0])
 	saved, err := journal.load(name)
 	if err != nil {
 		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The saved request cannot be verified. The request was not resent.")
@@ -72,7 +108,7 @@ func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
 	if saved != nil && saved.Response != nil && now.Sub(time.Unix(saved.Completed, 0)) >= idempotencyRetention {
 		// Completed responses have a documented retention window. Uncertain
 		// dispatch markers are never expired automatically.
-		if err := journal.remove(name); err != nil {
+		if err := journal.transaction(r.Context(), func() error { return journal.remove(name) }); err != nil {
 			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The expired request could not be removed. Nothing was sent.")
 			return
 		}
@@ -84,6 +120,9 @@ func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if saved.Response == nil {
+			if saved.Account != "" {
+				w.Header().Set(poolAccountHeader, saved.Account)
+			}
 			writeIdempotencyError(w, http.StatusConflict, "idempotency_outcome_unknown", "An earlier dispatch has no committed response. It may have reached Gemini. Inspect that turn; this key will not send it again.")
 			return
 		}
@@ -91,23 +130,43 @@ func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
 		saved.Response.writeTo(w)
 		return
 	}
-	if err := journal.ensureCapacity(now); err != nil {
-		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_full", "The bounded request journal needs maintenance. Nothing was sent; unresolved dispatch records are never evicted.")
-		return
+	if !journal.parallel {
+		if err := journal.ensureCapacity(now); err != nil {
+			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_full", "The bounded request journal needs maintenance. Nothing was sent; unresolved dispatch records are never evicted.")
+			return
+		}
 	}
 	record := requestRecord{Version: 1, Fingerprint: fingerprint, Started: now.Unix()}
-	capture := &journalResponseWriter{
+	var capture *journalResponseWriter
+	capture = &journalResponseWriter{
 		headers: make(http.Header),
-		prepare: func() error { return journal.save(name, record) },
+		prepare: func() error {
+			return journal.transaction(r.Context(), func() error {
+				// A proven no-send may try another account under the same key.
+				existing, err := journal.load(name)
+				if err != nil {
+					return err
+				}
+				if existing == nil {
+					if err := journal.ensureCapacity(g.now()); err != nil {
+						return err
+					}
+				}
+				if journal.parallel {
+					record.Account = capture.Header().Get(poolAccountHeader)
+				}
+				return journal.save(name, record)
+			})
+		},
 	}
 	clone := r.Clone(r.Context())
 	clone.Body = io.NopCloser(bytes.NewReader(data))
 	clone.ContentLength = int64(len(data))
-	g.complete(capture, clone)
+	complete(capture, clone)
 	if capture.dispatched && capture.notSent {
 		// Only explicit driver outcomes that prove no send may release a key.
 		// Generic errors, cancellation and lost output remain uncertain.
-		if err := journal.remove(name); err != nil {
+		if err := journal.transaction(r.Context(), func() error { return journal.remove(name) }); err != nil {
 			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "Nothing was sent, but the dispatch marker could not be cleared. Inspect the journal before trying another key.")
 			return
 		}
@@ -137,7 +196,7 @@ func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
 		capture.headers.Set("X-Should-Retry", "false")
 	}
 	record.Response = capture.snapshot()
-	if err := journal.save(name, record); err != nil {
+	if err := journal.transaction(r.Context(), func() error { return journal.save(name, record) }); err != nil {
 		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_commit_failed", "The response could not be committed and was not delivered. Retry only with this key to recover a saved result; do not create another generation automatically.")
 		return
 	}
@@ -172,14 +231,17 @@ func (response *storedHTTPResponse) writeTo(w http.ResponseWriter) {
 }
 
 type journalResponseWriter struct {
-	headers    http.Header
-	status     int
-	body       bytes.Buffer
-	overflow   bool
-	dispatched bool
-	observed   bool
-	notSent    bool
-	prepare    func() error
+	headers        http.Header
+	status         int
+	body           bytes.Buffer
+	overflow       bool
+	dispatched     bool
+	observed       bool
+	notSent        bool
+	prepareFailed  bool
+	errorCode      string
+	prepare        func() error
+	beforeDispatch func() error
 }
 
 func (w *journalResponseWriter) Header() http.Header { return w.headers }
@@ -211,10 +273,23 @@ func (w *journalResponseWriter) snapshot() *storedHTTPResponse {
 // pending record means invocation was possible, not that a click is proven.
 func prepareJournalDispatch(w http.ResponseWriter) error {
 	if journal, ok := w.(*journalResponseWriter); ok {
-		if err := journal.prepare(); err != nil {
-			return err
+		if journal.prepare != nil {
+			if err := journal.prepare(); err != nil {
+				journal.prepareFailed = true
+				return err
+			}
 		}
 		journal.dispatched = true
+		journal.notSent = false
+		journal.observed = false
+		if journal.beforeDispatch != nil {
+			if err := journal.beforeDispatch(); err != nil {
+				// The egress gate ran after durable preparation but before
+				// invoking the driver. This attempt provably sent nothing.
+				journal.notSent = true
+				return err
+			}
+		}
 	}
 	return nil
 }

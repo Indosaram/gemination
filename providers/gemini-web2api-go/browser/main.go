@@ -35,19 +35,32 @@ func run(ctx context.Context, port int) error {
 	if key == "" {
 		return errors.New("API_KEY is required")
 	}
-	driver, err := driverFromEnv()
-	if err != nil {
-		return fmt.Errorf("configure browser driver: %w", err)
-	}
 	settings, err := gatewaySettingsFromEnv()
 	if err != nil {
 		return err
+	}
+	var handler http.Handler
+	switch os.Getenv("GEMINATION_POOL_BOOTSTRAP") {
+	case "":
+		driver, err := driverFromEnv()
+		if err != nil {
+			return fmt.Errorf("configure browser driver: %w", err)
+		}
+		handler = newGateway(key, driver, settings, time.Now).handler()
+	case "stdin":
+		config, err := poolConfigFromStdin()
+		if err != nil {
+			return err
+		}
+		handler = newGatewayPool(key, config, settings, time.Now).handler()
+	default:
+		return errors.New("GEMINATION_POOL_BOOTSTRAP must be stdin or unset")
 	}
 	// A request may wait for the error-reply retry delay or the minimum send
 	// interval before its browser session, never longer than the larger one.
 	server := &http.Server{
 		Addr:              net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		Handler:           newGateway(key, driver, settings, time.Now).handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second + max(settings.traffic.retryDelay, settings.traffic.minInterval),

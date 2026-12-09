@@ -6,6 +6,7 @@ import { ChromiumTab, type Refusal } from "./cdp-tab.ts";
 import { chromiumBinding, dedicatedDirectory } from "./chromium-settings.ts";
 import { BrowserDriverError, driverMain, failureFrom, pageFailure, type BrowserSession, type ReplOptions } from "./page-driver.ts";
 import { ProviderError } from "./provider-release.ts";
+import { browserProxyFromEnv } from "./browser-proxy.ts";
 
 // The profile a session checks and opens. ego lite opens only a profile that
 // 'provider login' prepared.
@@ -90,5 +91,6 @@ if (import.meta.main) await driverMain(() => {
   return new ChromiumSession({
     executable: env.GEMINATION_CHROME_BIN, profileDir: env.GEMINATION_BROWSER_PROFILE_DIR,
     headless: env.GEMINATION_BROWSER_HEADLESS === "1", requireOwned: env.GEMINATION_BROWSER === "ego-lite",
+    proxy: browserProxyFromEnv(env),
   }, env.GEMINATION_GOOGLE_ACCOUNT, env.GEMINATION_ASIDE_MODE_ID);
 });

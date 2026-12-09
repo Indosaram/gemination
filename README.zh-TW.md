@@ -263,6 +263,12 @@ bun run src/cli.ts profiles open work             # 以該帳號的瀏覽器開�
 
 ## OpenAI 相容模型閘道
 
+### 多帳號 API 池與代理綁定
+
+`provider serve --pool <JSON 檔案>` 可將最多 32 個隔離帳號接入同一個 API。Chromium 帳號支援固定 HTTP、HTTPS 或無認證 SOCKS5 代理；請求狀態不明時不會自動更換帳號重新生成。先執行 `provider validate --pool <檔案>`，再用 `provider login --pool <檔案> --account <別名>` 登入。`provider pool-status` 提供不含憑證的狀態與復原提示。
+
+此設定與 Studio 的手動帳號輪換分開。並行、重播、代理認證及重新啟動步驟請見[帳號池指南](docs/provider-pool.md)和[範例 JSON](docs/provider-pool.example.json)。下文的網路共用冷卻適用於預設網路路徑；明確指定的代理依正規化端點共用冷卻。
+
 Gemination 模型閘道在本機 `http://127.0.0.1:8083/v1` 提供 OpenAI 相容 API。請在下載 Gemination 發行原始碼並完成上述安裝程序的資料夾中執行下列指令。
 
 ### 不使用 Aside，直接用 Chrome·Edge·Brave·Chromium 執行

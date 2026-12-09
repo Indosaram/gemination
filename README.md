@@ -265,6 +265,12 @@ CLI에서 `profiles failure <계정> --work-key <작업 키>`로 인계한 뒤 �
 
 ## OpenAI 호환 모델 게이트웨이
 
+### 다계정 API 풀과 계정별 프록시
+
+`provider serve --pool <JSON 파일>`로 최대 32개의 계정을 하나의 API에 묶을 수 있습니다. 계정별 전용 브라우저와 대화 상태를 분리하며, Chromium 계정에는 HTTP·HTTPS·인증 없는 SOCKS5 프록시를 고정할 수 있습니다. 계정 선택 전에 풀 전체의 요청 키를 확인하고, 전송 여부가 불명확한 요청은 다른 계정에서 재실행하지 않습니다.
+
+`provider validate --pool <파일>`로 설정을 먼저 검사하고, `provider login --pool <파일> --account <별칭>`으로 로그인한 뒤 실행하세요. `provider pool-status`는 인증된 상태·대기 사유·다음 조치를 보여줍니다. 기존 Studio의 수동 계정 회전과는 별도 설정입니다. [풀 설정·운영 가이드](docs/provider-pool.md)와 [예제 JSON](docs/provider-pool.example.json)에 동시성, 복구, 프록시 인증, 재시작 및 검증 범위를 정리했습니다. 아래 단일 계정 설명의 네트워크 공통 쿨다운은 기본 네트워크 경로에 적용되며, 명시적 프록시는 정규화된 엔드포인트별로 공유합니다.
+
 Gemination 모델 게이트웨이는 로컬 `http://127.0.0.1:8083/v1`에서 OpenAI 호환 API를 제공합니다. 아래 명령은 Gemination 릴리스 소스를 내려받고 위 설치 절차를 마친 폴더에서 실행하세요.
 
 ### Aside 없이 Chrome·Edge·Brave·Chromium으로 실행

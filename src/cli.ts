@@ -105,6 +105,11 @@ interface ParsedArgs {
   browserBin?: string;
   browserProfileDir?: string;
   browserHeadless?: boolean;
+  pool?: string;
+  account?: string;
+  proxyServer?: string;
+  proxyUsernameEnv?: string;
+  proxyPasswordEnv?: string;
   json: boolean;
   profileRef?: string;
   signal?: string;
@@ -260,6 +265,14 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       if (token === "--browser") parsed.browser = value;
       else if (token === "--browser-bin") parsed.browserBin = value;
       else parsed.browserProfileDir = value;
+    } else if (token === "--pool" || token === "--account" || token === "--proxy-server" || token === "--proxy-username-env" || token === "--proxy-password-env") {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`${token} requires a value`);
+      const field = { "--pool": "pool", "--account": "account", "--proxy-server": "proxyServer",
+        "--proxy-username-env": "proxyUsernameEnv", "--proxy-password-env": "proxyPasswordEnv" }[token] as
+        "pool" | "account" | "proxyServer" | "proxyUsernameEnv" | "proxyPasswordEnv";
+      if (parsed[field] !== undefined) throw new Error(`${token} may be specified only once`);
+      parsed[field] = value;
     } else if (token === "--headless" || token === "--headed") {
       parsed.browserHeadless = token === "--headless";
     } else if (token === "--wait-max") {
@@ -296,7 +309,7 @@ Commands:
   up            One-click start: interactive tunnel/workspace picker, auto-init, probe, dashboard & copy URL
   stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
   connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | agy | omp | claude-desktop | cursor | status | snippet | remove)
-  provider      Serve or build the model gateway, open its login window, or register it in OMP (serve | login | build-browser | omp [base-url])
+  provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp [base-url])
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | add-readonly-root | remove-readonly-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -322,6 +335,11 @@ Options:
   --browser-bin <executable>    Installed Chromium-family browser (GEMINATION_CHROME_BIN)
   --browser-profile-dir <dir>   Dedicated user-data directory; never your personal profile
   --headless | --headed         Provider serve only; manual login always opens a window
+  --pool <file>                 Provider pool JSON (serve / validate / login)
+  --account <id>                Select one pool account for provider login
+  --proxy-server <url>          Fixed HTTP/HTTPS/SOCKS5 proxy for a Chromium provider
+  --proxy-username-env <name>   Environment variable holding the proxy username
+  --proxy-password-env <name>   Environment variable holding the proxy password
   --json                        Machine-readable output (profiles status/list, discover, failure, wait)
   --profile-ref <ref>           Browser profile reference to bind (from 'profiles discover')
   --signal <name>               Failure signal: quota_exceeded | rate_limited | login_expired | blocked | unknown
@@ -1778,6 +1796,9 @@ async function main(argv: string[]): Promise<void> {
 }
 
 async function dispatchCommand(parsed: ParsedArgs): Promise<void> {
+  if (parsed.command !== "provider" && (parsed.pool !== undefined || parsed.account !== undefined || parsed.proxyServer !== undefined || parsed.proxyUsernameEnv !== undefined || parsed.proxyPasswordEnv !== undefined)) {
+    throw new Error("Pool and proxy flags apply to the provider command.");
+  }
   switch (parsed.command) {
     case "gui":
       await runGui(parsed);

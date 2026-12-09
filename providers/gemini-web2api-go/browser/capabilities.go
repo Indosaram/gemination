@@ -6,7 +6,11 @@ import "net/http"
 // upstream gateway. Clients can select a compatible contract without probing a
 // signed-in browser or assuming that an accepted option controls generation.
 func (g *gateway) capabilities(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusOK, g.capabilityData())
+}
+
+func (g *gateway) capabilityData() map[string]any {
+	return map[string]any{
 		"object":           "gemination.capabilities",
 		"contract_version": 1,
 		"backend":          "browser",
@@ -102,5 +106,5 @@ func (g *gateway) capabilities(w http.ResponseWriter, _ *http.Request) {
 			"provider_token_limits_enforced": false,
 			"context_compaction":             g.compactionEnabled,
 		},
-	})
+	}
 }

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { asideBinding, browserEnvironment } from "./aside-environment.ts";
 import { canonicalizePath, foldForComparison, getErrnoCode, normalizeWin32ComparisonPath } from "./canonical-path.ts";
 import { ProviderError } from "./provider-release.ts";
+import { browserProxyFromEnv, resolveBrowserProxy } from "./browser-proxy.ts";
 
 const standardFamilies = ["chrome", "edge", "brave", "chromium"] as const;
 export const family = z.enum([...standardFamilies, "ego-lite"]);
@@ -14,6 +15,9 @@ export interface BrowserOptions {
   readonly browserBin?: string;
   readonly browserProfileDir?: string;
   readonly browserHeadless?: boolean;
+  readonly proxyServer?: string;
+  readonly proxyUsernameEnv?: string;
+  readonly proxyPasswordEnv?: string;
 }
 export const chromiumBinding = asideBinding.pick({ GEMINATION_GOOGLE_ACCOUNT: true, GEMINATION_ASIDE_MODE_ID: true }).extend({
   GEMINATION_BROWSER: family,
@@ -21,6 +25,12 @@ export const chromiumBinding = asideBinding.pick({ GEMINATION_GOOGLE_ACCOUNT: tr
   GEMINATION_BROWSER_PROFILE_DIR: z.string().refine(isAbsolute),
   GEMINATION_BROWSER_HEADLESS: z.enum(["0", "1"]),
   GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: z.literal("1").optional(),
+  GEMINATION_BROWSER_PROXY_SERVER: z.string().optional(),
+  GEMINATION_BROWSER_PROXY_USERNAME: z.string().optional(),
+  GEMINATION_BROWSER_PROXY_PASSWORD: z.string().optional(),
+}).superRefine((binding, ctx) => {
+  try { browserProxyFromEnv(binding); }
+  catch { ctx.addIssue({ code: "custom", message: "Invalid browser proxy binding." }); }
 });
 export type ChromiumBinding = z.infer<typeof chromiumBinding>;
 const browsers = {
@@ -111,7 +121,9 @@ export function browserKind(options: BrowserOptions) {
 // GEMINATION_CHROME_BIN keeps its earlier meaning: the Studio window's browser.
 export function browserSelected(options: BrowserOptions): boolean {
   return options.browser !== undefined || options.browserBin !== undefined || options.browserProfileDir !== undefined
-    || process.env.GEMINATION_BROWSER !== undefined || process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined;
+    || options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined
+    || process.env.GEMINATION_BROWSER !== undefined || process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined
+    || process.env.GEMINATION_BROWSER_PROXY_SERVER !== undefined || process.env.GEMINATION_BROWSER_PROXY_USERNAME !== undefined || process.env.GEMINATION_BROWSER_PROXY_PASSWORD !== undefined;
 }
 
 export function chromiumOptions(configDir: string, options: BrowserOptions) {
@@ -124,7 +136,10 @@ export function chromiumOptions(configDir: string, options: BrowserOptions) {
   const value = options.browserHeadless === undefined ? process.env.GEMINATION_BROWSER_HEADLESS ?? "0" : options.browserHeadless ? "1" : "0";
   const headless = z.enum(["0", "1"]).safeParse(value);
   if (!headless.success) throw new ProviderError("GEMINATION_BROWSER_HEADLESS must be 0 (window) or 1 (headless).");
-  return { kind, executable: resolve(executable), profileDir: resolve(profileDir), headless: headless.data };
+  const explicitProxy = options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined;
+  if (explicitProxy && options.proxyServer === undefined) throw new ProviderError("--proxy-server is required with proxy credential environment references.");
+  const proxy = explicitProxy ? resolveBrowserProxy({ server: options.proxyServer!, usernameEnv: options.proxyUsernameEnv, passwordEnv: options.proxyPasswordEnv }) : browserProxyFromEnv();
+  return { kind, executable: resolve(executable), profileDir: resolve(profileDir), headless: headless.data, proxy };
 }
 
 // Claim only a new directory, or the fixed legacy Gemination browser-profile
@@ -433,7 +448,7 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
   }
 }
 
-export function dedicatedDirectory(path: string, executable: string, access: { readonly legacyLoginDir?: string; readonly requireOwned?: boolean } = {}): string {
+export function dedicatedDirectory(path: string, executable: string, access: { readonly legacyLoginDir?: string; readonly requireOwned?: boolean; readonly checkOnly?: boolean } = {}): string {
   if (!isAbsolute(path) || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new ProviderError("A dedicated, non-linked browser profile directory is required.");
   if (unsafeProfileLocation() && process.platform === "darwin") console.warn(unsafeLocationWarning);
   // macOS app-data protection can refuse to open another browser's folder
@@ -512,6 +527,10 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   // open before the claim may still hold their handles. Only a folder
   // Gemination creates is private from the start.
   if (existing && (readdirSync(dir).length || process.platform === "win32") && !legacy) throw new ProviderError(attachRefusal);
+  // A pool validates every member before claiming any profile. This path is
+  // strictly read-only, including Windows ACL checks and missing parents. An
+  // existing public empty directory is refused here rather than chmodded.
+  if (access.checkOnly) { keepPrivate(dir, "check"); return dir; }
   // POSIX creates nothing under a folder that fails the check. On macOS each
   // new parent inherits the access list of the folder above, which may let
   // other accounts replace what it holds, or open the parent itself to

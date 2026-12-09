@@ -5,6 +5,8 @@ import { openInBrowser } from "./setup-wizard.ts";
 import { browserEnvironment } from "./aside-environment.ts";
 import { browserSelected, chromiumOptions, dedicatedDirectory, findChromium, type BrowserOptions } from "./chromium-settings.ts";
 import { ProviderError } from "./provider-release.ts";
+import { z } from "zod";
+import { CdpPipe, type ChromiumLaunch } from "./cdp-pipe.ts";
 
 export const GEMINI_WEB_URL = "https://gemini.google.com/app";
 
@@ -117,6 +119,11 @@ export function openGeminiLoginWindow(
   const targetUrl = options.url ?? GEMINI_WEB_URL;
   const profileDir = options.browserProfileDir ?? process.env.GEMINATION_BROWSER_PROFILE_DIR ?? getDedicatedBrowserProfileDir(configDir);
 
+  if (options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined
+      || process.env.GEMINATION_BROWSER_PROXY_SERVER !== undefined || process.env.GEMINATION_BROWSER_PROXY_USERNAME !== undefined || process.env.GEMINATION_BROWSER_PROXY_PASSWORD !== undefined) {
+    throw new ProviderError("Use provider login for a proxy-bound browser; keep its command open until the login window closes.");
+  }
+
   if (isHeadlessOrDisabled()) {
     return { opened: false, usedMode: "skipped", profileDir };
   }
@@ -159,6 +166,69 @@ export function openGeminiLoginWindow(
     usedMode: ok ? "system-browser" : "skipped",
     profileDir,
   };
+}
+
+// A bound login owns the same pipe/proxy configuration as API requests. The
+// command stays alive to answer proxy challenges in sign-in popups and workers.
+// Closing the last window also closes Chrome on macOS, where its process can
+// otherwise outlive all windows and silently consume a later launch's URL.
+export async function openBoundBrowserLogin(launch: ChromiumLaunch, options: { readonly url?: string; readonly signal?: AbortSignal } = {}): Promise<void> {
+  if (isHeadlessOrDisabled()) throw new ProviderError("A bound browser login needs an interactive desktop; disable CI/GEMINATION_NO_OPEN for this command.");
+  const profileDir = dedicatedDirectory(launch.profileDir, launch.executable);
+  const cancellation = new AbortController();
+  const cancel = () => cancellation.abort(new ProviderError("Browser login cancelled."));
+  const signal = options.signal ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation.signal;
+  const abort = Promise.withResolvers<never>();
+  const onAbort = () => abort.reject(signal.reason);
+  // A cancellation can happen while the browser is still starting.
+  void abort.promise.catch(() => {});
+  signal.addEventListener("abort", onAbort, { once: true });
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
+  let pipe: CdpPipe | undefined;
+  try {
+    signal.throwIfAborted();
+    pipe = await CdpPipe.launch({ ...launch, profileDir, headless: false }, signal);
+    const owner = pipe;
+    const command = async (method: string, params: object = {}, sessionId?: string) => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([owner.send(method, params, sessionId), abort.promise,
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new ProviderError("The bound login browser stopped responding.")), 30_000); }),
+        ]);
+      } finally { clearTimeout(timer); }
+    };
+    const targets = z.object({ targetInfos: z.array(z.object({ targetId: z.string(), type: z.string() })) });
+    const initial = targets.parse(await command("Target.getTargets"));
+    const first = initial.targetInfos.find(target => target.type === "page");
+    const targetId = first?.targetId ?? z.object({ targetId: z.string() }).parse(await command("Target.createTarget", { url: "about:blank" })).targetId;
+    const { sessionId } = z.object({ sessionId: z.string() }).parse(await command("Target.attachToTarget", { targetId, flatten: true }));
+    const navigation = z.object({ errorText: z.string().optional() }).parse(await command("Page.navigate", { url: options.url ?? GEMINI_WEB_URL }, sessionId));
+    if (navigation.errorText) throw new ProviderError("Could not open the bound login page. Check the browser and proxy binding.");
+    await command("Target.activateTarget", { targetId });
+    while (true) {
+      signal.throwIfAborted();
+      pipe.assertHealthy();
+      const current = await Promise.race([
+        owner.waitForExit().then(() => undefined),
+        command("Target.getTargets").then(value => targets.parse(value)).catch(async error => {
+          // A normal close can end the pipe slightly before the child exit event.
+          const exited = await Promise.race([owner.waitForExit().then(() => true), Bun.sleep(250).then(() => false)]);
+          if (!exited) throw error;
+          return undefined;
+        }),
+        abort.promise,
+      ]);
+      pipe.assertHealthy();
+      if (!current || !current.targetInfos.some(target => target.type === "page")) break;
+      await Promise.race([Bun.sleep(250), pipe.waitForExit(), abort.promise]);
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel);
+    await pipe?.close();
+  }
 }
 
 export function resetDedicatedBrowserProfile(configDir: string): boolean {
