@@ -650,24 +650,29 @@ function preludeBeforeCheck(prelude: string, env: Readonly<Record<string, string
   }) as typeof Bun.spawnSync);
 }
 
-// Another account that can change a folder above the profile could make it a
-// junction to a private folder while the check reads that folder, and turn it
-// back once the check has moved on. The check must read the folder as one entry.
-test.if(process.platform === "win32")("a Windows profile is refused below a folder that other accounts can change, even when that folder is a junction to a private folder right after its attributes are read", () => {
-  const parent = join(root, "parent");
-  mkdirSync(parent);
-  const profile = dedicatedDirectory(join(parent, "profile"), process.execPath);
-  // BUILTIN\Users may change the folder itself, not what it holds.
-  expect(Bun.spawnSync(["icacls", parent, "/grant", "*S-1-5-32-545:M"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+// Another account that owns or can change a folder above the profile could
+// make it a junction to a private folder while the check reads that folder,
+// and turn it back once the check has moved on. The check must read the
+// folder as one entry, its owner and its access list alike. Giving a folder
+// another owner needs the elevation that CI has.
+test.if(process.platform === "win32")("a Windows profile is refused below a folder that another account owns or can change, even when that folder turns into a junction to a private folder once the check starts reading it", () => {
   const target = join(root, "private");
   mkdirSync(target);
   makePrivate(target);
-  const seen = { stdout: "", stderr: "" };
-  // Right after the check opens the folder above the profile ($file), or reads
-  // its attributes without a handle ($attributes), that folder becomes the
-  // junction, and it stays one while the check judges it. It is the folder
-  // again at the third of those writes, once the check has moved further up.
-  const spawn = preludeBeforeCheck(`$global:reads = 0
+  const attempt = (kind: "owned" | "shared") => {
+    const parent = join(root, kind);
+    mkdirSync(parent);
+    const profile = dedicatedDirectory(join(parent, "profile"), process.execPath);
+    // LOCAL SERVICE stands for another account that owns the folder;
+    // BUILTIN\Users may change the folder itself, not what it holds.
+    const change = kind === "owned" ? ["/setowner", "*S-1-5-19"] : ["/grant", "*S-1-5-32-545:M"];
+    expect(Bun.spawnSync(["icacls", parent, ...change], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(0);
+    const seen = { stdout: "", stderr: "" };
+    // Right after the check opens the folder above the profile ($file), or
+    // reads its attributes without a handle ($attributes), that folder becomes
+    // the junction, and it stays one while the check judges it. It is the
+    // folder again at the third of those writes, if the check gets that far.
+    const spawn = preludeBeforeCheck(`$global:reads = 0
 $null = Set-PSBreakpoint -Variable file, attributes -Mode Write -Action {
   $global:reads++
   if ($global:reads -eq 1) {
@@ -680,19 +685,21 @@ $null = Set-PSBreakpoint -Variable file, attributes -Mode Write -Action {
     [System.IO.Directory]::Move($env:GEMINATION_TEST_ASIDE, $env:GEMINATION_TEST_PARENT)
     [Console]::Out.WriteLine('folder')
   }
-}`, { GEMINATION_TEST_PARENT: parent, GEMINATION_TEST_ASIDE: join(root, "aside"), GEMINATION_TEST_TARGET: target }, seen);
-  let refusal = "";
-  try {
-    dedicatedDirectory(profile, process.execPath);
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    refusal = error.message;
-  } finally {
-    spawn.mockRestore();
-  }
-  expect({ refusal, swaps: seen.stdout.split(/\r?\n/).filter(Boolean), errors: seen.stderr }).toEqual({
-    refusal: expect.stringContaining("can change a folder above the dedicated browser profile"), swaps: expect.arrayContaining(["junction"]), errors: expect.any(String),
-  });
+}`, { GEMINATION_TEST_PARENT: parent, GEMINATION_TEST_ASIDE: join(root, `${kind}-aside`), GEMINATION_TEST_TARGET: target }, seen);
+    let refusal = "";
+    try {
+      dedicatedDirectory(profile, process.execPath);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      refusal = error.message;
+    } finally {
+      spawn.mockRestore();
+    }
+    return { refusal, swaps: seen.stdout.split(/\r?\n/).filter(Boolean), errors: seen.stderr };
+  };
+  const kinds = windowsAdmin ? ["owned", "shared"] as const : ["shared"] as const;
+  const refusals = { owned: "belongs to another user", shared: "can change a folder above the dedicated browser profile" };
+  expect(kinds.map(attempt)).toEqual(kinds.map(kind => ({ refusal: expect.stringContaining(refusals[kind]), swaps: expect.arrayContaining(["junction"]), errors: expect.any(String) })));
 }, 300_000);
 
 // A system policy such as AppLocker or WDAC starts PowerShell in Constrained
