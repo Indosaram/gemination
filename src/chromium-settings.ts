@@ -207,10 +207,11 @@ type ProfileAccess = "check" | "claim" | "create";
 // that cloud sync such as OneDrive manages are reparse points too. A parent's
 // attributes, owner and access list come from one handle on the entry itself,
 // never on where a link leads, so it cannot read as one folder for some of
-// them and as another for the rest. PowerShell compiles the reader for that
-// handle (Add-Type) on each run; Constrained Language mode, which a system
-// policy such as AppLocker or WDAC sets, blocks it, so there the check fails
-// and the profile is refused.
+// them and as another for the rest. The program declares the native calls for
+// that handle as it runs, without the C# compiler or a cmdlet, either of which
+// added seconds to every check. Constrained Language mode, which a system
+// policy such as AppLocker or WDAC sets, blocks them and the program's other
+// .NET calls, so there the check fails and the profile is refused.
 // A claim replaces the profile's access list with full control for the
 // user, Administrators and SYSTEM, as Windows protects a user profile folder;
 // a new profile and each missing parent are created with that list, so no
@@ -230,62 +231,52 @@ $owners = @($user, 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-18
 $allowed = $owners + @('S-1-3-0', 'S-1-3-4')
 $access = $env:GEMINATION_PROFILE_ACCESS
 $dir = [System.IO.DirectoryInfo]::new($env:GEMINATION_PROFILE_PATH)
-# Read opens an entry itself, never where a link leads, and returns its
-# attributes with its owner and access list from that one handle; for a
-# missing name, attributes -1.
-Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public sealed class GeminationEntry {
-  public int Attributes = -1;
-  public byte[] Security;
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-  static extern SafeFileHandle CreateFileW(string name, int access, int share, IntPtr security, int disposition, int flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, [Out] int[] info, int size);
-  [DllImport("advapi32.dll")]
-  static extern int GetSecurityInfo(SafeFileHandle file, int type, int info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
-  [DllImport("advapi32.dll")]
-  static extern int GetSecurityDescriptorLength(IntPtr descriptor);
-  [DllImport("kernel32.dll")]
-  static extern IntPtr LocalFree(IntPtr memory);
-  public static GeminationEntry Read(string path) {
-    GeminationEntry entry = new GeminationEntry();
-    // READ_CONTROL and FILE_READ_ATTRIBUTES, sharing read, write and delete;
-    // OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS (a folder) and FILE_FLAG_OPEN_REPARSE_POINT.
-    using (SafeFileHandle file = CreateFileW(path, 0x20080, 7, IntPtr.Zero, 3, 0x2200000, IntPtr.Zero)) {
-      if (file.IsInvalid) {
-        int error = Marshal.GetLastWin32Error();
-        // ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND.
-        if (error == 2 || error == 3) return entry;
-        throw new Win32Exception(error);
-      }
-      // FileAttributeTagInfo: the attributes, then the reparse tag.
-      int[] tag = new int[2];
-      if (!GetFileInformationByHandleEx(file, 9, tag, 8)) throw new Win32Exception(Marshal.GetLastWin32Error());
-      // SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION and DACL_SECURITY_INFORMATION.
-      IntPtr descriptor;
-      int status = GetSecurityInfo(file, 1, 5, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor);
-      if (status != 0) throw new Win32Exception(status);
-      try {
-        entry.Security = new byte[GetSecurityDescriptorLength(descriptor)];
-        Marshal.Copy(descriptor, entry.Security, 0, entry.Security.Length);
-      } finally {
-        LocalFree(descriptor);
-      }
-      entry.Attributes = tag[0];
-      return entry;
+# Native calls for Read-Entry, declared as the program runs.
+$builder = [AppDomain]::CurrentDomain.DefineDynamicAssembly([System.Reflection.AssemblyName]::new('GeminationNative'), 'Run').DefineDynamicModule('GeminationNative').DefineType('GeminationNative', 'Public, Sealed')
+$handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+foreach ($call in @(
+    @('kernel32.dll', 'CreateFileW', $handle, @([string], [int], [int], [IntPtr], [int], [int], [IntPtr])),
+    @('kernel32.dll', 'GetFileInformationByHandleEx', [bool], @($handle, [int], [int[]], [int])),
+    @('advapi32.dll', 'GetSecurityInfo', [int], @($handle, [int], [int], [IntPtr], [IntPtr], [IntPtr], [IntPtr], [IntPtr].MakeByRefType())),
+    @('advapi32.dll', 'GetSecurityDescriptorLength', [int], @([IntPtr])),
+    @('kernel32.dll', 'LocalFree', [IntPtr], @([IntPtr])))) {
+  $builder.DefinePInvokeMethod($call[1], $call[0], 'Public, Static, PinvokeImpl', 'Standard', $call[2], [Type[]]$call[3], 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
+}
+$native = $builder.CreateType()
+# An entry's own attributes, owner and access list, all from one handle that
+# never follows a link; attributes -1 for a missing name.
+function Read-Entry($path) {
+  # READ_CONTROL and FILE_READ_ATTRIBUTES, sharing read, write and delete;
+  # OPEN_EXISTING; FILE_FLAG_BACKUP_SEMANTICS (a folder) and FILE_FLAG_OPEN_REPARSE_POINT.
+  $file = $native::CreateFileW($path, 0x20080, 7, [IntPtr]::Zero, 3, 0x2200000, [IntPtr]::Zero)
+  if ($file.IsInvalid) {
+    # An entry that is there but cannot be opened ends the check.
+    if ([System.IO.Directory]::Exists($path) -or [System.IO.File]::Exists($path)) { throw "cannot open $path" }
+    return @{ Attributes = -1 }
+  }
+  try {
+    # FileAttributeTagInfo: the attributes, then the reparse tag.
+    $tag = [int[]]::new(2)
+    if (-not $native::GetFileInformationByHandleEx($file, 9, $tag, 8)) { throw "cannot read the attributes of $path" }
+    # SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION and DACL_SECURITY_INFORMATION.
+    $descriptor = [IntPtr]::Zero
+    if ($native::GetSecurityInfo($file, 1, 5, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$descriptor) -ne 0) { throw "cannot read who may change $path" }
+    try {
+      $form = [byte[]]::new($native::GetSecurityDescriptorLength($descriptor))
+      [System.Runtime.InteropServices.Marshal]::Copy($descriptor, $form, 0, $form.Length)
+    } finally {
+      $null = $native::LocalFree($descriptor)
     }
+    return @{ Attributes = $tag[0]; Security = $form }
+  } finally {
+    $file.Dispose()
   }
 }
-'@
 # Only a run that has yet to create the profile may skip a missing parent:
 # once the profile exists or Create has run ($made), every parent exists.
 function Test-Parents($made) {
   for ($parent = $dir.Parent; $parent; $parent = $parent.Parent) {
-    $entry = [GeminationEntry]::Read($parent.FullName)
+    $entry = Read-Entry $parent.FullName
     $attributes = $entry.Attributes
     if ($attributes -eq -1) { if ($made) { exit 9 } else { continue } }
     if ($attributes -band 0x400) { exit 8 }

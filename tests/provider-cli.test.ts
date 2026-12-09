@@ -629,7 +629,8 @@ test.if(process.platform === "win32")("a new Windows profile is refused when not
 
 // Runs the Windows profile check as Gemination starts it, in a PowerShell
 // session that first runs prelude and then the check's own program, unchanged.
-// seen collects what the session printed.
+// seen collects what the session printed. The session's cmdlets load their
+// modules, which takes seconds on a CI runner, so its tests allow a minute.
 function preludeBeforeCheck(prelude: string, env: Readonly<Record<string, string>>, seen: { stdout: string; stderr: string }) {
   const realSpawn = Bun.spawnSync;
   return spyOn(Bun, "spawnSync").mockImplementation(((...args: Parameters<typeof Bun.spawnSync>) => {
@@ -688,7 +689,7 @@ $null = Set-PSBreakpoint -Variable attributes -Mode Write -Action {
   expect({ refusal, swaps: seen.stdout.split(/\r?\n/).filter(Boolean), errors: seen.stderr }).toEqual({
     refusal: expect.stringContaining("can change a folder above the dedicated browser profile"), swaps: expect.arrayContaining(["junction"]), errors: expect.any(String),
   });
-}, 30_000);
+}, 60_000);
 
 // A system policy such as AppLocker or WDAC starts PowerShell in Constrained
 // Language mode, where the check cannot run.
@@ -712,7 +713,7 @@ test.if(process.platform === "win32")("a Windows profile is refused while PowerS
     full: { refusal: "", errors: expect.any(String) },
     constrained: { refusal: expect.stringContaining("Could not verify the owner"), errors: expect.any(String) },
   });
-}, 30_000);
+}, 60_000);
 
 // Reaching this computer's administrative share needs an elevated process, as attaching a disk does.
 test.if(windowsAdmin)("a Chromium gateway on Windows refuses a profile in a network folder, by a mapped drive letter or a UNC path", () => {
