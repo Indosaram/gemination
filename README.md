@@ -1,3 +1,10 @@
+<p align="center">
+  <strong>한국어</strong> ·
+  <a href="README.en.md">English</a> ·
+  <a href="README.zh-TW.md">繁體中文</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 # Gemination — Gemini Web → Local PC MCP 커넥터
 
 `gemination`은 [gemini.google.com](https://gemini.google.com)의 **공식 MCP 커넥터(Custom Connector)**를 통해 웹 채팅창에서 내 로컬 PC(**macOS · Windows · Linux**)의 파일, 검색, Git, 셸 명령, 백그라운드 프로세스를 제어할 수 있게 해주는 로컬 MCP 서버입니다.
@@ -5,6 +12,7 @@
 - **크로스 플랫폼 네이티브 지원 (macOS · Windows · Linux)**: macOS Finder/`.command`, Windows PowerShell/`winget`/`.bat`/시작프로그램, Linux `zenity`/`kdialog`/`systemd --user`/`start-ui.sh` 를 하나의 코드베이스로 지원합니다.
 - **공식 프로토콜 준수**: Stateless **Streamable HTTP** (`/mcp`) + **OAuth 2.1** (RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration, PKCE `S256`, RFC 8707 Resource Indicators) 내장
 - **터널 방식 선택 UI 내장**: 실행 시 **Tailscale Funnel(본인 도메인 없이 무료 고정 HTTPS)**, **Cloudflare Quick Tunnel(즉시 임시 HTTPS)**, **직접 HTTPS URL(보유 도메인/Named Tunnel)** 중 원하는 방식을 선택할 수 있습니다.
+- **Studio UI 4개 언어 지원**: 한국어 · English · 繁體中文 · 简体中文, 상단 표시줄에서 즉시 전환되며 선택은 `localStorage`에 저장됩니다.
 - **이중 포트 로컬 보안 경계**: 외부 터널이 연결되는 MCP 포트(`3847`)와 로컬 전용 Studio 관리 UI 포트(`3848`)를 분리하고, 워크스페이스 격리(dangling symlink 차단), 민감 경로 차단(OS별 자격 증명/키체인/브라우저 프로필 포함), 1회성 로컬 소유자 승인 PIN(`scrypt` 해시), Secret Shield, JSONL 감사 로그를 제공합니다.
 
 ---
@@ -427,3 +435,7 @@ bun run connect status     # omp: 등록됨 (최신) 확인
 ## 라이선스
 
 [MIT License](LICENSE)
+
+---
+
+README 다른 언어: [한국어](README.md) · [English](README.en.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md)

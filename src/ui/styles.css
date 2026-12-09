@@ -423,6 +423,64 @@ pre {
   min-width: 0;
 }
 
+/*
+ * Language field. The globe marks the control, the native select keeps keyboard
+ * and screen-reader behaviour without a custom listbox.
+ */
+.lang-field {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: 0 0 auto;
+}
+
+.lang-field .ico {
+  position: absolute;
+  inset-inline-start: 8px;
+  width: 16px;
+  height: 16px;
+  pointer-events: none;
+  color: var(--soft);
+}
+
+.lang-select {
+  min-height: 34px;
+  padding: 6px 26px 6px 28px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--edge);
+  background: var(--sunk);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  width: auto;
+  max-width: 132px;
+}
+
+.lang-select:hover {
+  border-color: var(--faint);
+}
+
+.lang-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 720px) {
+  .lang-field .ico {
+    display: none;
+  }
+
+  .lang-select {
+    padding-inline: 8px 20px;
+    max-width: 96px;
+    font-size: 12px;
+  }
+}
+
 .crumb-title {
   font-size: 14px;
   font-weight: 600;

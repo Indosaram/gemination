@@ -1,18 +1,22 @@
 (function () {
   "use strict";
 
+  const I18N = window.GeminationI18n;
+  const t = (key, params) => I18N.t(key, params);
+
   const csrfMeta = document.querySelector('meta[name="gemination-csrf"]');
   const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
-  const VIEW_TITLES = {
-    workspace: "워크스페이스",
-    connect: "연결 및 로그인",
-    files: "파일 및 Git",
-    activity: "활동 로그",
-    settings: "설정 및 보안",
+  const VIEW_KEYS = {
+    workspace: "nav.workspace",
+    connect: "nav.connect",
+    files: "nav.files",
+    activity: "nav.activity",
+    settings: "nav.settings",
   };
 
   let state = null;
+
   let currentView = "workspace";
   let explorerRoot = "";
   let explorerPath = "";
@@ -68,6 +72,10 @@
   const savedTheme = localStorage.getItem("gemination-theme") || "dark";
   applyTheme(savedTheme === "light" ? "light" : "dark");
 
+  const langSelectEl = document.getElementById("langSelect");
+  if (langSelectEl) langSelectEl.value = I18N.getLocale();
+  I18N.applyStatic(document);
+
   function syncSidebarAccessibility() {
     if (mobileMedia.matches) {
       const open = shellEl.classList.contains("is-mobile-open");
@@ -107,7 +115,7 @@
     const res = await fetch(path, { cache: "no-store" });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.error || "요청 실패");
+      throw new Error(data.error || t("common.requestFailed"));
     }
     return data;
   }
@@ -123,7 +131,7 @@
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.error || "요청 실패");
+      throw new Error(data.error || t("common.requestFailed"));
     }
     return data;
   }
@@ -164,9 +172,9 @@
   }
 
   function switchView(viewName) {
-    if (!VIEW_TITLES[viewName]) return;
+    if (!VIEW_KEYS[viewName]) return;
     currentView = viewName;
-    document.getElementById("topbarTitle").textContent = VIEW_TITLES[viewName];
+    document.getElementById("topbarTitle").textContent = t(VIEW_KEYS[viewName]);
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
       const active = btn.getAttribute("data-view") === viewName;
@@ -200,7 +208,7 @@
       const td = document.createElement("td");
       td.colSpan = 5;
       td.className = "muted-meta";
-      td.textContent = emptyMessage || "기록된 도구 호출이 없습니다.";
+      td.textContent = emptyMessage || t("audit.empty");
       tr.append(td);
       tbody.append(tr);
       return;
@@ -209,14 +217,14 @@
     for (const entry of entries) {
       const tr = document.createElement("tr");
       const tdTime = document.createElement("td");
-      tdTime.textContent = new Date(entry.ts).toLocaleTimeString();
+      tdTime.textContent = new Date(entry.ts).toLocaleTimeString(I18N.intlLocale());
 
       const tdTool = document.createElement("td");
       tdTool.textContent = entry.tool;
 
       const tdOk = document.createElement("td");
       if (entry.ok && ["write_file", "edit_file", "undo_file", "trash_file", "move_file"].includes(entry.tool)) {
-        tdOk.textContent = "영수증 확인";
+        tdOk.textContent = t("audit.receiptOk");
       } else {
         tdOk.className = entry.ok ? "cell-ok" : "cell-err";
         tdOk.textContent = entry.ok ? "OK" : "ERR";
@@ -228,7 +236,7 @@
       const tdSum = document.createElement("td");
       let summaryText = entry.summary || "";
       if (entry.maskedSecrets && entry.maskedSecrets.length > 0) {
-        summaryText += ` [시크릿 가림: ${entry.maskedSecrets.join(", ")}]`;
+        summaryText += ` ${t("audit.masked", { list: entry.maskedSecrets.join(", ") })}`;
       }
       if (entry.error) {
         summaryText += ` — ${entry.error}`;
@@ -256,9 +264,9 @@
       case "quick":
         return "Quick Tunnel";
       case "custom":
-        return "고정 URL";
+        return t("tunnel.custom");
       default:
-        return "로컬 전용";
+        return t("tunnel.localOnly");
     }
   }
 
@@ -267,27 +275,31 @@
     switch (summary?.connectionState) {
       case "connected": {
         const { at, clientName } = summary.lastSuccessfulMcpRequest;
-        return ["연결됨", `마지막 도구 호출 ${new Date(at).toLocaleString("ko-KR")} · ${clientName}`, "is-ok"];
+        return [
+          t("oauth.connected"),
+          t("oauth.lastCall", { at: new Date(at).toLocaleString(I18N.intlLocale()), client: clientName }),
+          "is-ok",
+        ];
       }
       case "token_issued":
-        return ["토큰 발급됨·도구 호출 대기", "Gemini에 허용한 폴더의 파일 목록을 요청하세요.", "is-warn"];
+        return [t("oauth.tokenIssued"), t("oauth.tokenIssuedDesc"), "is-warn"];
       case "approval_pending":
         if (summary.pendingTokenExchange) {
-          return ["승인 완료·토큰 발급 대기", "Gemini에서 연결 절차를 마치세요.", "is-warn"];
+          return [t("oauth.approvalExchanged"), t("oauth.approvalExchangedDesc"), "is-warn"];
         }
         return [
-          data.latestPin ? "승인 대기 (PIN 발급됨)" : "승인 대기",
-          "Gemini에서 커넥터를 연결하고 승인 화면에 PIN을 입력하세요.",
+          data.latestPin ? t("oauth.approvalPendingPin") : t("oauth.approvalPending"),
+          t("oauth.approvalPendingDesc"),
           "is-warn",
         ];
       case "denied":
-        return ["승인 거절됨", "연결하려면 Gemini에서 다시 승인을 요청하세요.", "is-err"];
+        return [t("oauth.denied"), t("oauth.deniedDesc"), "is-err"];
       case "cancelled":
-        return ["승인 취소됨", "승인 요청 시간이 지났습니다. Gemini에서 다시 연결하세요.", "is-warn"];
+        return [t("oauth.cancelled"), t("oauth.cancelledDesc"), "is-warn"];
       case "disconnected":
-        return ["미연결", "연결 안내에서 Gemini 커넥터를 등록하세요.", ""];
+        return [t("oauth.disconnected"), t("oauth.disconnectedDesc"), ""];
       default:
-        return ["상태 확인 불가", "Studio 서버에 다시 연결되면 상태를 확인할 수 있습니다.", "is-warn"];
+        return [t("oauth.unavailable"), t("oauth.unavailableDesc"), "is-warn"];
     }
   }
 
@@ -338,7 +350,7 @@
 
   function renderStudio(data) {
     if (!data) {
-      for (const item of ["Root", "Write", "Chat"]) setChecklistStatus(item, "확인 불가", "", "is-warn");
+      for (const item of ["Root", "Write", "Chat"]) setChecklistStatus(item, t("status.unknown"), "", "is-warn");
       syncStudioControls();
       return;
     }
@@ -366,37 +378,38 @@
     const changingRoot = studioBusy && !profileChanged && roots.includes(previousRoot);
     composerRootSelect.value = changingRoot ? previousRoot : (prefs?.lastRoot || roots[0] || "");
     document.getElementById("composerContextBadge").textContent = profile
-      ? `Gemini 프로필 ${profile} · 허용 폴더 ${roots.length}개`
-      : "Studio 설정을 읽지 못했습니다.";
+      ? t("composer.context", { profile, count: roots.length })
+      : t("common.studioUnreadable");
 
     if (!studioBusy) {
       document.querySelector("#btnLaunchTask span").textContent = chatUrl
-        ? "복사하고 저장된 채팅 열기"
-        : "복사하고 Gemini 열기";
+        ? t("composer.copySaved")
+        : t("composer.copyOpen");
     }
-    document.getElementById("btnSaveChat").textContent = chatUrl ? "주소 바꾸기" : "주소 저장";
+    document.getElementById("btnSaveChat").textContent = chatUrl ? t("chat.change") : t("chat.save");
     setChecklistStatus("Root", ...(roots.length
-      ? ["허용됨", formatRootOptionLabel(composerRootSelect.value), "is-ok"]
-      : ["폴더 필요", "Gemini가 접근할 작업 폴더를 추가하세요.", "is-warn"]));
+      ? [t("status.allowed"), formatRootOptionLabel(composerRootSelect.value), "is-ok"]
+      : [t("status.rootNeeded"), t("status.rootNeededDesc"), "is-warn"]));
     // A folder in readonlyRoots stays read-only even when it is also listed as writable.
     const selectedReadonly = Array.isArray(data.config.readonlyRoots) && data.config.readonlyRoots.includes(composerRootSelect.value);
     setChecklistStatus("Write", ...(!data.config.allowWrite
-      ? ["읽기 전용", "파일 쓰기나 수정이 필요한 경우에만 권한을 켜세요."]
+      ? [t("status.readOnly"), t("status.readOnlyDesc")]
       : selectedReadonly
-        ? ["읽기 전용 폴더", "선택한 작업 폴더는 읽기만 할 수 있습니다. 파일을 쓰려면 쓰기 가능한 폴더를 고르세요."]
-        : ["허용됨", "지정한 작업 폴더의 파일을 쓰고 수정할 수 있습니다.", "is-ok"]));
-    if (!prefs) setChecklistStatus("Chat", "확인 불가", "Studio 설정을 읽지 못했습니다.", "is-warn");
-    else if (chatUrl) setChecklistStatus("Chat", "저장됨", `${profile} 프로필에서 이 채팅을 다시 열 수 있습니다.`, "is-ok");
-    else setChecklistStatus("Chat", "선택 사항", "이어갈 채팅이 있으면 Gemini 주소를 저장하세요.");
+        ? [t("status.readOnlyFolder"), t("status.readOnlyFolderDesc")]
+        : [t("status.allowed"), t("status.writeAllowedDesc"), "is-ok"]));
+    if (!prefs) setChecklistStatus("Chat", t("status.unknown"), t("common.studioUnreadable"), "is-warn");
+    else if (chatUrl) {
+      setChecklistStatus("Chat", t("status.saved"), t("status.chatSavedDesc", { profile }), "is-ok");
+    } else setChecklistStatus("Chat", t("status.optional"), t("status.chatOptionalDesc"));
     syncStudioControls();
   }
 
   function formatReceiptTime(at) {
     const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60_000));
-    if (minutes < 1) return "방금";
-    if (minutes < 60) return `${minutes}분 전`;
-    if (minutes < 1440) return `${Math.floor(minutes / 60)}시간 전`;
-    return `${Math.floor(minutes / 1440)}일 전`;
+    if (minutes < 1) return t("time.justNow");
+    if (minutes < 60) return t("time.minutesAgo", { count: minutes });
+    if (minutes < 1440) return t("time.hoursAgo", { count: Math.floor(minutes / 60) });
+    return t("time.daysAgo", { count: Math.floor(minutes / 1440) });
   }
 
   function renderFileReceipts(receipts) {
@@ -407,7 +420,7 @@
       const status = document.getElementById("fileReceiptsStatus");
       const hasReceipts = Boolean(receipts?.length);
       status.hidden = hasReceipts;
-      status.textContent = receipts ? "현재 작업 폴더에 파일 쓰기·수정 영수증이 없습니다." : "파일 작업 영수증을 확인할 수 없습니다.";
+      status.textContent = receipts ? t("receipts.none") : t("receipts.unavailable");
       list.hidden = !hasReceipts;
       list.replaceChildren();
       for (const receipt of receipts || []) {
@@ -420,31 +433,26 @@
         details.className = "receipt-details";
         const tool = document.createElement("span");
         tool.className = "muted-meta";
-        const toolLabels = {
-          write_file: "파일 쓰기",
-          edit_file: "파일 수정",
-          undo_file: "파일 복원",
-          trash_file: "파일 휴지통 이동",
-          move_file: "파일 이동",
-        };
-        tool.textContent = toolLabels[receipt.tool] ?? receipt.tool;
+        tool.textContent = I18N.has(`receipts.tool.${receipt.tool}`) ? t(`receipts.tool.${receipt.tool}`) : receipt.tool;
         const outcome = document.createElement("span");
         outcome.className = receipt.changed && !receipt.duplicateOf ? "status-pill is-ok" : "status-pill";
-        outcome.textContent = receipt.duplicateOf ? "중복 요청" : receipt.changed ? "변경됨" : "변경 없음";
+        outcome.textContent = receipt.duplicateOf
+          ? t("receipts.duplicate")
+          : receipt.changed ? t("receipts.changed") : t("receipts.unchanged");
         const sha = document.createElement("code");
         sha.className = "muted-meta";
         sha.textContent = receipt.afterSha256
           ? `SHA-256 ${receipt.afterSha256.slice(0, 12)}`
           : receipt.tool === "trash_file"
-            ? "휴지통으로 이동 (삭제됨)"
+            ? t("receipts.trashedDeleted")
             : receipt.tool === "move_file"
-              ? "이동 원본 제거됨"
-              : "생성 취소 (삭제됨)";
+              ? t("receipts.moveSourceRemoved")
+              : t("receipts.createdCancelled");
         sha.title = receipt.afterSha256 || "";
         const time = document.createElement("time");
         time.className = "muted-meta";
         time.dateTime = receipt.at;
-        time.title = new Date(receipt.at).toLocaleString("ko-KR");
+        time.title = new Date(receipt.at).toLocaleString(I18N.intlLocale());
         details.append(tool, outcome, sha, time);
         row.append(path, details);
         list.append(row);
@@ -455,13 +463,13 @@
 
   function renderOfflineState() {
     document.getElementById("railStatusDot").className = "status-dot is-err";
-    document.getElementById("railStatusTitle").textContent = "서버 연결 끊김";
-    document.getElementById("railStatusSub").textContent = "로컬 서버가 종료되었거나 응답하지 않습니다";
+    document.getElementById("railStatusTitle").textContent = t("tunnel.serverDownTitle");
+    document.getElementById("railStatusSub").textContent = t("tunnel.serverDown");
     const pillEl = document.getElementById("topbarTunnelPill");
     pillEl.className = "status-pill is-err";
-    pillEl.textContent = "오프라인 (연결 끊김)";
-    document.getElementById("readyTunnelText").textContent = "연결 끊김";
-    document.getElementById("readyTunnelSub").textContent = "터미널에서 서버 상태를 확인하세요.";
+    pillEl.textContent = t("tunnel.offline");
+    document.getElementById("readyTunnelText").textContent = t("tunnel.disconnected");
+    document.getElementById("readyTunnelSub").textContent = t("tunnel.checkServer");
     renderOAuthConnection(null);
     renderStudio(null);
     renderFileReceipts(null);
@@ -492,20 +500,24 @@
       if (account.active) {
         const tag = document.createElement("span");
         tag.className = "tag tag-accent";
-        tag.textContent = "활성";
+        tag.textContent = t("accounts.active");
         row.append(tag);
       }
       if (!account.available) {
         const tag = document.createElement("span");
         tag.className = "tag";
-        const until = account.cooldownUntil ? new Date(account.cooldownUntil).toLocaleTimeString() : "-";
-        tag.textContent = `쿨다운 ~${until}${account.cooldownSource === "retry-after" ? " (Retry-After)" : ""}`;
+        const until = account.cooldownUntil
+          ? new Date(account.cooldownUntil).toLocaleTimeString(I18N.intlLocale())
+          : "-";
+        tag.textContent = account.cooldownSource === "retry-after"
+          ? t("accounts.cooldownRetryAfter", { until })
+          : t("accounts.cooldown", { until });
         row.append(tag);
       }
       if (account.requiresReauth) {
         const tag = document.createElement("span");
         tag.className = "tag";
-        tag.textContent = "재로그인 필요";
+        tag.textContent = t("accounts.reauth");
         row.append(tag);
       }
       const detail = document.createElement("span");
@@ -513,19 +525,19 @@
       detail.textContent = account.profileRef
         ? `${account.browser || "chromium"} · ${account.profileLabel || account.profileRef}`
         : account.browserProfileInitialized
-          ? "전용 브라우저 프로필"
-          : "브라우저 프로필 미설정";
+          ? t("accounts.profileInitialized")
+          : t("accounts.profileUnset");
       row.append(detail);
 
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.className = "btn btn-compact";
-      openBtn.textContent = "열기";
+      openBtn.textContent = t("common.open");
       openBtn.addEventListener("click", async () => {
-        setBusy(openBtn, true, "여는 중...");
+        setBusy(openBtn, true, t("common.opening"));
         try {
           const res = await apiPost("/_local/accounts/open", { name: account.name });
-          showToast(res.opened ? `${account.name} 계정으로 Gemini Web을 열었습니다.` : (res.note || "브라우저를 열지 못했습니다."));
+          showToast(res.opened ? t("accounts.opened", { name: account.name }) : (res.note || t("accounts.openFailed")));
         } catch (err) {
           showToast(err.message);
         } finally {
@@ -540,9 +552,9 @@
 
     const stateEl = document.getElementById("accountsStateText");
     const stateLabels = {
-      ready: `사용 가능: ${accounts.selected || "-"}`,
-      waiting_for_quota: `전 계정 쿨다운 — 다음 재시도 ${accounts.nextRetryAt || "알 수 없음"}`,
-      "no-accounts": "등록된 계정 없음",
+      ready: t("accounts.stateReady", { name: accounts.selected || "-" }),
+      waiting_for_quota: t("accounts.stateWaiting", { at: accounts.nextRetryAt || t("accounts.stateUnknownAt") }),
+      "no-accounts": t("accounts.stateNone"),
     };
     stateEl.textContent = stateLabels[accounts.state] || accounts.state || "";
   }
@@ -565,26 +577,26 @@
     if (tState.state === "connected" && tState.mode !== "none") {
       dotEl.className = "status-dot is-ok";
       pillEl.className = "status-pill is-ok";
-      pillEl.textContent = `${modeLabel} 연결됨`;
-      document.getElementById("railStatusTitle").textContent = `${modeLabel} 활성`;
+      pillEl.textContent = t("tunnel.connected", { label: modeLabel });
+      document.getElementById("railStatusTitle").textContent = t("tunnel.active", { label: modeLabel });
       document.getElementById("railStatusSub").textContent = data.publicBaseUrl;
     } else if (tState.state === "starting") {
       dotEl.className = "status-dot is-warn";
       pillEl.className = "status-pill is-warn";
-      pillEl.textContent = "터널 시작 중...";
-      document.getElementById("railStatusTitle").textContent = "터널 연결 중...";
+      pillEl.textContent = t("tunnel.starting");
+      document.getElementById("railStatusTitle").textContent = t("tunnel.connecting");
       document.getElementById("railStatusSub").textContent = modeLabel;
     } else if (tState.state === "error") {
       dotEl.className = "status-dot is-err";
       pillEl.className = "status-pill is-err";
-      pillEl.textContent = "터널 오류";
-      document.getElementById("railStatusTitle").textContent = "터널 연결 오류";
-      document.getElementById("railStatusSub").textContent = tState.error || "연결 탭 확인";
+      pillEl.textContent = t("tunnel.error");
+      document.getElementById("railStatusTitle").textContent = t("tunnel.errorTitle");
+      document.getElementById("railStatusSub").textContent = tState.error || t("tunnel.checkConnectTab");
     } else {
       dotEl.className = "status-dot";
       pillEl.className = "status-pill";
-      pillEl.textContent = "로컬 전용";
-      document.getElementById("railStatusTitle").textContent = "로컬 대기 중";
+      pillEl.textContent = t("tunnel.localOnly");
+      document.getElementById("railStatusTitle").textContent = t("tunnel.localWaiting");
       document.getElementById("railStatusSub").textContent = data.localBaseUrl;
     }
 
@@ -600,7 +612,7 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "rail-root-btn";
-        btn.title = isReadonly ? `${root} (읽기 전용)` : root;
+        btn.title = isReadonly ? t("settings.roots.readOnlySuffix", { label: root }) : root;
         const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
         svg.setAttribute("class", "ico");
         svg.setAttribute("viewBox", "0 0 24 24");
@@ -632,18 +644,18 @@
         if (isReadonly) {
           const roBadge = document.createElement("span");
           roBadge.className = "status-pill";
-          roBadge.textContent = "읽기 전용";
+          roBadge.textContent = t("settings.roots.readOnly");
           row.append(roBadge);
         }
         const rmBtn = document.createElement("button");
         rmBtn.type = "button";
         rmBtn.className = "btn btn-compact";
-        rmBtn.textContent = "제거";
+        rmBtn.textContent = t("settings.roots.remove");
         rmBtn.disabled = roots.length <= 1;
         rmBtn.onclick = async () => {
           try {
             await apiPost("/_local/roots", { action: "remove", path: root });
-            showToast("작업 폴더를 제거했습니다.");
+            showToast(t("toast.rootsRemoved"));
             await refresh();
           } catch (err) {
             showToast(err.message);
@@ -667,13 +679,13 @@
     const isExternallyConnected = tState.state === "connected" && tState.mode !== "none";
 
     if (isExternallyConnected) {
-      document.getElementById("readyTunnelText").textContent = `${modeLabel} 연결됨`;
+      document.getElementById("readyTunnelText").textContent = t("tunnel.connected", { label: modeLabel });
       document.getElementById("readyTunnelSub").textContent =
         data.probeStatus && data.probeStatus.detail ? data.probeStatus.detail : data.publicBaseUrl;
     } else if (hasLocalClient) {
-      document.getElementById("readyTunnelText").textContent = "로컬 MCP 설정됨";
+      document.getElementById("readyTunnelText").textContent = t("tunnel.localMcpReady");
       document.getElementById("readyTunnelSub").textContent =
-        `${registeredLocalClients.map((c) => c.id).join(", ")} · 터널 불필요`;
+        t("tunnel.localMcpNoTunnel", { clients: registeredLocalClients.map((c) => c.id).join(", ") });
     } else {
       document.getElementById("readyTunnelText").textContent = modeLabel;
       document.getElementById("readyTunnelSub").textContent =
@@ -684,11 +696,13 @@
     const browserText = document.getElementById("readyBrowserText");
     const browserSub = document.getElementById("readyBrowserSub");
     if (bp.error) {
-      browserText.textContent = "브라우저 설정 오류";
-      browserSub.textContent = "브라우저 종류와 실행 경로를 확인하세요.";
+      browserText.textContent = t("browser.configError");
+      browserSub.textContent = t("browser.configErrorSub");
     } else {
-      browserText.textContent = bp.initialized ? "전용 프로필 초기화됨" : bp.chromeAvailable ? "전용 프로필 미로그인" : "기본 브라우저 사용";
-      browserSub.textContent = bp.chromeAvailable ? "전용 브라우저 프로필 지원" : "전용 브라우저 미감지 (기본 브라우저로 열림)";
+      browserText.textContent = bp.initialized
+        ? t("browser.initialized")
+        : bp.chromeAvailable ? t("browser.notLoggedIn") : t("browser.defaultBrowser");
+      browserSub.textContent = bp.chromeAvailable ? t("browser.profileSupported") : t("browser.profileMissing");
     }
 
     renderOAuthConnection(data);
@@ -703,13 +717,13 @@
       probeBadge.textContent = data.probeStatus.detail;
     } else {
       probeBadge.className = "status-pill";
-      probeBadge.textContent = tState.mode === "none" ? "로컬 전용" : "HTTPS 점검 대기";
+      probeBadge.textContent = tState.mode === "none" ? t("tunnel.localOnly") : t("mcpPanel.probeWaiting");
     }
 
     // Shared MCP URL & PIN
     document.getElementById("wsMcpUrl").textContent = data.mcpUrl;
     document.getElementById("connMcpUrl").textContent = data.mcpUrl;
-    const pinLabel = data.latestPin || "기존 PIN 유지됨 (새로 발급하려면 버튼 클릭)";
+    const pinLabel = data.latestPin || t("mcpPanel.pinKeptLong");
     document.getElementById("wsPinValue").textContent = pinLabel;
     document.getElementById("connPinValue").textContent = pinLabel;
 
@@ -720,27 +734,22 @@
     if (tState.mode === "quick") {
       noticeEl.hidden = false;
       noticeEl.className = "notice";
-      noticeEl.textContent =
-        "주의: Quick Tunnel 주소는 서버를 껐다 켜면 새로 발급되므로, 재시작할 때마다 커넥터를 다시 등록해야 합니다.";
+      noticeEl.textContent = t("notice.quick");
     } else if (tState.mode === "tailscale" && tState.state === "connected") {
       noticeEl.hidden = false;
       noticeEl.className = "notice is-ok";
-      noticeEl.textContent =
-        "고정 주소 활성: Tailscale Funnel URL은 서버를 껐다 켜도 동일하게 유지됩니다.";
+      noticeEl.textContent = t("notice.tailscaleActive");
     } else if (!isExternallyConnected && tState.mode === "none" && hasLocalClient) {
       noticeEl.hidden = false;
       noticeEl.className = "notice is-ok";
-      noticeEl.textContent =
-        "로컬 MCP는 Gemini CLI 등에서 사용할 수 있습니다. 일반 웹 채팅에 파일 트리와 Git diff를 보내려면 런처에서 첨부를 켜고 복사한 프롬프트를 붙여넣으세요.";
+      noticeEl.textContent = t("notice.localMcp");
     } else if (!isExternallyConnected && tState.mode === "none") {
       noticeEl.hidden = false;
       noticeEl.className = "notice";
       if (data.tailscaleStatus && data.tailscaleStatus.running && data.tailscaleStatus.dnsName) {
-        noticeEl.textContent =
-          "외부 HTTPS 터널이 꺼져 있습니다. 한국 리전에서 웹 '맞춤 앱'이 막힌 경우 '연결 및 로그인'에서 Gemini CLI 1클릭 연동을 쓰거나, Developer Mode 계정은 Tailscale Funnel을 켜세요.";
+        noticeEl.textContent = t("notice.tunnelOffTailscale");
       } else {
-        noticeEl.textContent =
-          "한국 리전에서는 gemini.google.com 웹 '맞춤 앱'이 제한될 수 있습니다. '연결 및 로그인'에서 Gemini CLI 1클릭 연동(터널 불필요) 또는 외부 HTTPS 터널 설정을 진행하세요.";
+        noticeEl.textContent = t("notice.tunnelOff");
       }
     } else {
       noticeEl.hidden = true;
@@ -754,7 +763,9 @@
 
     const bpBadge = document.getElementById("browserProfileBadge");
     bpBadge.className = bp.error ? "status-pill is-warn" : bp.initialized ? "status-pill is-ok" : "status-pill";
-    bpBadge.textContent = bp.error ? "브라우저 설정 오류" : bp.initialized ? "전용 프로필 초기화됨" : "첫 로그인 대기";
+    bpBadge.textContent = bp.error
+      ? t("connect.login.badgeError")
+      : bp.initialized ? t("connect.login.badgeInitialized") : t("connect.login.badgePending");
     document.getElementById("browserProfilePath").textContent = bp.profileDir || "-";
 
     renderAccounts(data.accounts);
@@ -767,12 +778,12 @@
       clientsUl.replaceChildren();
       if (clients.length === 0) {
         const li = document.createElement("li");
-        li.textContent = "등록된 OAuth 클라이언트 없음";
+        li.textContent = t("accounts.noClients");
         clientsUl.append(li);
       } else {
         for (const c of clients) {
           const li = document.createElement("li");
-          li.textContent = `${c.clientName} · ${c.clientId}${c.isStatic ? " (정적)" : " (DCR)"}`;
+          li.textContent = `${c.clientName} · ${c.clientId}${c.isStatic ? t("accounts.staticClient") : t("accounts.dcrClient")}`;
           clientsUl.append(li);
         }
       }
@@ -786,12 +797,12 @@
       eventsUl.replaceChildren();
       if (events.length === 0) {
         const li = document.createElement("li");
-        li.textContent = "아직 인증 이벤트 없음";
+        li.textContent = t("accounts.noEvents");
         eventsUl.append(li);
       } else {
         for (const ev of events.slice(0, 8)) {
           const li = document.createElement("li");
-          li.textContent = `${new Date(ev.ts).toLocaleTimeString()} · ${ev.detail}`;
+          li.textContent = `${new Date(ev.ts).toLocaleTimeString(I18N.intlLocale())} · ${ev.detail}`;
           eventsUl.append(li);
         }
       }
@@ -802,28 +813,31 @@
     const cfHint = pm.cloudflaredInstallHint || "brew install cloudflared";
     const tsHint = pm.tailscaleInstallHint || "brew install --cask tailscale";
     const tsMeta = document.getElementById("optTailscaleMeta");
-    tsMeta.textContent = data.tailscaleStatus ? `상태: ${data.tailscaleStatus.detail}` : "확인 중";
+    tsMeta.textContent = data.tailscaleStatus
+      ? t("connect.tunnel.status", { detail: data.tailscaleStatus.detail })
+      : t("connect.tunnel.statusChecking");
     const cfMeta = document.getElementById("optQuickMeta");
     cfMeta.textContent = data.cloudflaredInstalled
-      ? "상태: cloudflared 준비됨"
-      : `상태: cloudflared 미설치 (${cfHint})`;
+      ? t("connect.tunnel.cloudflaredReady")
+      : t("connect.tunnel.cloudflaredMissing", { hint: cfHint });
 
     const keepAwakeTitleEl = document.getElementById("keepAwakeTitle");
-    if (keepAwakeTitleEl && pm.keepAwakeLabel) {
-      keepAwakeTitleEl.textContent = pm.keepAwakeLabel;
+    if (keepAwakeTitleEl && pm.platform) {
+      keepAwakeTitleEl.textContent = t(`platform.keepAwake.${pm.platform}`);
     }
+    const pickerLabel = pm.platform ? t(`platform.pick.${pm.platform}`) : "";
     const pickerLabelEl = document.getElementById("btnPickRootFinderLabel");
-    if (pickerLabelEl && pm.folderPickerLabel) {
-      pickerLabelEl.textContent = pm.folderPickerLabel;
+    if (pickerLabelEl && pickerLabel) {
+      pickerLabelEl.textContent = pickerLabel;
     }
     const railPickEl = document.getElementById("railPickRoot");
-    if (railPickEl && pm.folderPickerLabel) {
-      railPickEl.title = pm.folderPickerLabel;
-      railPickEl.setAttribute("aria-label", pm.folderPickerLabel);
+    if (railPickEl && pickerLabel) {
+      railPickEl.title = pickerLabel;
+      railPickEl.setAttribute("aria-label", pickerLabel);
     }
     const svcTitleEl = document.getElementById("servicePanelTitle");
-    if (svcTitleEl && pm.serviceTitle) {
-      svcTitleEl.textContent = pm.serviceTitle;
+    if (svcTitleEl && pm.platform) {
+      svcTitleEl.textContent = t(`platform.service.${pm.platform}`);
     }
 
     const connPill = document.getElementById("connTunnelStatePill");
@@ -859,7 +873,7 @@
       tsNotice.className = "notice";
       tsNotice.replaceChildren();
       const span = document.createElement("span");
-      span.textContent = "Tailscale 계정에서 최초 1회 Funnel 활성화가 필요합니다: ";
+      span.textContent = t("connect.tunnel.enableFunnel");
       const a = document.createElement("a");
       a.href = tState.tailscaleEnableUrl;
       a.target = "_blank";
@@ -869,12 +883,11 @@
     } else if (tState.state === "error" && tState.error) {
       tsNotice.hidden = false;
       tsNotice.className = "notice";
-      tsNotice.textContent = `터널 오류: ${tState.error}`;
+      tsNotice.textContent = t("connect.tunnel.errorPrefix", { message: tState.error });
     } else if (!data.tailscaleStatus?.installed && !data.cloudflaredInstalled) {
       tsNotice.hidden = false;
       tsNotice.className = "notice";
-      tsNotice.textContent =
-        `외부 터널 도구가 아직 설치되어 있지 않습니다. 터미널에서 '${tsHint}' (추천·고정주소) 또는 '${cfHint}' 실행 후 다시 시도하세요.`;
+      tsNotice.textContent = t("connect.tunnel.toolsMissing", { tsHint, cfHint });
     } else {
       tsNotice.hidden = true;
     }
@@ -897,23 +910,23 @@
     const svcPath = svc.servicePath || svc.plistPath;
     if (!svc.supported) {
       svcBadge.className = "status-pill";
-      svcBadge.textContent = "미지원 OS";
+      svcBadge.textContent = t("service.unsupported");
     } else if (svc.loaded) {
       svcBadge.className = "status-pill is-ok";
-      svcBadge.textContent = "자동 실행 활성";
+      svcBadge.textContent = t("service.active");
     } else if (svc.installed && svc.checked === false) {
       svcBadge.className = "status-pill";
-      svcBadge.textContent = "등록됨";
+      svcBadge.textContent = t("service.registered");
     } else if (svc.installed) {
       svcBadge.className = "status-pill is-warn";
-      svcBadge.textContent = "설치됨 (미실행)";
+      svcBadge.textContent = t("service.installedNotRunning");
     } else {
       svcBadge.className = "status-pill";
-      svcBadge.textContent = "미등록";
+      svcBadge.textContent = t("service.notInstalled");
     }
     document.getElementById("serviceDetailText").textContent = svcPath
-      ? `서비스 라벨: ${svc.label} (${svcPath})`
-      : "시스템 로그인 시 자동으로 백그라운드 실행되도록 등록할 수 있습니다.";
+      ? t("settings.service.label", { label: svc.label, path: svcPath })
+      : t("settings.service.desc");
 
     // Files root selector sync (memoized; reset explorerPath when active root disappears)
     const filesSelect = document.getElementById("filesRootSelect");
@@ -924,8 +937,10 @@
       for (const root of roots) {
         const opt = document.createElement("option");
         opt.value = root;
-        opt.textContent = readonlySet.has(root) ? `${formatRootOptionLabel(root)} (읽기 전용)` : formatRootOptionLabel(root);
-        opt.title = readonlySet.has(root) ? `${root} (읽기 전용)` : root;
+        opt.textContent = readonlySet.has(root)
+          ? t("settings.roots.readOnlySuffix", { label: formatRootOptionLabel(root) })
+          : formatRootOptionLabel(root);
+        opt.title = readonlySet.has(root) ? t("settings.roots.readOnlySuffix", { label: root }) : root;
         filesSelect.append(opt);
       }
       if (explorerRoot && roots.includes(explorerRoot)) {
@@ -962,7 +977,9 @@
     const badge = document.getElementById("localClientsBadge");
     if (badge) {
       badge.className = registeredCount > 0 ? "status-pill is-ok" : "status-pill";
-      badge.textContent = registeredCount > 0 ? `${registeredCount}개 클라이언트 연동됨` : "미등록";
+      badge.textContent = registeredCount > 0
+        ? t("connect.localClients.registered", { count: registeredCount })
+        : t("connect.localClients.notRegistered");
     }
     const snippetBox = document.getElementById("stdioSnippetBox");
     if (snippetBox && typeof lc.snippetJson === "string" && lc.snippetJson !== lastSnippetJson) {
@@ -993,20 +1010,22 @@
       const pill = document.createElement("span");
       if (c.registered && c.upToDate) {
         pill.className = "status-pill is-ok";
-        pill.textContent = "연동됨";
+        pill.textContent = t("connect.localClients.linked");
       } else if (c.registered) {
         pill.className = "status-pill is-warn";
-        pill.textContent = "경로 갱신 필요";
+        pill.textContent = t("connect.localClients.needsPathUpdate");
       } else {
         pill.className = "status-pill";
-        pill.textContent = "미등록";
+        pill.textContent = t("connect.localClients.notRegistered");
       }
       head.append(title, pill);
 
       if (typeof c.cliInstalled === "boolean") {
         const cliTag = document.createElement("span");
         cliTag.className = "tag";
-        cliTag.textContent = c.cliInstalled ? "CLI 설치됨" : "CLI 미설치";
+        cliTag.textContent = c.cliInstalled
+          ? t("connect.localClients.cliInstalled")
+          : t("connect.localClients.cliMissing");
         head.append(cliTag);
       }
 
@@ -1022,17 +1041,19 @@
       const regBtn = document.createElement("button");
       regBtn.type = "button";
       regBtn.className = c.registered && c.upToDate ? "btn btn-compact" : "btn btn-primary btn-compact";
-      regBtn.textContent = c.registered ? (c.upToDate ? "재적용" : "경로 갱신") : "자동 등록";
+      regBtn.textContent = c.registered
+        ? (c.upToDate ? t("connect.localClients.reapply") : t("connect.localClients.updatePath"))
+        : t("connect.localClients.autoRegister");
       regBtn.onclick = async () => {
-        setBusy(regBtn, true, "등록 중...");
+        setBusy(regBtn, true, t("connect.localClients.registering"));
         try {
           await apiPost("/_local/clients/register", { client: c.id });
           showToast(
             c.id === "gemini-cli"
-              ? "Gemini CLI 등록 완료! 터미널에서 `gemini` 실행 후 `/mcp`로 연결하세요."
+              ? t("toast.clientRegisteredGemini")
               : c.id === "antigravity"
-                ? "Antigravity 등록 완료! 앱을 완전히 종료했다가 다시 실행해야 도구가 나타납니다."
-                : `${c.label}에 Gemination stdio MCP를 등록했습니다.`,
+                ? t("toast.clientRegisteredAntigravity")
+                : t("toast.clientRegistered", { label: c.label }),
           );
           await refresh();
         } catch (err) {
@@ -1045,13 +1066,13 @@
       const unregBtn = document.createElement("button");
       unregBtn.type = "button";
       unregBtn.className = "btn btn-compact";
-      unregBtn.textContent = "해제";
+      unregBtn.textContent = t("connect.localClients.unregister");
       unregBtn.disabled = !c.registered;
       unregBtn.onclick = async () => {
-        setBusy(unregBtn, true, "해제 중...");
+        setBusy(unregBtn, true, t("connect.localClients.unregistering"));
         try {
           await apiPost("/_local/clients/unregister", { client: c.id });
-          showToast(`${c.label} 연동을 해제했습니다.`);
+          showToast(t("toast.clientUnregistered", { label: c.label }));
           await refresh();
         } catch (err) {
           showToast(err.message);
@@ -1086,9 +1107,7 @@
       }
       return true;
     });
-    const emptyMsg = entries.length > 0
-      ? "검색 또는 필터 조건에 일치하는 로그가 없습니다."
-      : "기록된 도구 호출이 없습니다.";
+    const emptyMsg = entries.length > 0 ? t("audit.noMatch") : t("audit.empty");
     renderAuditRows(document.getElementById("fullAuditBody"), filtered, emptyMsg);
   }
 
@@ -1098,7 +1117,7 @@
       return;
     }
     lastProcessesKey = nextProcessesKey;
-    document.getElementById("processCountLabel").textContent = `${processes.length}개`;
+    document.getElementById("processCountLabel").textContent = t("processes.count", { count: processes.length });
     const tbody = document.getElementById("processesBody");
     tbody.replaceChildren();
     if (processes.length === 0) {
@@ -1106,7 +1125,7 @@
       const td = document.createElement("td");
       td.colSpan = 6;
       td.className = "muted-meta";
-      td.textContent = "현재 세션에서 시작한 백그라운드 프로세스가 없습니다.";
+      td.textContent = t("processes.empty");
       tr.append(td);
       tbody.append(tr);
       return;
@@ -1129,13 +1148,13 @@
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
       stopBtn.className = "btn btn-danger btn-compact";
-      stopBtn.textContent = "중지";
+      stopBtn.textContent = t("processes.stop");
       stopBtn.disabled = p.status !== "running";
       stopBtn.onclick = async () => {
-        setBusy(stopBtn, true, "중지 중...");
+        setBusy(stopBtn, true, t("processes.stopping"));
         try {
           await apiPost("/_local/processes/stop", { id: p.id });
-          showToast(`프로세스 ${p.id}를 중지했습니다.`);
+          showToast(t("processes.stopped", { id: p.id }));
           await refresh();
         } catch (err) {
           showToast(err.message);
@@ -1153,7 +1172,7 @@
     if (!explorerRoot) return;
     const dirToLoad = explorerPath || explorerRoot;
     const refreshBtn = document.getElementById("btnFilesRefresh");
-    setBusy(refreshBtn, true, "로딩 중...");
+    setBusy(refreshBtn, true, t("common.loading"));
     try {
       const [filesRes, gitRes] = await Promise.all([
         apiGet(`/_local/files?path=${encodeURIComponent(dirToLoad)}&root=${encodeURIComponent(explorerRoot)}`),
@@ -1169,7 +1188,7 @@
       if (!filesRes.entries || filesRes.entries.length === 0) {
         const empty = document.createElement("div");
         empty.className = "muted-meta";
-        empty.textContent = "비어 있는 폴더입니다.";
+        empty.textContent = t("files.empty");
         tree.append(empty);
       } else {
         for (const item of filesRes.entries) {
@@ -1190,7 +1209,7 @@
 
           const right = document.createElement("span");
           right.className = "tree-size";
-          right.textContent = item.type === "directory" ? "DIR" : item.size !== undefined ? `${item.size}B` : "";
+          right.textContent = item.type === "directory" ? t("files.dir") : item.size !== undefined ? `${item.size}B` : "";
 
           btn.append(left, right);
           btn.onclick = () => {
@@ -1205,10 +1224,11 @@
         }
       }
 
-      document.getElementById("gitStatusOut").textContent = gitRes.status || "(변경 사항 없음)";
-      document.getElementById("gitDiffOut").textContent = gitRes.diff || "(diff 없음)";
+      document.getElementById("gitStatusOut").textContent =
+        gitRes.isGitRepo === false ? t("git.notRepo") : gitRes.status || t("git.noChanges");
+      document.getElementById("gitDiffOut").textContent = gitRes.diff || t("git.noDiff");
     } catch (err) {
-      document.getElementById("gitStatusOut").textContent = `조회 오류: ${err.message}`;
+      document.getElementById("gitStatusOut").textContent = t("files.loadError", { message: err.message });
       showToast(err.message);
     } finally {
       setBusy(refreshBtn, false);
@@ -1217,16 +1237,17 @@
 
   async function loadFilePreview(filePath) {
     document.getElementById("previewPath").textContent = filePath;
-    document.getElementById("filePreviewContent").textContent = "파일 읽는 중...";
+    document.getElementById("filePreviewContent").textContent = t("files.reading");
     setInspectorTab("preview");
     try {
       const res = await apiGet(
         `/_local/file-content?path=${encodeURIComponent(filePath)}&root=${encodeURIComponent(explorerRoot)}`,
       );
-      document.getElementById("previewPath").textContent = res.path + (res.truncated ? " (일부만 표시)" : "");
-      document.getElementById("filePreviewContent").textContent = res.content || "(빈 파일)";
+      document.getElementById("previewPath").textContent =
+        res.path + (res.truncated ? t("files.truncated") : "");
+      document.getElementById("filePreviewContent").textContent = res.content || t("files.emptyFile");
     } catch (err) {
-      document.getElementById("filePreviewContent").textContent = `미리보기 불가: ${err.message}`;
+      document.getElementById("filePreviewContent").textContent = t("files.previewFailed", { message: err.message });
       showToast(err.message);
     }
   }
@@ -1321,10 +1342,10 @@
         ...(urlOverride ? { url: urlOverride } : {}),
       });
       const msg = res.usedMode === "system-browser"
-        ? "기본 브라우저로 Gemini를 열었습니다."
+        ? t("toast.geminiOpenedDefault")
         : res.opened
-          ? "선택한 프로필에서 Gemini를 열었습니다."
-          : "이 환경에서는 브라우저 창을 열 수 없습니다.";
+          ? t("toast.geminiOpenedProfile")
+          : t("toast.geminiOpenUnavailable");
       showToast(extraMessagePrefix ? `${extraMessagePrefix} ${msg}` : msg);
       await refresh();
     } catch (err) {
@@ -1343,7 +1364,7 @@
     const cmd = document.getElementById("geminiInstallCmd")?.textContent || "npm install -g @google/gemini-cli";
     try {
       await navigator.clipboard.writeText(cmd);
-      showToast("Gemini CLI 설치 명령을 복사했습니다.");
+      showToast(t("toast.cliInstallCopied"));
     } catch {
       showToast(cmd);
     }
@@ -1353,9 +1374,9 @@
     const snippet = state?.localClients?.snippetJson || document.getElementById("stdioSnippetBox")?.textContent || "";
     try {
       await navigator.clipboard.writeText(snippet);
-      showToast("stdio MCP JSON 설정을 복사했습니다.");
+      showToast(t("toast.stdioCopied"));
     } catch {
-      showToast("JSON 복사 실패 — 위 박스 내용을 직접 복사하세요.");
+      showToast(t("toast.stdioCopyFailed"));
     }
   });
 
@@ -1363,7 +1384,7 @@
     const enabled = e.currentTarget.checked;
     try {
       await apiPost("/_local/accounts/rotation", { enabled });
-      showToast(`계정 로테이션 ${enabled ? "켜짐" : "꺼짐"}`);
+      showToast(enabled ? t("toast.rotationOn") : t("toast.rotationOff"));
       await refresh();
     } catch (err) {
       e.currentTarget.checked = !enabled;
@@ -1372,12 +1393,12 @@
   });
 
   document.getElementById("btnResetBrowserProfile").addEventListener("click", async (e) => {
-    if (!window.confirm("전용 브라우저 프로필(Google 로그인 세션 포함)을 초기화할까요?")) return;
+    if (!window.confirm(t("toast.resetProfileConfirm"))) return;
     const btn = e.currentTarget;
-    setBusy(btn, true, "초기화 중...");
+    setBusy(btn, true, t("toast.resetting"));
     try {
       const res = await apiPost("/_local/browser/reset-profile");
-      showToast(res.removed ? "전용 브라우저 로그인 프로필을 초기화했습니다." : "초기화할 프로필이 없습니다.");
+      showToast(res.removed ? t("toast.resetProfileDone") : t("toast.resetProfileNone"));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1391,11 +1412,7 @@
     const isLocalOnly = typeof state.mcpUrl === "string" && state.mcpUrl.startsWith("http://127.0.0.1");
     try {
       await navigator.clipboard.writeText(state.mcpUrl);
-      showToast(
-        isLocalOnly
-          ? "로컬 주소가 복사되었습니다. gemini.google.com 연결에는 외부 HTTPS 터널이 필요합니다."
-          : "MCP URL을 클립보드에 복사했습니다.",
-      );
+      showToast(isLocalOnly ? t("toast.copyLocalUrl") : t("toast.copyUrl"));
     } catch {
       showToast(`URL: ${state.mcpUrl}`);
     }
@@ -1404,11 +1421,11 @@
   document.getElementById("btnConnCopyUrl").addEventListener("click", () => void copyMcpUrl());
 
   async function rotatePinAction(btn) {
-    setBusy(btn, true, "발급 중...");
+    setBusy(btn, true, t("toast.pinIssuing"));
     try {
       const res = await apiPost("/_local/rotate-pin");
       try { await navigator.clipboard.writeText(res.pin); } catch {}
-      showToast(`새 승인 PIN 발급됨: ${res.pin}`);
+      showToast(t("toast.pinRotated", { pin: res.pin }));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1420,11 +1437,11 @@
   document.getElementById("btnConnRotatePin").addEventListener("click", (e) => void rotatePinAction(e.currentTarget));
 
   async function revokeAllAction(btn) {
-    if (!window.confirm("연결된 모든 OAuth 액세스/리프레시 토큰을 즉시 폐기할까요?")) return;
-    setBusy(btn, true, "차단 중...");
+    if (!window.confirm(t("toast.revokeAllConfirm"))) return;
+    setBusy(btn, true, t("toast.revokeAllBlocking"));
     try {
       const res = await apiPost("/_local/revoke-all");
-      showToast(`모든 OAuth 토큰을 폐기했습니다 (${res.revokedCount}건).`);
+      showToast(t("toast.revokeAllDone", { count: res.revokedCount }));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1457,14 +1474,14 @@
 
   studioChatInput.addEventListener("input", syncStudioControls);
   composerRootSelect.addEventListener("change", () => {
-    void saveStudioChoice({ lastRoot: composerRootSelect.value }, "작업 폴더 선택을 저장했습니다.");
+    void saveStudioChoice({ lastRoot: composerRootSelect.value }, t("toast.saveRoot"));
   });
   document.getElementById("studioChatForm").addEventListener("submit", (e) => {
     e.preventDefault();
-    void saveStudioChoice({ geminiChatUrl: studioChatInput.value.trim() }, "Gemini 채팅 주소를 저장했습니다.");
+    void saveStudioChoice({ geminiChatUrl: studioChatInput.value.trim() }, t("toast.saveChat"));
   });
   document.getElementById("btnForgetChat").addEventListener("click", () => {
-    void saveStudioChoice({ geminiChatUrl: null }, "저장한 Gemini 채팅 주소를 지웠습니다.");
+    void saveStudioChoice({ geminiChatUrl: null }, t("toast.forgetChat"));
   });
 
   async function launchTask(btn, newChat) {
@@ -1472,14 +1489,13 @@
     const targetRoot = composerRootSelect.value;
     if (!profile || !targetRoot || studioBusy) return;
     studioBusy = true;
-    setBusy(btn, true, "준비 중...");
+    setBusy(btn, true, t("toast.preparing"));
     syncStudioControls();
     setComposerLaunchStatus("");
     showClipboardFallback("");
 
-    const prompt = document.getElementById("composerInput").value.trim()
-      || "먼저 이 폴더의 파일 목록을 보여주고 프로젝트 구조를 설명해 줘.";
-    let composed = `[로컬 작업 폴더: ${targetRoot}]\n${prompt}`;
+    const prompt = document.getElementById("composerInput").value.trim() || t("composer.defaultPrompt");
+    let composed = `${t("composer.rootPrefix", { root: targetRoot })}\n${prompt}`;
     let contextMessage = "";
     try {
       if (document.getElementById("chkAttachContext").checked) {
@@ -1487,17 +1503,17 @@
           const pack = await apiPost("/_local/context-pack", { root: targetRoot, prompt });
           composed = pack.composedPrompt;
         } catch (err) {
-          contextMessage = `파일 트리와 Git diff를 첨부하지 못했습니다. ${err.message}`;
+          contextMessage = t("toast.contextAttachFailed", { message: err.message });
         }
       }
       if (state?.studioState?.profile !== profile) return;
 
       let copied = false;
-      let clipboardMessage = "클립보드에 복사하지 못했습니다. 아래 프롬프트를 직접 복사하세요.";
+      let clipboardMessage = t("toast.clipboardFailed");
       try {
         await navigator.clipboard.writeText(composed);
         copied = true;
-        clipboardMessage = "프롬프트를 복사했습니다.";
+        clipboardMessage = t("toast.promptCopied");
       } catch {
         if (state?.studioState?.profile === profile) showClipboardFallback(composed);
       }
@@ -1506,13 +1522,11 @@
       try {
         const launch = await apiPost("/_local/browser/open-gemini", { profile, lastRoot: targetRoot, newChat });
         if (launch.opened) {
-          launchMessage = launch.resumedChat
-            ? "저장한 Gemini 채팅 주소로 브라우저를 실행했습니다."
-            : "새 Gemini 채팅 주소로 브라우저를 실행했습니다.";
+          launchMessage = launch.resumedChat ? t("toast.launchSaved") : t("toast.launchNew");
         } else if (launch.note === "headless/CI") {
-          launchMessage = "현재 환경에서는 브라우저 실행이 꺼져 있습니다.";
+          launchMessage = t("toast.launchHeadless");
         } else {
-          launchMessage = launch.note || "Gemini를 열지 못했습니다. 해당 프로필의 브라우저에서 Gemini를 여세요.";
+          launchMessage = launch.note || t("toast.launchFailed");
         }
         await refresh(true);
       } catch (err) {
@@ -1542,13 +1556,13 @@
     const mode = checked ? checked.value : "none";
     const customUrl = document.getElementById("customUrlInput").value.trim();
 
-    setBusy(btn, true, "연결 중...");
+    setBusy(btn, true, t("connect.tunnel.connecting"));
     try {
       await apiPost("/_local/tunnel/start", {
         mode,
         ...(mode === "custom" ? { publicUrl: customUrl } : {}),
       });
-      showToast(`${formatTunnelLabel(mode)} 연결 완료`);
+      showToast(t("connect.tunnel.connected", { label: formatTunnelLabel(mode) }));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1560,11 +1574,11 @@
 
   document.getElementById("btnTunnelStop").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
-    setBusy(btn, true, "중지 중...");
+    setBusy(btn, true, t("connect.tunnel.stopping"));
     try {
       await apiPost("/_local/tunnel/stop");
       tunnelRadioInitialized = false;
-      showToast("외부 터널을 중지했습니다.");
+      showToast(t("toast.tunnelStopped"));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1576,7 +1590,7 @@
   document.getElementById("btnOpenTailscaleApp").addEventListener("click", async () => {
     try {
       await apiPost("/_local/tunnel/open-tailscale");
-      showToast("Tailscale 앱 열기 요청 완료");
+      showToast(t("toast.tailscaleOpen"));
     } catch (err) {
       showToast(err.message);
     }
@@ -1586,7 +1600,7 @@
   async function updateSettings(patch) {
     try {
       await apiPost("/_local/settings", patch);
-      showToast("설정이 저장되었습니다.");
+      showToast(t("settings.saved"));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1616,18 +1630,18 @@
   );
 
   async function pickFolderViaFinder(btn) {
-    setBusy(btn, true, "폴더 선택 중...");
+    setBusy(btn, true, t("settings.roots.picking"));
     try {
       const res = await apiPost("/_local/roots/pick");
       if (res.unsupported) {
-        showToast("네이티브 폴더 선택기가 없어 직접 경로 입력창으로 이동합니다.");
+        showToast(t("toast.rootsPickUnsupported"));
         switchView("settings");
         const inputEl = document.getElementById("settingsAddRootInput");
         if (inputEl) inputEl.focus();
       } else if (res.cancelled) {
-        showToast("폴더 선택이 취소되었습니다.");
+        showToast(t("toast.rootsPickCancelled"));
       } else {
-        showToast(`작업 폴더 추가됨: ${res.added}`);
+        showToast(t("toast.rootsAddedPath", { path: res.added }));
       }
       await refresh();
     } catch (err) {
@@ -1646,12 +1660,12 @@
     const pathVal = input.value.trim();
     if (!pathVal) return;
     const readonly = Boolean(roCheckbox && roCheckbox.checked);
-    setBusy(btn, true, "추가 중...");
+    setBusy(btn, true, t("settings.roots.adding"));
     try {
       await apiPost("/_local/roots", { action: "add", path: pathVal, readonly });
       input.value = "";
       if (roCheckbox) roCheckbox.checked = false;
-      showToast(readonly ? "읽기 전용 폴더를 추가했습니다." : "작업 폴더를 추가했습니다.");
+      showToast(readonly ? t("toast.readonlyRootsAdded") : t("toast.rootsAdded"));
       await refresh();
     } catch (err) {
       showToast(err.message);
@@ -1687,7 +1701,7 @@
   // Activity filter bindings
   document.getElementById("btnActivityRefresh").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
-    setBusy(btn, true, "갱신 중...");
+    setBusy(btn, true, t("activity.refreshing"));
     try {
       await refresh();
     } finally {
@@ -1719,6 +1733,38 @@
       }
     }
   });
+
+  // Language switcher
+  if (langSelectEl) {
+    langSelectEl.addEventListener("change", () => {
+      I18N.setLocale(langSelectEl.value);
+      applyLocale();
+    });
+  }
+
+  function applyLocale() {
+    I18N.applyStatic(document);
+    if (langSelectEl) langSelectEl.value = I18N.getLocale();
+    if (VIEW_KEYS[currentView]) {
+      document.getElementById("topbarTitle").textContent = t(VIEW_KEYS[currentView]);
+    }
+    // Dynamic regions are memoized by content key; clear the keys so the next
+    // refresh rebuilds every localized string instead of keeping Korean text.
+    lastRootsKey = "";
+    lastClientsKey = "";
+    lastEventsKey = "";
+    lastProcessesKey = "";
+    lastRecentAuditKey = "";
+    lastFullAuditKey = "";
+    lastAuditFilterKey = "";
+    lastLocalClientsKey = "";
+    lastAccountsKey = "";
+    lastFileReceiptsKey = "";
+    lastSnippetJson = "";
+    const filesSelectEl = document.getElementById("filesRootSelect");
+    if (filesSelectEl) delete filesSelectEl.dataset.rootsKey;
+    if (state) renderStatus(state);
+  }
 
   void refresh();
   setInterval(() => void refresh(), 3000);

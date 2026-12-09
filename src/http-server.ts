@@ -26,6 +26,7 @@ import { ProviderError } from "./provider-release.ts";
 import { addApprovedRoot, allApprovedRoots, defaultWorkspaceCwd, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
 import {
   getDashboardCss,
+  getDashboardI18nJs,
   getDashboardJs,
   isDirectLocalRequest,
   isLoopbackHostWithoutProxyHeaders,
@@ -485,6 +486,17 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           status: 200,
           headers: {
             "Content-Type": "text/css; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+
+      if (req.method === "GET" && pathname === "/_local/assets/i18n.js") {
+        return new Response(getDashboardI18nJs(), {
+          status: 200,
+          headers: {
+            "Content-Type": "text/javascript; charset=utf-8",
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
           },
