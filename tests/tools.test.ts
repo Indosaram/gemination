@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bu
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -98,6 +99,27 @@ afterEach(() => {
 });
 
 describe("Gemination MCP tools", () => {
+  test("search_files keeps rg results when rg reports unreadable files instead of walking synchronously", async () => {
+    // rg exits 2 when any file is unreadable (EDEADLK on evicted iCloud files, EACCES).
+    // The synchronous fallback walk ignores .ignore and blocks the shared event loop.
+    writeFileSync(join(workspaceDir, ".ignore"), "ignored.txt\n");
+    writeFileSync(join(workspaceDir, "ignored.txt"), "needle\n");
+    writeFileSync(join(workspaceDir, "visible.txt"), "needle\n");
+    const unreadable = join(workspaceDir, "unreadable.txt");
+    writeFileSync(unreadable, "needle\n");
+    chmodSync(unreadable, 0o000);
+    const { client, close } = await connectTestClient();
+    try {
+      const res = parseToolJson(
+        await client.callTool({ name: "search_files", arguments: { pattern: "needle", mode: "content" } }),
+      );
+      expect(res.results).toEqual([expect.objectContaining({ relativePath: "visible.txt" })]);
+    } finally {
+      chmodSync(unreadable, 0o600);
+      await close();
+    }
+  });
+
   test("filesystem read/write/edit/search/list tools work end-to-end", async () => {
     const { client, close } = await connectTestClient();
     try {

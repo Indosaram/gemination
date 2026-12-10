@@ -346,7 +346,10 @@ function fallbackSearch(
   glob: string | undefined,
   maxResults: number,
   isProtected: (path: string) => boolean,
-): Array<Record<string, unknown>> {
+): { results: Array<Record<string, unknown>>; timedOut: boolean } {
+  // Synchronous walk: bound it so one search cannot stall the shared event loop indefinitely.
+  const deadline = Date.now() + 15_000;
+  let timedOut = false;
   const results: Array<Record<string, unknown>> = [];
   const globRegex = glob ? globToRegex(glob) : null;
   let contentRegex: RegExp;
@@ -357,7 +360,7 @@ function fallbackSearch(
   }
 
   function walk(dir: string): void {
-    if (results.length >= maxResults) return;
+    if (results.length >= maxResults || timedOut) return;
     if (isProtected(dir)) return;
     let entries;
     try {
@@ -366,7 +369,11 @@ function fallbackSearch(
       return;
     }
     for (const entry of entries) {
-      if (results.length >= maxResults) return;
+      if (results.length >= maxResults || timedOut) return;
+      if (Date.now() > deadline) {
+        timedOut = true;
+        return;
+      }
       if (entry.name === ".git" || entry.name === "node_modules") continue;
       const full = join(dir, entry.name);
       if (isProtected(full)) continue;
@@ -410,7 +417,7 @@ function fallbackSearch(
   }
 
   walk(rootDir);
-  return results;
+  return { results, timedOut };
 }
 
 export function createGeminationMcpServer(ctx: ToolContext): McpServer {
@@ -803,6 +810,15 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
               ];
 
           const res = await runArgv(argv, searchRoot, 15_000, ctx.config.maxOutputBytes * 4);
+          // rg exits 2 when some files were unreadable (EDEADLK on evicted iCloud files) and is
+          // killed on timeout; its matches are still valid, so never fall back to the synchronous
+          // walk, which blocks every other MCP request until it finishes.
+          if (!res.timedOut && res.exitCode !== 0 && res.exitCode !== 1 && res.exitCode !== 2) {
+            return errorResult(`rg failed (exit ${res.exitCode}): ${res.stderr.slice(0, 500)}`);
+          }
+          const partial = res.timedOut
+            ? { timedOut: true, note: "Search hit the 15s limit; results are partial. Narrow path or glob." }
+            : {};
           if (mode === "files") {
             let filterRegex: RegExp;
             try {
@@ -816,43 +832,47 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
               .filter((line) => filterRegex.test(line) && !isProtected(line))
               .slice(0, maxResults)
               .map((full) => ({ path: full, relativePath: relative(searchRoot, full) || full }));
-            return jsonResult({ root: searchRoot, mode, count: lines.length, results: lines });
+            return jsonResult({ root: searchRoot, mode, count: lines.length, results: lines, ...partial });
           }
 
-          if (res.exitCode === 0 || res.exitCode === 1) {
-            const matches: Array<Record<string, unknown>> = [];
-            for (const line of res.stdout.split(/\r?\n/)) {
-              if (!line.trim()) continue;
-              try {
-                const event = JSON.parse(line) as {
-                  type?: string;
-                  data?: {
-                    path?: { text?: string };
-                    line_number?: number;
-                    lines?: { text?: string };
-                  };
+          const matches: Array<Record<string, unknown>> = [];
+          for (const line of res.stdout.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            try {
+              const event = JSON.parse(line) as {
+                type?: string;
+                data?: {
+                  path?: { text?: string };
+                  line_number?: number;
+                  lines?: { text?: string };
                 };
-                if (event.type === "match" && event.data?.path?.text) {
-                  const fullPath = event.data.path.text;
-                  if (isProtected(fullPath)) continue;
-                  matches.push({
-                    path: fullPath,
-                    relativePath: relative(searchRoot, fullPath) || fullPath,
-                    line: event.data.line_number,
-                    text: (event.data.lines?.text ?? "").trimEnd().slice(0, 300),
-                  });
-                  if (matches.length >= maxResults) break;
-                }
-              } catch {
-                // Skip non-JSON line.
+              };
+              if (event.type === "match" && event.data?.path?.text) {
+                const fullPath = event.data.path.text;
+                if (isProtected(fullPath)) continue;
+                matches.push({
+                  path: fullPath,
+                  relativePath: relative(searchRoot, fullPath) || fullPath,
+                  line: event.data.line_number,
+                  text: (event.data.lines?.text ?? "").trimEnd().slice(0, 300),
+                });
+                if (matches.length >= maxResults) break;
               }
+            } catch {
+              // Skip non-JSON line.
             }
-            return jsonResult({ root: searchRoot, mode, count: matches.length, results: matches });
           }
+          return jsonResult({ root: searchRoot, mode, count: matches.length, results: matches, ...partial });
         }
 
-        const results = fallbackSearch(searchRoot, pattern, mode, glob, maxResults, isProtected);
-        return jsonResult({ root: searchRoot, mode, count: results.length, results });
+        const { results, timedOut } = fallbackSearch(searchRoot, pattern, mode, glob, maxResults, isProtected);
+        return jsonResult({
+          root: searchRoot,
+          mode,
+          count: results.length,
+          results,
+          ...(timedOut ? { timedOut: true, note: "Search hit the 15s limit; results are partial. Narrow path or glob." } : {}),
+        });
       }),
   );
 
