@@ -6053,6 +6053,46 @@ test("passes the requested web model to the page and reports the modes its picke
   }
 });
 
+// Aside 2.0.2650 refuses a whole cell, string literals included, whose source
+// matches this pattern. A prompt that quotes code must still reach the page
+// unchanged, and the page program itself never matches. The request line
+// carries no raw "(", "/" or line or paragraph separator, so no later page
+// program text can complete a match that the prompt starts.
+const asideModuleAccess = /\b(?:require|import)(?:(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n))*\(|^\s*import\s/m;
+test.each([
+  'Explain (await import("./x.js")) and require ("y").',
+  "require /* a comment */ ('y') and import // a comment\n('z')",
+  "line one\u2028import x from 'y'\u2029import z",
+])("sends a prompt that Aside's module filter would refuse unchanged: %j", async prompt => {
+  expect(asideModuleAccess.test(readAsideProgram())).toBe(false);
+  const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
+  try {
+    const aside = await makeMockAside(dir, `(() => {
+      let data;
+      return (code, profile, call) => {
+        const text = (value) => ({ content: [{ type: "text", text: value }] });
+        if (${asideModuleAccess}.test(code)) {
+          return { content: [{ type: "text", text: "Error: Error: Error: External modules are not available in the REPL: no import or require." }], isError: true };
+        }
+        if (call === 0) {
+          const line = code.split("\\n", 1)[0];
+          if (/[(/\\u2028\\u2029]/.test(line)) return text("GEMINATION_SUBMIT/1 1 unescaped_request");
+          data = JSON.parse(line.slice("const request = ".length, -1));
+          return text("GEMINATION_SUBMIT/1 1");
+        }
+        if (call === 1) return text("GEMINATION_SUBMIT/1 1");
+        return text("GEMINATION_REPLY/1 " + JSON.stringify({ text: data.prompt }));
+      };
+    })()`);
+    const result = await runDriver(aside, prompt);
+    expect({ ...result, raw: JSON.parse(result.raw || "null") }).toEqual({
+      raw: { text: prompt, sends: 1, lastSendAgeMs: expect.any(Number) }, error: "navigations=1", code: 0,
+    });
+  } finally {
+    await removeMockCliDir(dir);
+  }
+});
+
 test("passes over the restoration report and writes only the verified reply", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gemination-aside-test-"));
   try {
