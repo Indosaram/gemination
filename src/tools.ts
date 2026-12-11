@@ -810,9 +810,9 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
               ];
 
           const res = await runArgv(argv, searchRoot, 15_000, ctx.config.maxOutputBytes * 4);
-          // rg exits 2 when some files were unreadable (EDEADLK on evicted iCloud files) and is
-          // killed on timeout; its matches are still valid, so never fall back to the synchronous
-          // walk, which blocks every other MCP request until it finishes.
+          // rg exits 2 when some files were unreadable (EDEADLK on evicted iCloud files, EACCES) and is
+          // killed on timeout; the matches it reported are still valid, so these never fall back to the
+          // synchronous walk, which blocks every other MCP request until it finishes.
           if (!res.timedOut && res.exitCode !== 0 && res.exitCode !== 1 && res.exitCode !== 2) {
             return errorResult(`rg failed (exit ${res.exitCode}): ${res.stderr.slice(0, 500)}`);
           }
@@ -836,6 +836,7 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
           }
 
           const matches: Array<Record<string, unknown>> = [];
+          let searched = false;
           for (const line of res.stdout.split(/\r?\n/)) {
             if (!line.trim()) continue;
             try {
@@ -845,8 +846,12 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
                   path?: { text?: string };
                   line_number?: number;
                   lines?: { text?: string };
+                  stats?: { searches?: number };
                 };
               };
+              if (event.type === "begin" || event.type === "match" || (event.type === "summary" && (event.data?.stats?.searches ?? 0) > 0)) {
+                searched = true;
+              }
               if (event.type === "match" && event.data?.path?.text) {
                 const fullPath = event.data.path.text;
                 if (isProtected(fullPath)) continue;
@@ -862,7 +867,12 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
               // Skip non-JSON line.
             }
           }
-          return jsonResult({ root: searchRoot, mode, count: matches.length, results: matches, ...partial });
+          // rg also exits 2 when it refuses the pattern or glob before searching any file,
+          // such as a lone "(" that its regex syntax rejects. That search runs in the bounded
+          // walk below, which matches an invalid pattern literally.
+          if (res.timedOut || res.exitCode !== 2 || searched) {
+            return jsonResult({ root: searchRoot, mode, count: matches.length, results: matches, ...partial });
+          }
         }
 
         const { results, timedOut } = fallbackSearch(searchRoot, pattern, mode, glob, maxResults, isProtected);

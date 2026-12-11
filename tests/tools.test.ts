@@ -1,8 +1,7 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -27,6 +26,9 @@ import { ProcessManager } from "../src/process-manager.ts";
 import { AuditLogger } from "../src/security.ts";
 import { createGeminationMcpServer } from "../src/tools.ts";
 import type { GeminationConfig } from "../src/types.ts";
+import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
+
+beforeAll(prepareMockCli, 120_000);
 
 let workspaceDir: string;
 let configDir: string;
@@ -99,25 +101,50 @@ afterEach(() => {
 });
 
 describe("Gemination MCP tools", () => {
-  test("search_files keeps rg results when rg reports unreadable files instead of walking synchronously", async () => {
-    // rg exits 2 when any file is unreadable (EDEADLK on evicted iCloud files, EACCES).
-    // The synchronous fallback walk ignores .ignore and blocks the shared event loop.
-    writeFileSync(join(workspaceDir, ".ignore"), "ignored.txt\n");
-    writeFileSync(join(workspaceDir, "ignored.txt"), "needle\n");
-    writeFileSync(join(workspaceDir, "visible.txt"), "needle\n");
-    const unreadable = join(workspaceDir, "unreadable.txt");
-    writeFileSync(unreadable, "needle\n");
-    chmodSync(unreadable, 0o000);
+  // search_files runs whatever `rg` it finds, and CI runners have none, so these
+  // tests install an `rg` that prints the given --json events about files in the
+  // searched folder, then exits 2 with ripgrep's message, as ripgrep does.
+  async function searchWithFailingRg(pattern: string, events: string, message: string): Promise<Record<string, unknown>> {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-mock-rg-"));
+    const rg = makeMockCli(dir, "rg", `
+      import { join } from "node:path";
+      const root = process.argv.at(-1);
+      const file = name => ({ text: join(root, name) });
+      process.stdout.write(${events}.map(event => JSON.stringify(event) + "\\n").join(""));
+      process.stderr.write(${JSON.stringify(message + "\n")});
+      process.exitCode = 2;
+    `);
+    const which = Bun.which;
+    const spy = spyOn(Bun, "which").mockImplementation((command, options) => command === "rg" ? rg : which(command, options));
     const { client, close } = await connectTestClient();
     try {
-      const res = parseToolJson(
-        await client.callTool({ name: "search_files", arguments: { pattern: "needle", mode: "content" } }),
-      );
-      expect(res.results).toEqual([expect.objectContaining({ relativePath: "visible.txt" })]);
+      return parseToolJson(await client.callTool({ name: "search_files", arguments: { pattern, mode: "content" } }));
     } finally {
-      chmodSync(unreadable, 0o600);
+      spy.mockRestore();
       await close();
+      await removeMockCliDir(dir);
     }
+  }
+
+  test("search_files keeps rg's matches when rg could not read some files, without walking the folder", async () => {
+    // The walk would also report this file, which rg skipped by its ignore rules.
+    writeFileSync(join(workspaceDir, "ignored.txt"), "needle\n");
+    writeFileSync(join(workspaceDir, "visible.txt"), "needle\n");
+    const res = await searchWithFailingRg("needle", `[
+      { type: "begin", data: { path: file("visible.txt") } },
+      { type: "match", data: { path: file("visible.txt"), lines: { text: "needle\\n" }, line_number: 1 } },
+      { type: "end", data: { path: file("visible.txt") } },
+      { type: "summary", data: { stats: { searches: 2, searches_with_match: 1 } } },
+    ]`, "rg: unreadable.txt: Resource deadlock avoided (os error 11)");
+    expect(res.results).toEqual([expect.objectContaining({ relativePath: "visible.txt", line: 1, text: "needle" })]);
+  });
+
+  test("search_files still searches a pattern that rg refuses before reading any file", async () => {
+    // ripgrep rejects a lone "(" before it searches; the walk matches it literally.
+    writeFileSync(join(workspaceDir, "code.txt"), "call(x)\n");
+    const res = await searchWithFailingRg("call(", `[{ type: "summary", data: { stats: { searches: 0 } } }]`,
+      "rg: regex parse error: unclosed group");
+    expect(res.results).toEqual([expect.objectContaining({ relativePath: "code.txt", line: 1, text: "call(x)" })]);
   });
 
   test("filesystem read/write/edit/search/list tools work end-to-end", async () => {
