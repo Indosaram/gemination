@@ -347,7 +347,8 @@ function fallbackSearch(
   maxResults: number,
   isProtected: (path: string) => boolean,
 ): { results: Array<Record<string, unknown>>; timedOut: boolean } {
-  // Synchronous walk: bound it so one search cannot stall the shared event loop indefinitely.
+  // Synchronous walk: stop between entries after 15 s, so a large tree cannot hold the shared
+  // event loop for longer. One slow regular expression on one line is not interrupted.
   const deadline = Date.now() + 15_000;
   let timedOut = false;
   const results: Array<Record<string, unknown>> = [];
@@ -846,12 +847,9 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
                   path?: { text?: string };
                   line_number?: number;
                   lines?: { text?: string };
-                  stats?: { searches?: number };
                 };
               };
-              if (event.type === "begin" || event.type === "match" || (event.type === "summary" && (event.data?.stats?.searches ?? 0) > 0)) {
-                searched = true;
-              }
+              searched = true;
               if (event.type === "match" && event.data?.path?.text) {
                 const fullPath = event.data.path.text;
                 if (isProtected(fullPath)) continue;
@@ -867,9 +865,9 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
               // Skip non-JSON line.
             }
           }
-          // rg also exits 2 when it refuses the pattern or glob before searching any file,
-          // such as a lone "(" that its regex syntax rejects. That search runs in the bounded
-          // walk below, which matches an invalid pattern literally.
+          // rg also exits 2, printing nothing, when its regex syntax refuses the pattern, such as
+          // a lone "(". That search runs in the bounded walk below, which matches the pattern
+          // literally. Once rg printed --json events it ran, and its results stand.
           if (res.timedOut || res.exitCode !== 2 || searched) {
             return jsonResult({ root: searchRoot, mode, count: matches.length, results: matches, ...partial });
           }
