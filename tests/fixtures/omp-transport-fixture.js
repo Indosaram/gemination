@@ -2,7 +2,6 @@
 // the documented provider API, and sends HTTP only to a local fixture server.
 // It never launches OMP, a model, or a browser.
 import assert from "node:assert/strict";
-import { mock } from "bun:test";
 import { pathToFileURL } from "node:url";
 import { registerOmpProvider } from "../../src/omp-provider.ts";
 
@@ -210,8 +209,7 @@ function fixtureStream(model, context, options) {
 
 const mocked = !["stock", "stock-capabilities", "capability-error", "bad-contract", "missing-limit", "unset"].includes(scenario);
 if (mocked) {
-  mock.module("@oh-my-pi/pi-ai/providers/register-builtins", () => ({ streamOpenAICompletions: fixtureStream }));
-  mock.module("@oh-my-pi/pi-ai/utils/event-stream", () => ({ AssistantMessageEventStream: EventStream }));
+  globalThis.transportFixture = { fixtureStream, EventStream };
 }
 
 async function consume(config, context, options = {}, modelHeaders) {
