@@ -4375,6 +4375,24 @@ test.each<{ scenario: string; prompt: string; turn: FakeElement; observed: strin
     scenario: "a localized screen-reader label with a full box", prompt: "fixture", observed: ["shown answer"],
     turn: new FakeElement("user-query", {}, [new FakeElement("span", { class: "gds-screen-reader-only" }, ["Vous avez dit "]), element("p", "fixture")]),
   },
+  {
+    // Gemini marks each displayed line aria-hidden and moves the question into
+    // a screen-reader label beside it, so a hidden attribute on the line itself
+    // cannot make the turn's text empty.
+    scenario: "displayed line elements marked aria-hidden", prompt: "fixture", observed: ["shown answer"],
+    turn: new FakeElement("user-query", {}, [
+      new FakeElement("div", { class: "query-text" }, [
+        new FakeElement("h5", { class: "cdk-visually-hidden screen-reader-user-query-label" }, ["말씀하신 내용 fixture"]),
+        new FakeElement("p", { class: "query-text-line", "aria-hidden": "true" }, [element("span", "fixture")]),
+      ]),
+    ]),
+  },
+  {
+    // Only rendered line elements get the exemption; any other aria-hidden
+    // subtree still contributes nothing.
+    scenario: "an aria-hidden subtree inside a rendered line", prompt: "fixture", observed: ["shown answer"],
+    turn: new FakeElement("user-query", {}, [element("p", new FakeElement("span", { "aria-hidden": "true" }, ["hidden"]), "fixture")]),
+  },
 ])("compares the prompt with the text the user turn displays for $scenario", async ({ prompt, turn, observed }) => {
   const page = historyPage({ fresh: true, prompt, userTurn: () => turn });
   page.view.answered = false;
