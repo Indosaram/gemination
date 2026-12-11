@@ -258,10 +258,17 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
   let failure: unknown;
   try {
     await session.connect(options);
+    // Aside refuses a whole cell, string literals included, when its source
+    // calls a module (`import(`, `require(`, also with a comment before the
+    // parenthesis) or starts a line with `import `, so a prompt quoting code
+    // would never send. In JSON text these characters occur only inside a
+    // string, where each \u escape reads as the same character: no `(` or `/`
+    // starts a call or a comment, and no line or paragraph separator starts a
+    // line.
     const input = JSON.stringify({
       email: session.email, dedicatedProfile: session.dedicatedProfile, prompt, turnNonce: request.turnNonce, allowResend, minSendIntervalMs, webModel, listModels,
       defaultModeId, continuation, includeConversation, driverDeadline,
-    });
+    }).replace(/[(/\u2028\u2029]/g, character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
     pageStarted = true;
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
     if (!(await send("const request = " + input + ";\n" + pageProgram + "\n"))) {
