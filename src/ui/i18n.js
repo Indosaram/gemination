@@ -879,7 +879,7 @@
     "nav.settings": "設定與安全",
 
     "topbar.toggleMenu": "切換選單",
-    "topbar.tunnelWaiting": "通道待命中",
+    "topbar.tunnelWaiting": "通道閒置中",
     "topbar.toggleTheme": "切換主題",
     "topbar.toggleThemeTitle": "切換淺色／深色主題",
     "topbar.openGemini": "開啟 Gemini Web",
@@ -1049,7 +1049,7 @@
     "connect.login.badgePending": "等待首次登入",
 
     "connect.tunnel.title": "3. 選擇對外 HTTPS 通道（美國／英文帳號或 Developer Mode 適用）",
-    "connect.tunnel.idle": "待命",
+    "connect.tunnel.idle": "閒置",
     "connect.tunnel.tailscaleTag": "推薦 · 固定 HTTPS · 不需自有網域",
     "connect.tunnel.tailscaleDesc": "重新啟動伺服器後網址也不會改變，因此只要向 Gemini 註冊一次。",
     "connect.tunnel.quickTag": "不需帳號／網域",
@@ -1180,7 +1180,7 @@
     "tunnel.error": "通道錯誤",
     "tunnel.errorTitle": "通道連線錯誤",
     "tunnel.checkConnectTab": "請查看連線分頁",
-    "tunnel.localWaiting": "本機待命中",
+    "tunnel.localWaiting": "本機等待中",
     "tunnel.offline": "離線（連線中斷）",
     "tunnel.disconnected": "連線中斷",
     "tunnel.checkServer": "請在終端機確認伺服器狀態。",
