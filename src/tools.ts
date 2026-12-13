@@ -24,6 +24,7 @@ import { captureFileSnapshot } from "./file-undo.ts";
 import { openApprovedGitRepository } from "./git-inspection.ts";
 import { registerUndoTool } from "./tools-undo.ts";
 import { registerLifecycleTools } from "./tools-lifecycle.ts";
+import { createCodeModeToolCollector, registerCodeModeTools } from "./code-mode.ts";
 import {
   killProcessGracefully,
   resolveShellCommand,
@@ -421,14 +422,27 @@ function fallbackSearch(
   return { results, timedOut };
 }
 
-export function createGeminationMcpServer(ctx: ToolContext): McpServer {
-  const server = new McpServer(
+export function createGeminationMcpServer(
+  ctx: ToolContext,
+  options?: { codeMode?: boolean },
+): McpServer {
+  // A language subprocess has host privileges. Restricted profiles and HTTP
+  // callers must never opt into it through a request or stored preference.
+  const codeMode = options?.codeMode === true;
+  if (codeMode && (ctx.authInfo || !ctx.config.allowShell || !ctx.config.allowWrite ||
+      !ctx.config.roots.length || ctx.config.readonlyRoots?.length)) {
+    throw new Error("Code Mode requires local stdio, a writable root, shell access and no read-only roots.");
+  }
+  const mcpServer = new McpServer(
     { name: "gemination", version: PKG_VERSION },
     {
-      instructions:
-        "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process/poll_process for long-running tasks.",
+      instructions: codeMode
+        ? "Use search_tools to inspect local tools. Use execute_code only for trusted local code with the permissions of this user."
+        : "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process/poll_process for long-running tasks.",
     },
   );
+  const collector = codeMode ? createCodeModeToolCollector() : null;
+  const server = collector ? collector.registrar as unknown as McpServer : mcpServer;
 
   async function runTool(
     toolName: string,
@@ -1143,5 +1157,10 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
   registerUndoTool(lifecycleDeps);
   registerLifecycleTools(lifecycleDeps);
 
-  return server;
+  if (collector) {
+    registerCodeModeTools({
+      server: mcpServer, registry: collector.registry, ctx, runTool, jsonResult, errorResult,
+    });
+  }
+  return mcpServer;
 }

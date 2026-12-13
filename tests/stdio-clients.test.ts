@@ -276,6 +276,48 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
 });
 
 describe("MCP stdio transport end-to-end", () => {
+  test("stdio --code-mode opts into a local tool registry for this launch only", async () => {
+    const ws = realpathSync(makeTempDir("gemination-code-root-"));
+    const cfgDir = makeTempDir("gemination-code-cfg-");
+    const settings = JSON.stringify({ ...defaultConfig(), roots: [ws], allowShell: true, allowWrite: true });
+    writeFileSync(join(cfgDir, "config.json"), settings);
+    writeFileSync(join(ws, "sample.txt"), "batch fixture");
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["run", join(process.cwd(), "src", "cli.ts"), "stdio", "--config-dir", cfgDir, "--code-mode"],
+      cwd: process.cwd(),
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "local-batch-test", version: "1" });
+    try {
+      await client.connect(transport);
+      expect((await client.listTools()).tools.map(t => t.name).sort()).toEqual(["execute_code", "search_tools"]);
+      const reply = await client.callTool({
+        name: "execute_code",
+        arguments: { language: "ts", code: 'return await gemination.read_file({ path: "sample.txt" })' },
+      });
+      expect(reply.isError).not.toBe(true);
+      expect(JSON.stringify(reply.content)).toContain("batch fixture");
+    } finally {
+      await client.close();
+    }
+    expect(readFileSync(join(cfgDir, "config.json"), "utf8")).toBe(settings);
+  }, 30_000);
+
+  test("the CLI refuses Code Mode outside stdio and for restricted stdio profiles", () => {
+    const ws = realpathSync(makeTempDir("gemination-code-restricted-"));
+    const cfgDir = makeTempDir("gemination-code-refusal-");
+    for (const args of [["config", "get"], ["stdio", "--read-only"], ["stdio", "--no-shell"]]) {
+      const child = Bun.spawnSync({
+        cmd: [process.execPath, "run", join(process.cwd(), "src", "cli.ts"), ...args,
+          "--code-mode", "--config-dir", cfgDir, "--root", ws],
+        stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      expect(child.exitCode).toBe(1);
+      expect(child.stderr.toString()).toMatch(/--code-mode is only available|Code Mode requires local stdio/);
+    }
+  }, 30_000);
+
   test("serves the 12 local tools plus account rotation over stdio without OAuth or tunnel", async () => {
     const ws = realpathSync(makeTempDir("gemination-stdio-ws-"));
     const outside = realpathSync(makeTempDir("gemination-stdio-out-"));
