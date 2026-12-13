@@ -205,6 +205,8 @@ Three account rotation tools are provided in addition (the input/output contract
 
 ## CLI commands
 
+HTTP and ordinary stdio keep the existing MCP tools. For a trusted local client, `bun run stdio --code-mode` exposes `search_tools` and `execute_code` for that launch only. Batch operations using TypeScript or JavaScript in Bun, or Python 3 if installed. **Code runs with your OS user's privileges.** This mode requires a writable workspace with shell access and no read-only roots. A script timeout can leave already started tool operations running.
+
 ```sh
 bun run gui                                       # Gemination Studio GUI + one-click local MCP integration + Chrome sign-in
 bun run connect gemini-cli                        # auto-register Gemini CLI stdio MCP for the Korean region (no tunnel)

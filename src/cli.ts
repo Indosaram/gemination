@@ -90,6 +90,7 @@ interface ParsedArgs {
   noPrompt: boolean;
   publicUrl?: string;
   noShell: boolean;
+  codeMode: boolean;
   readOnly: boolean;
   noSecretShield: boolean;
   noCaffeinate: boolean;
@@ -130,6 +131,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     choose: false,
     noPrompt: false,
     noShell: false,
+    codeMode: false,
     readOnly: false,
     noSecretShield: false,
     noCaffeinate: false,
@@ -199,6 +201,8 @@ function parseCliArgs(argv: string[]): ParsedArgs {
         throw new Error("--profile requires a profile name");
       }
       parsed.profile = next.trim();
+    } else if (token === "--code-mode") {
+      parsed.codeMode = true;
     } else if (token === "--no-shell") {
       parsed.noShell = true;
     } else if (token === "--read-only") {
@@ -295,6 +299,9 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     }
   }
 
+  if (parsed.codeMode && parsed.command !== "stdio") {
+    throw new Error("--code-mode is only available for local stdio.");
+  }
   return parsed;
 }
 
@@ -351,6 +358,7 @@ Options:
   --work-key <key>              Work/project key whose context follows the account switch
   --config-dir <dir>            Override config/state directory (mutually exclusive with --profile)
   --no-shell                    Disable run_command / start_process tools
+  --code-mode                   Local stdio only. Allow trusted code on a writable shell-enabled workspace.
   --read-only                   Disable write_file / edit_file / undo_file / trash_file / move_file tools
   --no-secret-shield            Disable automatic masking of API keys/tokens in MCP tool output
   --no-caffeinate               Disable sleep prevention while serving (macOS/Windows/Linux)
@@ -1635,7 +1643,7 @@ async function runStdio(parsed: ParsedArgs): Promise<void> {
     defaultCwd: defaultWorkspaceCwd(config),
     audit,
     processManager,
-  });
+  }, { codeMode: parsed.codeMode });
   const transport = new StdioServerTransport();
 
   let cleanedUp = false;

@@ -203,6 +203,8 @@ bun run gui
 
 ## CLI 指令
 
+HTTP 和一般 `stdio` 保留現有 MCP 工具。僅對可信任的本機用戶端，執行 `bun run stdio --code-mode` 可在本次啟動中使用 `search_tools` 和 `execute_code`，透過 Bun 的 TypeScript、JavaScript 或已安裝的 Python 3 批次操作。**程式碼以目前系統使用者的權限執行。** 需要寫入與 Shell 權限，且不能設定唯讀根目錄。指令碼逾時後，已啟動的工具操作可能繼續執行。
+
 ```sh
 bun run gui                                       # Gemination Studio GUI ＋ 本機 MCP 一鍵整合 ＋ Chrome 登入
 bun run connect gemini-cli                        # 韓國地區專用 Gemini CLI stdio MCP 自動註冊（不需通道）

@@ -205,6 +205,8 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 
 ## CLI 명령어
 
+기본 HTTP와 `stdio`는 기존 MCP 도구 이름을 유지합니다. 신뢰하는 로컬 클라이언트로 여러 작업을 묶어 실행하려면 `bun run stdio --code-mode`를 사용하세요. 이 실행에 한해 `search_tools`로 도구를 조회하고 `execute_code`로 Bun의 TypeScript·JavaScript 또는 설치된 Python 3 코드를 실행할 수 있습니다. **코드는 현재 OS 사용자의 권한으로 실행됩니다.** 쓰기와 셸이 모두 허용되고 읽기 전용 루트가 없는 경우에만 시작합니다. 시간 제한이 지나도 이미 시작한 도구 작업은 계속될 수 있습니다.
+
 ```sh
 bun run gui                                       # Gemination Studio GUI + 로컬 MCP 1클릭 연동 + Chrome 로그인
 bun run connect gemini-cli                        # 한국 리전용 Gemini CLI stdio MCP 자동 등록 (터널 불필요)
