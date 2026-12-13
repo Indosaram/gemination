@@ -53,6 +53,19 @@ type gatewaySettings struct {
 	maxConcurrentPerAccount int
 }
 
+// A queued turn may wait for every earlier slot to submit or time out.
+// Give each slot its own budget without extending any browser deadline.
+func (s gatewaySettings) writeTimeout() time.Duration {
+	const ceiling = time.Duration(1<<63 - 1)
+	slots := time.Duration(max(1, s.maxConcurrentPerAccount))
+	budget := s.browserTimeout + driverGracePeriod + 15*time.Second
+	wait := max(s.traffic.retryDelay, s.traffic.minInterval)
+	if wait > ceiling/slots-budget {
+		return ceiling
+	}
+	return slots * (budget + wait)
+}
+
 func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	traffic, err := trafficPolicyFromEnv()
 	if err != nil {

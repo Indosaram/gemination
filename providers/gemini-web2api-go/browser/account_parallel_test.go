@@ -13,6 +13,22 @@ import (
 	"time"
 )
 
+func TestAccountWriteTimeoutCoversQueuedSubmissions(t *testing.T) {
+	s := gatewaySettings{browserTimeout: 2 * time.Minute, traffic: trafficPolicy{minInterval: 20 * time.Second, retryDelay: 15 * time.Second}}
+	single := s.browserTimeout + driverGracePeriod + 35*time.Second
+	if s.writeTimeout() != single {
+		t.Fatal("legacy HTTP budget changed")
+	}
+	s.maxConcurrentPerAccount = 3
+	if s.writeTimeout() != 3*single || s.browserTimeout != 2*time.Minute {
+		t.Fatal("queued submissions lost their browser budget")
+	}
+	s.traffic.retryDelay = time.Duration(1<<63 - 1)
+	if s.writeTimeout() <= 0 {
+		t.Fatal("HTTP write deadline overflowed")
+	}
+}
+
 func TestAccountConcurrencyBounds(t *testing.T) {
 	for _, value := range []string{"", "1", "2", "3", "0", "-1", "4", "1.5", "invalid", "99999999999999"} {
 		t.Setenv(accountConcurrencyEnv, value)

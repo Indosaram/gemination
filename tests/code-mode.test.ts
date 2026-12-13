@@ -305,6 +305,29 @@ return {"total": total, "matched": bool(re.match(r"^\\d+$", check["content"]))}
     }
   });
 
+  test.each([
+    { shape: "expanding", value: "https://a:b@fixture ".repeat(43), truncated: true },
+    { shape: "multiline", value: ["-----BEGIN PRIVATE KEY-----", "synthetic dummy", "-----END PRIVATE KEY-----"].join(""), truncated: false },
+  ])("keeps JSON valid and within the byte limit after $shape masking", async ({ value, truncated }) => {
+    const maxOutputBytes = 1024;
+    const { client, close } = await connectCodeModeClient({ shieldSecrets: true, maxOutputBytes });
+    try {
+      const result = await client.callTool({
+        name: "execute_code",
+        arguments: { language: "js", code: "return " + JSON.stringify(value) + ";" },
+      });
+      const text = (result.content as Array<{ text: string }>)[0]!.text;
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(maxOutputBytes);
+      const body = parseToolJson(result);
+      expect(body.ok).toBe(true);
+      expect(Boolean(body.truncated)).toBe(truncated);
+      expect(text).not.toContain("synthetic dummy");
+      expect(text).not.toContain("a:b@fixture");
+    } finally {
+      await close();
+    }
+  });
+
   test("counts UTF-8 source bytes before executing a script", async () => {
     const { client, close } = await connectCodeModeClient();
     try {

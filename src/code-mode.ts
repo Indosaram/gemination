@@ -340,7 +340,7 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if name not in _ALLOWED_IMPORTS and root not in _ALLOWED_IMPORTS:
         raise ImportError(f"Module '{name}' is blocked in Code Mode; use gemination.* tools instead")
     if name == "urllib" and fromlist and any(f != "parse" for f in fromlist):
-        raise ImportError("Only urllib.parse is allowed in code mode sandbox")
+        raise ImportError("Only urllib.parse is allowed in Code Mode")
     return _builtins.__import__(name, globals, locals, fromlist, level)
 
 _BLOCKED_BUILTINS = {
@@ -706,7 +706,7 @@ function serializeOutcome(outcome: ExecuteCodeOutcome, limit: number): string {
 }
 
 export function registerCodeModeTools(deps: CodeModeDeps): void {
-  const { server, registry, ctx, runTool, jsonResult } = deps;
+  const { server, registry, ctx, runTool, jsonResult, errorResult } = deps;
 
   server.registerTool(
     "search_tools",
@@ -804,8 +804,8 @@ export function registerCodeModeTools(deps: CodeModeDeps): void {
         openWorldHint: true,
       },
     },
-    ({ language, code, timeoutMs }) =>
-      runTool("execute_code", `execute_code (${language}, ${code.length} chars)`, async () => {
+    async ({ language, code, timeoutMs }) => {
+      const result = await runTool("execute_code", `execute_code (${language}, ${code.length} chars)`, async () => {
         const effectiveTimeout = Math.min(timeoutMs ?? ctx.config.commandTimeoutMs, MAX_CODE_MODE_TIMEOUT_MS);
         const outcome = await executeTrustedCode(
           registry,
@@ -818,6 +818,21 @@ export function registerCodeModeTools(deps: CodeModeDeps): void {
           ...(outcome.ok ? {} : { isError: true }),
           content: [{ type: "text" as const, text: serializeOutcome(outcome, ctx.config.maxOutputBytes) }],
         };
-      }),
+      });
+      // The audit wrapper masks secrets after serialization. A replacement
+      // may expand the response or add literal newlines inside a JSON string.
+      const part = result.content[0];
+      if (ctx.config.shieldSecrets && part?.type === "text") {
+        const text = part.text.replaceAll("\n", "\\n");
+        if (text !== part.text || Buffer.byteLength(text) > ctx.config.maxOutputBytes) {
+          try {
+            part.text = serializeOutcome(JSON.parse(text), ctx.config.maxOutputBytes);
+          } catch {
+            return errorResult("The filtered code response could not be serialized.");
+          }
+        }
+      }
+      return result;
+    },
   );
 }

@@ -56,14 +56,13 @@ func run(ctx context.Context, port int) error {
 	default:
 		return errors.New("GEMINATION_POOL_BOOTSTRAP must be stdin or unset")
 	}
-	// A request may wait for the error-reply retry delay or the minimum send
-	// interval before its browser session, never longer than the larger one.
+	// HTTP writes must remain possible after waiting for earlier submissions.
 	server := &http.Server{
 		Addr:              net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      settings.browserTimeout + driverGracePeriod + 15*time.Second + max(settings.traffic.retryDelay, settings.traffic.minInterval),
+		WriteTimeout:      settings.writeTimeout(),
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
