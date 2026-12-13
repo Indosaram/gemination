@@ -56,6 +56,8 @@ const publicPoolStatus = z.object({
   accounts: z.array(z.object({
     id: identifier, egress: z.string().regex(/^(direct|proxy-[1-9][0-9]?)$/),
     busy: z.boolean(), available: z.boolean(),
+    in_flight: z.number().int().min(0).max(3).optional(),
+    max_concurrent_per_account: z.number().int().min(1).max(3).optional(),
     state: z.enum(["ready", "busy", "egress_busy", "cooldown", "waiting_interval"]),
     retry_after_seconds: z.number().int().nonnegative(),
     cooldown_seconds: z.number().int().nonnegative().optional(), egress_busy: z.boolean().optional(),

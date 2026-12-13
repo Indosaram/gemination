@@ -82,6 +82,7 @@ export function failureFrom(step: string, error: unknown): FailureDetail {
 // Return the tab count with terminal submit errors, too. Aside may return
 // only the exception when a REPL call throws.
 const submitCode = (step: string) => `{
+  const gemination = globalThis.gemination;
   let failure;
   try {
     if (!await ${step}) console.log(${JSON.stringify(continueFrame)});
@@ -182,9 +183,14 @@ export interface BrowserSession {
   close(): Promise<void>;
 }
 
-export async function runDriver(request: z.infer<typeof requestSchema>, upstream: AbortSignal, session: BrowserSession) {
+// A sibling can be preparing while a refusal is being returned to the
+// gateway. Close this window before the gateway writes its cooldown file.
+type BatchState = { refused?: true };
+
+export async function runDriver(request: z.infer<typeof requestSchema>, upstream: AbortSignal, session: BrowserSession,
+  onSent?: () => void, batch: BatchState = {}) {
   const { prompt, minSendIntervalMs, cooldownPath, webModel, listModels, continuation, includeConversation } = request;
-  const allowResend = request.allowResend && !continuation;
+  const allowResend = request.allowResend && !continuation && !onSent;
   const defaultModeId = webModel ? undefined : session.modeId;
   const pageProgram = readAsideProgram();
   upstream.throwIfAborted();
@@ -244,7 +250,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
       // The page may click a replacement's Send only until this read goes
       // stale. Its second starts before the file read and parse.
       const freshUntil = Date.now() + cooldownFreshness;
-      const cooldown = await sharedCooldownActive(cooldownPath);
+      const cooldown = await sharedCooldownActive(cooldownPath) || batch.refused === true;
       const result = await submitStep(`gemination.submit(${cooldown}, ${freshUntil})`);
       if (result === "recheck") {
         if (cooldown) throw pageFailure("google_sorry_cooldown");
@@ -273,7 +279,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     // line.
     const input = JSON.stringify({
       email: session.email, dedicatedProfile: session.dedicatedProfile, prompt, turnNonce: request.turnNonce, allowResend, minSendIntervalMs, webModel, listModels,
-      defaultModeId, continuation, includeConversation, driverDeadline,
+      defaultModeId, continuation, includeConversation, driverDeadline, parallel: onSent ? true : undefined,
     }).replace(/[(/\u2028\u2029]/g, character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
     pageStarted = true;
     // Only data serialized by JSON.stringify is inserted in the program's input declaration.
@@ -282,6 +288,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     }
     // Record a conservative send time only after the page confirms dispatch.
     let lastSend = performance.now();
+    onSent?.();
     let lines = await repl("await gemination.finish();");
     let sends = 1;
     // The page asks for one resend in a new chat when Gemini kept no trace of the first send.
@@ -309,6 +316,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     if (error instanceof BrowserDriverError && error.exitCode === sorryExit) {
       // The page has already run its cleanup before returning this status.
       // Preserve the confirmed network cooldown even at the driver deadline.
+      batch.refused = true;
       confirmedSorry = true;
       pageSettled = true;
       throw error;
@@ -317,7 +325,7 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     throw error;
   } finally {
     clearTimeout(deadline);
-    console.error("navigations=" + navigations);
+    if (!onSent) console.error("navigations=" + navigations);
     upstream.removeEventListener("abort", cancel);
     if (pageStarted && !pageSettled) {
       // A failed request may still own its picker and tabs. Cleanup has its
@@ -337,12 +345,104 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     try {
       await session.close();
     } finally {
-      if (confirmedSorry) throw pageFailure("google_sorry");
+      if (confirmedSorry) {
+        batch.refused = true;
+        throw pageFailure("google_sorry");
+      }
     }
   }
 }
 
-export async function driverMain(createSession: () => BrowserSession): Promise<void> {
+// One child belongs to one gateway account lease. Only replies may overlap.
+// The gateway waits for sent (or a terminal frame) before admitting another
+// submission, and owns spacing, rate limits and the shared cooldown record.
+const controlId = z.number().int().positive();
+const parallelFrame = z.union([
+  z.strictObject({ id: controlId, cancel: z.literal(true) }),
+  z.strictObject({ id: controlId, request: z.unknown() }),
+]);
+
+async function parallelMain(createSession: () => BrowserSession, closeBatch?: () => Promise<void>) {
+  const pipe = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const active = new Map<number, { stop: AbortController; done: Promise<void> }>();
+  const batch: BatchState = {};
+  const closed = Promise.withResolvers<void>();
+  let lastId = 0;
+  let submitting: number | undefined;
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    for (const turn of active.values()) turn.stop.abort();
+    closed.resolve();
+  };
+  const failed = () => { process.exitCode = 1; stop(); };
+  const write = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\n");
+  pipe.on("close", stop);
+  pipe.on("error", failed);
+  process.stdout.on("error", failed);
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  pipe.on("line", line => {
+    if (stopping) return;
+    try {
+      const frame = parallelFrame.parse(JSON.parse(line));
+      const { id } = frame;
+      if ("cancel" in frame) {
+        active.get(id)?.stop.abort();
+        return;
+      }
+      if (id <= lastId) return failed(); // Never replay a submission.
+      lastId = id;
+      if (batch.refused) {
+        write({ id, exit: networkCooldownExit });
+        return;
+      }
+      const input = requestSchema.safeParse(frame.request);
+      if (!input.success || submitting || active.size >= 3) {
+        write({ id, exit: 1 });
+        return;
+      }
+      submitting = id;
+      const controller = new AbortController();
+      const done = Promise.resolve().then(async () => {
+        let terminal;
+        try {
+          const reply = await runDriver(input.data, controller.signal, createSession(), () => {
+            submitting = undefined;
+            write({ id, sent: true });
+          }, batch);
+          terminal = { id, reply };
+        } catch (error) {
+          terminal = { id, exit: error instanceof BrowserDriverError ? error.exitCode : 1 };
+          if (terminal.exit === sorryExit) batch.refused = true;
+        }
+        if (submitting === id) submitting = undefined;
+        active.delete(id);
+        write(terminal);
+      }).catch(failed);
+      active.set(id, { stop: controller, done });
+    } catch {
+      // Do not expose input, diagnostics or page data on a broken pipe.
+      failed();
+    }
+  });
+  try {
+    await closed.promise;
+    pipe.close();
+    process.stdin.pause();
+    await Promise.all([...active.values()].map(turn => turn.done));
+    await closeBatch?.();
+  } catch {
+    failed();
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
+}
+
+export async function driverMain(createSession: () => BrowserSession, closeBatch?: () => Promise<void>): Promise<void> {
+  if (process.env.GEMINATION_DRIVER_CONTROL === "parallel-v1") return parallelMain(createSession, closeBatch);
   const stop = new AbortController();
   const cancel = () => stop.abort();
   process.on("SIGTERM", cancel);

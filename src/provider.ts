@@ -20,7 +20,7 @@ const gatewaySettingsEnv = [
   "GEMINATION_ERROR_REPLY_RETRY_DELAY", "GEMINATION_ERROR_REPLY_LIMIT", "GEMINATION_ERROR_REPLY_COOLDOWN",
   "GEMINATION_GOOGLE_SORRY_COOLDOWN", "GEMINATION_MIN_SEND_INTERVAL",
   "GEMINATION_CONTEXT_WINDOW", "GEMINATION_MAX_OUTPUT_TOKENS",
-  "GEMINATION_BROWSER_TIMEOUT_MS",
+  "GEMINATION_BROWSER_TIMEOUT_MS", "GEMINATION_MAX_CONCURRENT_PER_ACCOUNT",
   "GEMINATION_MAX_PROMPT_BYTES", "GEMINATION_CONTEXT_COMPACTION",
   "GEMINATION_CONTINUATION_TTL", "GEMINATION_STREAM_KEEPALIVE",
 ] as const;
@@ -129,6 +129,7 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
     cmd: [binary, "--port", String(port)],
     env: {
       ...browserEnvironment(),
+      GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2",
       ...selectEnvironment(gatewaySettingsEnv),
       ...binding,
       GEMINATION_DRIVER_BUN: process.execPath,
@@ -179,7 +180,7 @@ async function servePool(dir: string, port: number, filename: string, key: strin
   console.log(`Starting Gemination pool ${config.id} (${pool.members.length} accounts) on http://127.0.0.1:${port}/v1`);
   const child = Bun.spawn([binary, "--port", String(port)], {
     cwd: directory,
-    env: { ...browserEnvironment(), ...selectEnvironment(gatewaySettingsEnv), API_KEY: key,
+    env: { ...browserEnvironment(), GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2", ...selectEnvironment(gatewaySettingsEnv), API_KEY: key,
       GEMINATION_POOL_BOOTSTRAP: "stdin", GEMINATION_DRIVER_BUN: process.execPath },
     stdin: "pipe", stdout: "ignore", stderr: "inherit",
   });

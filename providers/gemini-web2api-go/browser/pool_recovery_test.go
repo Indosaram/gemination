@@ -63,9 +63,9 @@ func TestPoolSameEgressSharesSorryAndDifferentEgressDoesNot(t *testing.T) {
 	if problem != nil {
 		t.Fatal(problem)
 	}
-	index, _, problem := p.pool.reserve(submission, "", map[int]bool{})
-	if problem != nil || index != 1 {
-		t.Fatalf("isolated egress blocked by direct cooldown: index=%d problem=%v", index, problem)
+	slot, _, problem := p.pool.reserve(submission, "", map[int]bool{})
+	if problem != nil || slot == nil || slot.index != 1 {
+		t.Fatalf("isolated egress blocked by direct cooldown: slot=%v problem=%v", slot, problem)
 	}
-	p.pool.release(index, &journalResponseWriter{})
+	p.pool.release(slot, &journalResponseWriter{})
 }

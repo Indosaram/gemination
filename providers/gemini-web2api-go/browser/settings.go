@@ -23,6 +23,7 @@ const (
 	minBrowserTimeout          = 30 * time.Second
 	maxBrowserTimeout          = 30 * time.Minute
 	browserTimeoutEnv          = "GEMINATION_BROWSER_TIMEOUT_MS"
+	accountConcurrencyEnv      = "GEMINATION_MAX_CONCURRENT_PER_ACCOUNT"
 	maxPromptBytesEnv          = "GEMINATION_MAX_PROMPT_BYTES"
 	contextCompactionEnv       = "GEMINATION_CONTEXT_COMPACTION"
 	continuationTTLEnv         = "GEMINATION_CONTINUATION_TTL"
@@ -42,13 +43,14 @@ func (m modelLimits) nativeContextBytes() int {
 }
 
 type gatewaySettings struct {
-	traffic           trafficPolicy
-	limits            modelLimits
-	maxPromptBytes    int
-	compactionEnabled bool
-	continuationTTL   time.Duration
-	streamKeepalive   time.Duration
-	browserTimeout    time.Duration
+	traffic                 trafficPolicy
+	limits                  modelLimits
+	maxPromptBytes          int
+	compactionEnabled       bool
+	continuationTTL         time.Duration
+	streamKeepalive         time.Duration
+	browserTimeout          time.Duration
+	maxConcurrentPerAccount int
 }
 
 func gatewaySettingsFromEnv() (gatewaySettings, error) {
@@ -84,14 +86,25 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	if err != nil {
 		return gatewaySettings{}, err
 	}
+	// Bare gateway binaries may be paired with a legacy one-shot driver.
+	// The bundled provider launcher selects two slots for its own drivers.
+	concurrency := 1
+	if raw := strings.TrimSpace(os.Getenv(accountConcurrencyEnv)); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 8)
+		if err != nil || n < 1 || n > 3 {
+			return gatewaySettings{}, fmt.Errorf("%s must be an integer from 1 through 3", accountConcurrencyEnv)
+		}
+		concurrency = int(n)
+	}
 	return gatewaySettings{
-		traffic:           traffic,
-		limits:            modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
-		maxPromptBytes:    maxPrompt,
-		compactionEnabled: compaction,
-		continuationTTL:   ttl,
-		streamKeepalive:   keepalive,
-		browserTimeout:    timeout,
+		maxConcurrentPerAccount: concurrency,
+		traffic:                 traffic,
+		limits:                  modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
+		maxPromptBytes:          maxPrompt,
+		compactionEnabled:       compaction,
+		continuationTTL:         ttl,
+		streamKeepalive:         keepalive,
+		browserTimeout:          timeout,
 	}, nil
 }
 

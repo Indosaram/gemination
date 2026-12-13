@@ -194,6 +194,8 @@ type driverReply struct {
 // WebModel is the mode to check before sending; without it the page sends with
 // the mode on screen, and ListModels asks it to list the picker's modes.
 type driverInput struct {
+	Parallel            *parallelDriver      `json:"-"`
+	OnSent              func()               `json:"-"`
 	Prompt              string               `json:"prompt"`
 	TurnNonce           string               `json:"turnNonce,omitempty"`
 	AllowResend         bool                 `json:"allowResend"`
@@ -208,6 +210,9 @@ type driverInput struct {
 
 // run sends one request through the browser driver.
 func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.File) (driverReply, error) {
+	if request.Parallel != nil {
+		return request.Parallel.run(ctx, d, request, lease)
+	}
 	input, err := json.Marshal(request)
 	if err != nil {
 		return driverReply{}, fmt.Errorf("encode driver input: %w", err)
@@ -248,28 +253,43 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		return driverReply{}, errDriverSorry
 	case ctx.Err() != nil:
 		return driverReply{}, ctx.Err()
-	case errors.As(err, &exit) && exit.ExitCode() == driverTimeoutExit:
-		return driverReply{}, errDriverTimeout
-	case errors.As(err, &exit) && exit.ExitCode() == driverNetworkCooldownExit:
-		return driverReply{}, errDriverNetworkCooldown
-	case errors.As(err, &exit) && exit.ExitCode() == driverModelMismatchExit:
-		return driverReply{}, errDriverModelMismatch
-	case errors.As(err, &exit) && exit.ExitCode() == driverConversationMismatchExit:
-		return driverReply{}, errDriverConversationMismatch
-	case errors.As(err, &exit) && exit.ExitCode() == driverScriptsBlockedExit:
-		return driverReply{}, errDriverScriptsBlocked
-	case errors.As(err, &exit) && exit.ExitCode() == driverLaunchExit:
-		return driverReply{}, errDriverLaunch
-	case errors.As(err, &exit) && exit.ExitCode() == driverLoginExit:
-		return driverReply{}, errDriverLogin
-	case errors.As(err, &exit) && exit.ExitCode() == driverProfileExit:
-		return driverReply{}, errDriverProfile
+	case errors.As(err, &exit):
+		return driverReply{}, driverExitError(exit.ExitCode(), fmt.Errorf("run browser driver: %w", err))
 	case err != nil:
 		return driverReply{}, fmt.Errorf("run browser driver: %w", err)
 	case writeErr != nil:
 		return driverReply{}, writeErr
 	}
 
+	return decodeDriverReply(output.buffer.Bytes(), request)
+}
+
+func driverExitError(code int, fallback error) error {
+	switch code {
+	case driverSorryExit:
+		return errDriverSorry
+	case driverTimeoutExit:
+		return errDriverTimeout
+	case driverNetworkCooldownExit:
+		return errDriverNetworkCooldown
+	case driverModelMismatchExit:
+		return errDriverModelMismatch
+	case driverConversationMismatchExit:
+		return errDriverConversationMismatch
+	case driverScriptsBlockedExit:
+		return errDriverScriptsBlocked
+	case driverLaunchExit:
+		return errDriverLaunch
+	case driverLoginExit:
+		return errDriverLogin
+	case driverProfileExit:
+		return errDriverProfile
+	default:
+		return fallback
+	}
+}
+
+func decodeDriverReply(data []byte, request driverInput) (driverReply, error) {
 	var reply struct {
 		Text          *string              `json:"text"`
 		Sends         int                  `json:"sends"`
@@ -278,7 +298,6 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 		Conversation  *browserConversation `json:"conversation"`
 		Resumable     *bool                `json:"resumable"`
 	}
-	data := output.buffer.Bytes()
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
 		reply.Sends < 1 || reply.Sends > 2 || reply.LastSendAgeMS == nil || *reply.LastSendAgeMS < 0 ||
 		*reply.LastSendAgeMS > request.BrowserTimeoutMS || (reply.Models != nil && len(reply.Models) == 0) {

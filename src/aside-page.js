@@ -25,7 +25,8 @@
 // label. Preparation checks that mode before and after filling the prompt.
 // Submit can reselect a changed preference up to three times across the request
 // and checks the picker again in the document that sends the prompt. A picker
-// mismatch stops the send with web_model_mismatch. When the request ends, the
+// mismatch stops the send with web_model_mismatch. When the request ends (or
+// before releasing the submission slot for a parallel request), the
 // account's previous mode is put back unless the account is no longer shown or
 // the user checked another mode meanwhile. A request whose Send was never
 // clicked puts it back in its own tab at the address where it changed the
@@ -1969,6 +1970,16 @@ async function prepareDraft(editor) {
   return true;
 }
 
+async function dismissAfterSend() {
+  readyTab = undefined;
+  try {
+    await closePicker(Math.min(Date.now() + pickerDismissalGrace, replyDeadline));
+  } catch (error) {
+    if (isVerificationFailure(error)) throw error;
+    // The picker may close while the reply starts.
+  }
+}
+
 globalThis.gemination = {
   get navigations() { return navigations; },
   get googleSorry() { return googleSorry; },
@@ -2144,6 +2155,22 @@ globalThis.gemination = {
         return failSubmit(error);
       }
     }
+    // The picker belongs to the account. Finish the one guarded restore
+    // before another tab may prepare its draft. putBack memoizes its work
+    // so neither finish nor cancellation can restore over a later turn.
+    if (request.parallel && (continuation || restoresAtRoot)) {
+      const previousDeadline = actionDeadline;
+      try {
+        if (wanted && readyTab === tab) await dismissAfterSend();
+        await checkForRefusal(tab, Math.min(replyDeadline, Date.now() + finalReadBudget));
+        await putBack();
+        active();
+      } catch (error) {
+        return failSubmit(error);
+      } finally {
+        if (!cancelled) actionDeadline = previousDeadline;
+      }
+    }
     return true;
   },
 
@@ -2158,15 +2185,7 @@ globalThis.gemination = {
       if (!continuation) observeReplyAddress(tab, tab.url(), false);
       active();
       if (cooldown && !(await chatStarted(tab))) throw new Error("google_sorry_cooldown");
-      if (wanted && readyTab === tab) {
-        readyTab = undefined;
-        try {
-          await closePicker(Math.min(Date.now() + pickerDismissalGrace, replyDeadline));
-        } catch (error) {
-          if (isVerificationFailure(error)) throw error;
-          // The picker may close while the reply starts.
-        }
-      }
+      if (wanted && readyTab === tab) await dismissAfterSend();
       let result;
       if (stalled) {
         const original = stalled;

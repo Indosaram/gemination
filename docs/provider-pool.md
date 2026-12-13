@@ -165,10 +165,15 @@ valid continuation receipt prefers its original member. A chosen model must be
 available in that member's catalog; the pool exposes the union of known models.
 Model discovery does not invent account entitlements.
 
-Each account has one in-process execution slot and the existing OS lease keyed
-by normalized Google email. The OS lease also protects it from a separate
-single-account gateway. Distinct accounts on different egress groups can run
-concurrently. Accounts sharing an endpoint share the pool's egress slot budget,
+The bundled browser launcher allows two requests per account by default.
+Set `GEMINATION_MAX_CONCURRENT_PER_ACCOUNT` to 1, 2 or 3 before startup.
+For two simultaneous generations on the same account, also set
+`maxConcurrentPerEgress` to at least 2. The default egress budget is 1.
+The authenticated status response includes `in_flight` and
+`max_concurrent_per_account` for each member. A shared OS lease keyed by
+normalized Google email excludes other gateways while any tab is active.
+Independent tabs can await replies concurrently after serialized submissions.
+Accounts sharing an endpoint share the pool's egress slot budget,
 minimum send interval and persisted unusual-traffic cooldown. The default
 network route preserves the existing shared cooldown file.
 
@@ -226,7 +231,7 @@ The pool journal has a **512 MiB** budget, **256 records**, a **12 MiB**
 maximum encrypted record and **8 MiB** maximum delivered response body. Pending
 requests reserve a maximum record's space; admission fails closed when capacity
 is exhausted. Completed records expire after 24 hours. The existing
-single-account namespace retains its 128 MiB budget and serialization contract.
+single-account namespace retains its 128 MiB budget across all of its slots.
 These are bounded recovery stores, not indefinite chat archives.
 
 Fixed lock stripes bound lock-file growth. A stripe collision with no record

@@ -20,8 +20,8 @@ func TestPoolNoSendRollbackCannotEraseSameTickObservedSend(t *testing.T) {
 		t.Fatal(problem)
 	}
 	first, _, problem := p.pool.reserve(submission, "", map[int]bool{})
-	if problem != nil || first != 0 {
-		t.Fatalf("first reservation: %d %v", first, problem)
+	if problem != nil || first == nil || first.index != 0 {
+		t.Fatalf("first reservation: %v %v", first, problem)
 	}
 	if err := p.pool.startAccount(first); err != nil {
 		t.Fatal(err)
@@ -30,19 +30,19 @@ func TestPoolNoSendRollbackCannotEraseSameTickObservedSend(t *testing.T) {
 	// that same clock tick, publishing T+interval as its latest spacing.
 	now = now.Add(2 * time.Second)
 	second, _, problem := p.pool.reserve(submission, "", map[int]bool{})
-	if problem != nil || second != 1 {
-		t.Fatalf("second reservation: %d %v", second, problem)
+	if problem != nil || second == nil || second.index != 1 {
+		t.Fatalf("second reservation: %v %v", second, problem)
 	}
 	if err := p.pool.startAccount(second); err != nil {
 		t.Fatal(err)
 	}
 	p.pool.release(first, &journalResponseWriter{dispatched: true, observed: true})
 	p.pool.release(second, &journalResponseWriter{dispatched: true, notSent: true})
-	index, wait, problem := p.pool.reserve(submission, "", map[int]bool{})
-	if index >= 0 {
-		p.pool.release(index, &journalResponseWriter{})
+	slot, wait, problem := p.pool.reserve(submission, "", map[int]bool{})
+	if slot != nil {
+		p.pool.release(slot, &journalResponseWriter{})
 	}
 	if problem != poolCooling || wait != time.Second {
-		t.Fatalf("no-send erased another account's observed send: index=%d wait=%s problem=%v", index, wait, problem)
+		t.Fatalf("no-send erased another account's observed send: slot=%v wait=%s problem=%v", slot, wait, problem)
 	}
 }

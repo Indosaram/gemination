@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -55,7 +56,8 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 		writeAPIError(w, invalidRequest("Keyed requests need one JSON object without duplicate members and within the nesting/entry limit."))
 		return
 	}
-	if g.requests.parallel {
+	// Toggling account concurrency must not invalidate existing keys.
+	if g.requests.poolScoped {
 		sum := sha256.Sum256([]byte(fingerprint + "\x00account:" + pin))
 		fingerprint = hex.EncodeToString(sum[:])
 	}
@@ -108,7 +110,13 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	if saved != nil && saved.Response != nil && now.Sub(time.Unix(saved.Completed, 0)) >= idempotencyRetention {
 		// Completed responses have a documented retention window. Uncertain
 		// dispatch markers are never expired automatically.
-		if err := journal.transaction(r.Context(), func() error { return journal.remove(name) }); err != nil {
+		if err := journal.transaction(r.Context(), func() error {
+			current, err := journal.load(name)
+			if err != nil || current == nil || current.Response == nil || current.Completed != saved.Completed || current.Fingerprint != saved.Fingerprint {
+				return errors.New("request changed during expiration")
+			}
+			return journal.remove(name)
+		}); err != nil {
 			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The expired request could not be removed. Nothing was sent.")
 			return
 		}
@@ -152,6 +160,12 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 					if err := journal.ensureCapacity(g.now()); err != nil {
 						return err
 					}
+				} else if !journal.poolScoped || !capture.dispatched || !capture.notSent || existing.Response != nil ||
+					existing.Fingerprint != record.Fingerprint || existing.Started != record.Started || existing.Account != record.Account {
+					// A gateway using the other concurrency setting can commit
+					// between the first read and acquisition of the profile.
+					// Only this pool's proven no-send may move a pending marker.
+					return errors.New("request already recorded before dispatch")
 				}
 				if journal.parallel {
 					record.Account = capture.Header().Get(poolAccountHeader)
@@ -167,7 +181,7 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	if capture.dispatched && capture.notSent {
 		// Only explicit driver outcomes that prove no send may release a key.
 		// Generic errors, cancellation and lost output remain uncertain.
-		if err := journal.transaction(r.Context(), func() error { return journal.remove(name) }); err != nil {
+		if err := journal.transaction(context.WithoutCancel(r.Context()), func() error { return journal.remove(name) }); err != nil {
 			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "Nothing was sent, but the dispatch marker could not be cleared. Inspect the journal before trying another key.")
 			return
 		}

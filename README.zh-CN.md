@@ -331,7 +331,7 @@ bun run provider serve
 
 请将账号值改为你自己的，并在服务器与客户端环境设置相同的 API 密钥。PowerShell 请以 `$env:变量名 = '值'` 设置。若使用 `--config-dir` 或 Gemination 的 `--profile`，请在建置与运行时给出相同选项。
 
-服务器启动后，可用 `omp models gemination` 确认模型并以 `omp --model gemination/gemini-web` 选择。若无额外设置，`gemini-web` 会使用 Aside 的 Gemini Web 中所选模型。支持文本与函数调用，`stream: true` 会在网页响应完成后发送 SSE。一次处理一个请求。若返回 `browser_failed`，请在 Aside 确认配置文件与登录账号。若 Gemini 响应未在时限内完成，会返回 504 `browser_timeout`。浏览器会话失败的响应（`browser_failed`、`browser_timeout`、`browser_canceled`、`invalid_browser_tool_reply`，以及处理中的 429 `browser_busy`）会附带 `X-Should-Retry: false`，避免客户端自动重发，因为提示可能已发送。
+服务器启动后，可用 `omp models gemination` 确认模型并以 `omp --model gemination/gemini-web` 选择。若无额外设置，`gemini-web` 会使用 Aside 的 Gemini Web 中所选模型。支持文本与函数调用，`stream: true` 会在网页响应完成后发送 SSE。若返回 `browser_failed`，请在 Aside 确认配置文件与登录账号。若 Gemini 响应未在时限内完成，会返回 504 `browser_timeout`。浏览器会话失败的响应（`browser_failed`、`browser_timeout`、`browser_canceled`、`invalid_browser_tool_reply`，以及处理中的 429 `browser_busy`）会附带 `X-Should-Retry: false`，避免客户端自动重发，因为提示可能已发送。
 
 `response_format` 支持 `text`、`json_object` 与 `json_schema`，在生成完成后校验 JSON 回复与函数参数。格式错误或不支持的 schema 关键字会在发送前返回 400。除基本类型、范围、对象与数组约束外，还支持 `anyOf`、`oneOf`、`allOf`、`not`、有限的本地 `$ref`、Go RE2 `pattern` 与 `uniqueItems`；不支持 `format`、远程或递归引用。`strict: true` 要求对象根节点、每个对象的 `additionalProperties: false`，并将所有属性列入 `required`；可选数据请用 nullable。完成输出不符合规则时返回 502，strict 工具批次不会只交付有效部分。完整规则与迁移请见 [Provider 契约](docs/provider-contract.md)。
 
@@ -372,19 +372,19 @@ Aside 网关会在所有模型的 `/v1/models` 中带上 `max_model_len` 与 `ma
 
 若要在 OMP 中读写文件，请在工作文件夹运行 `omp --model gemination/gemini-web --tools read,write`。若已直接在 `models.yml` 等文件注册提供者，可用 `--no-tools --tools read,write` 只允许这两个内置工具。在以新安装的 OMP 扩展加载提供者的环境中，请省略 `--no-tools`。
 
-工具结果回来后，网关会与前次调用及请求记录比对。存储对话的账号、答案数、最后答案正文都必须一致，才会将新结果送往该对话。若对话已不同，会在发送前中止。若首次请求无法确认模式菜单，或调用记录已过期，则以下次请求的完整记录开始新对话。使用相同状态文件夹的网关，在某账号的网页请求与模式还原结束前，会对其他请求返回 429 `browser_busy`。
+工具结果回来后，网关会与前次调用及请求记录比对。存储对话的账号、答案数、最后答案正文都必须一致，才会将新结果送往该对话。若对话已不同，会在发送前中止。若首次请求无法确认模式菜单，或调用记录已过期，则以下次请求的完整记录开始新对话。
 
 **未使用 key 且沿用旧 OMP 适配器的错误重试：** 若 Gemini Web 只显示自身错误语句（`I encountered an error doing what you asked. Could you try again?` 或 `Sorry, something went wrong. Please try your request again.`）而没有函数调用，则返回 502 `gemini_error_reply`（type `upstream_error`）。由于工具未运行，客户端可重发相同请求；网关不会自行重发。若该语句是较长答案的一部分，或与函数调用一同出现，则照常处理。连续错误语句回合数由网关计算，出现正常答案即归零。第一个错误语句之后，下次发送会等该回合结束后经过 `GEMINATION_ERROR_REPLY_RETRY_DELAY`（默认 `15s`，0 以上）才进行，且不会作为新对话重发。连续第 `GEMINATION_ERROR_REPLY_LIMIT`（默认 `2`，1 以上）个错误语句，以及驱动程序已作为新对话重发之回合中的错误语句，会附带 `X-Should-Retry: false`。达到上限后，在 `GEMINATION_ERROR_REPLY_COOLDOWN`（默认 `15m`，大于 0）期间，所有请求都会不送往 Gemini 而立即返回 429 `gemini_error_cooldown`（type `rate_limit_error`）、`Retry-After`（剩余秒数）与 `X-Should-Retry: false`。旧 OMP 默认 HTTP 发送尝试预算为 6 次，但上层恢复可能启动另一组尝试。managed 扩展会另外阻止 keyed 请求自动重新生成。期间使用 Go 格式（`15s`、`15m`），值不正确时网关不会启动。此状态只存在于内存，网关重启即清除。
 
 若 Google 认为此网络的流量异常，而以 `/sorry/` 页面（验证码）取代 Gemini，或在 Gemini 界面显示验证码，驱动程序会在发送提示前停止，且不触碰验证码。由于此页面通常按网络（公网 IP）而非账号触发，网关会记录一个不分账号·插槽的网络冷却，时间为 `GEMINATION_GOOGLE_SORRY_COOLDOWN`（默认 `60m`，大于 0），并返回 429 `google_sorry_cooldown`（type `rate_limit_error`）、`Retry-After` 与 `X-Should-Retry: false`。冷却期间，此电脑上使用相同状态目录的所有网关都不会以任何账号打开 Gemini，并以相同 429 响应，即使切换到其他插槽也一样。记录会保存在磁盘（`$XDG_STATE_HOME/gemination/google-cooldown/network`，若不存在则为 `~/.local/state/gemination/google-cooldown/network`），因此网关重启后仍有效，且不包含账号地址或配置文件。若无法读取记录，则视为冷却中；即使无法写入记录，该网关仍会在内存中遵守冷却。网关不会破解或绕过验证码，也不会变更 IP、使用代理或切换账号。冷却结束前请勿重试。
 
-其他设备的网关不会共享冷却。一个网络（同一台路由器）一个插槽：同一网络中请只使用一台设备的网关配合 Gemini Web。若某台设备出现 `/sorry/`，同一网络中的其他设备也请休息到冷却结束。
+其他设备的网关不会共享冷却。同一网络中请只使用一台设备的网关配合 Gemini Web。若某台设备出现 `/sorry/`，同一网络中的其他设备也请休息到冷却结束。
 
-**为什么每个账号一次只处理一个请求？**
+**同一账号并行请求**
 
-Gemination 会在整个请求期间持有账号锁。即使分开标签页，一个请求恢复模型和思考级别时也可能覆盖另一个请求的选择。各次请求还会读取和更新同一账号的续写记录。仅设置发送间隔仍可能让这些操作重叠。`browser_busy` 由本地网关返回。目前没有证据表明 Google 将每个账号的并发请求限制为一个。暂不支持 `GEMINATION_MAX_CONCURRENT_PER_ACCOUNT`。
+使用 `bun run provider serve` 启动浏览器网关时，每个账号默认可处理两个请求。启动前可将 `GEMINATION_MAX_CONCURRENT_PER_ACCOUNT` 设为 `1`（旧版串行模式）、`2` 或 `3`。升级后请执行 `bun run provider build-browser` 并重启网关。可通过 `GET /v1/capabilities` 的 `max_concurrent_per_account` 查看生效值。账号池还受 `maxConcurrentPerEgress` 限制，默认为 `1`。
 
-网关一次只处理一个请求（处理中收到的请求会返回 429 `browser_busy`），且每次送往 Gemini 的发送（含重发）起点之间至少间隔 `GEMINATION_MIN_SEND_INTERVAL`（默认 `20s`，0 以上）。若自上次发送后未达此时间，则等待剩余时间。若驱动程序无法确认上次发送时刻，则从驱动程序结束时刻起算间隔。等待期间若冷却开始，则以该冷却的 429 响应。若与错误语句后的等待重叠，则等到两者中较晚的时间。间隔是各网关自行遵守，因此在同一网络运行多个网关时无法维持间隔。使用同一 Google 账号的网关，若状态文件夹（`XDG_STATE_HOME`，若不存在则 `~/.local/state`）相同，即使 Aside 配置文件或配置文件夹不同，也会同时只处理一个请求。其他网关以该账号处理期间收到的请求，会在送往 Gemini 前以相同 429 `browser_busy` 响应。
+不同会话可在各自的标签页同时生成回答。模型选择、提交与还原依次进行。确认发送并还原后，至少等待 `GEMINATION_MIN_SEND_INTERVAL`（默认 `20s`）再提交下一个请求，短回答可能在此之前完成。并行模式关闭浏览器自动重发。达到上限、并发续写同一会话或共享状态目录的另一网关占用该账号时，会返回 `429 browser_busy`。网络冷却仍然有效。
 
 Gemini Web 会清除代码块的语言标记，因此网关会为每次请求创建新的 nonce 并放入提示。只有在行首打开并关闭的单一最上层代码块，且仅包含一个 `{"nonce": "<本次请求的 nonce>", "name": "<工具名称>", "arguments": {...}}` 对象时，才会被视为函数调用。名称必须是请求中声明的工具，参数必须符合该工具的结构定义（[支持范围](docs/provider-contract.md#schema-enforcement)）。没有 nonce 或使用前次请求 nonce 的代码块、没有 `arguments` 或 `arguments` 不是对象的代码块（含将对象包成 JSON 字符串者）、引号（`>`）·列表内的代码块、较长代码块内的示例（含行首缩进至 3 个空白的代码块）、代码块外的 JSON，都不会执行而保留为文本。Aside 驱动程序只会将界面上呈现为代码块的内容转为围栏行。段落中以文字书写的反引号（```` ``` ````）或波浪号（`~~~`）围栏行，会加上 `\` 前缀后通过，因此不会成为调用。限制：以 4 个空格缩进书写的代码块在 Gemini Web 界面上是否能与围栏代码块区分，尚未确认。因此若模型在缩进代码块中写入带有本次 nonce 的调用，可能被读为最上层代码块而执行。nonce 每次请求都会重新创建且只放入提示，因此这类代码块只能由模型自行写出，且该调用同样会经过工具名称与结构定义检查。nonstrict `auto` 不会执行无效调用，并以 `[Gemination did not run tool call ...]` 注明原因；strict 批次只要一个调用无效就会全部拒绝。不支持的 schema assertion 会在发送前返回 400。大整数参数会不经四舍五入原样传递，`enum`·`const`·范围与整数检查会以精确值比较数字。
 
