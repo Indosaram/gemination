@@ -38,9 +38,10 @@ type requestRecord struct {
 }
 
 type requestJournal struct {
-	dir      string
-	key      [sha256.Size]byte
-	parallel bool
+	dir        string
+	key        [sha256.Size]byte
+	parallel   bool
+	poolScoped bool
 }
 
 func newRequestJournal(stateDir, accountLock string, apiKeyDigest [sha256.Size]byte) requestJournal {
@@ -53,8 +54,9 @@ func newRequestJournal(stateDir, accountLock string, apiKeyDigest [sha256.Size]b
 	copy(key[:], derive.Sum(nil))
 	scope := sha256.Sum256(key[:])
 	return requestJournal{
-		dir: filepath.Join(stateDir, "gemination", "requests", hex.EncodeToString(scope[:])),
-		key: key,
+		poolScoped: strings.HasPrefix(accountLock, "pool/v1/"),
+		dir:        filepath.Join(stateDir, "gemination", "requests", hex.EncodeToString(scope[:])),
+		key:        key,
 	}
 }
 
@@ -219,7 +221,7 @@ func (j requestJournal) ensureCapacity(now time.Time) error {
 	count, size := 0, int64(0)
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == "journal.lock" || (j.parallel && journalStripeName.MatchString(name)) {
+		if name == "journal.lock" || journalStripeName.MatchString(name) {
 			continue
 		}
 		info, err := entry.Info()
@@ -277,7 +279,7 @@ func (j requestJournal) ensureCapacity(now time.Time) error {
 }
 
 func (j requestJournal) maxStoreBytes() int64 {
-	if j.parallel {
+	if j.parallel && j.poolScoped {
 		return maxPoolIdempotencyStoreBytes
 	}
 	return maxIdempotencyStoreBytes

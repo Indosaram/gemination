@@ -12,13 +12,19 @@ import (
 const poolAccountHeader = "X-Gemination-Account"
 
 type poolAccount struct {
-	id                string
-	gateway           *gateway
-	egress            string
-	lastOutcome       string
-	lastErrorCode     string
-	priorEgressUntil  time.Time
-	egressReservation uint64
+	id            string
+	gateway       *gateway
+	egress        string
+	lastOutcome   string
+	lastErrorCode string
+}
+
+// Concurrent turns on the same account can finish in either order.
+// Only the attempt that created a spacing reservation may roll it back.
+type poolReservation struct {
+	index            int
+	priorEgressUntil time.Time
+	generation       uint64
 }
 
 type gatewayPool struct {
@@ -116,19 +122,19 @@ func (p *gatewayPool) complete(w http.ResponseWriter, r *http.Request, pin strin
 			writeAPIError(capture, browserError(ctx.Err()))
 			break
 		}
-		index, wait, problem := p.reserve(request, pin, attempted)
+		slot, wait, problem := p.reserve(request, pin, attempted)
 		if problem != nil {
 			resetPoolResponse(capture)
 			refuseRetry(capture, wait)
 			writeAPIError(capture, problem)
 			break
 		}
-		attempted[index] = true
+		attempted[slot.index] = true
 		resetPoolResponse(capture)
-		capture.Header().Set(poolAccountHeader, p.accounts[index].id)
-		capture.beforeDispatch = func() error { return p.startAccount(index) }
-		p.accounts[index].gateway.completeRequest(capture, r, request, true)
-		p.release(index, capture)
+		capture.Header().Set(poolAccountHeader, p.accounts[slot.index].id)
+		capture.beforeDispatch = func() error { return p.startAccount(slot) }
+		p.accounts[slot.index].gateway.completeRequest(capture, r, request, true)
+		p.release(slot, capture)
 		if capture.prepareFailed || (capture.dispatched && !capture.notSent) || ctx.Err() != nil {
 			// Observed errors and uncertain sends are terminal for this request.
 			// HTTP status alone never authorizes another account.
@@ -167,9 +173,10 @@ func resetPoolResponse(w *journalResponseWriter) {
 var poolUnavailable = &apiError{http.StatusServiceUnavailable, "capacity_error", "pool_unavailable", "No eligible account has an available slot. Retry after the indicated delay."}
 var poolCooling = &apiError{http.StatusTooManyRequests, "rate_limit_error", "pool_cooldown", "Eligible accounts or their egress are cooling down."}
 
-// reserve owns every mutable account-state read via its existing active slot.
-// Only the selected account keeps that slot after this function returns.
-func (p *gatewayPool) reserve(request submission, pin string, attempted map[int]bool) (int, time.Duration, *apiError) {
+// An active slot controls capacity, not exclusive access to account state.
+// The pool always takes p.mu before g.stateMu and releases both before I/O
+// with the browser. Only the selected account keeps its slot.
+func (p *gatewayPool) reserve(request submission, pin string, attempted map[int]bool) (*poolReservation, time.Duration, *apiError) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	best := -1
@@ -203,8 +210,7 @@ func (p *gatewayPool) reserve(request submission, pin string, attempted map[int]
 			busy = true
 			continue
 		}
-		now := g.now()
-		_, wait := p.accountWait(account, now)
+		_, wait := p.accountWait(account)
 		if wait > 0 {
 			if shortest == 0 || wait < shortest {
 				shortest = wait
@@ -217,17 +223,13 @@ func (p *gatewayPool) reserve(request submission, pin string, attempted map[int]
 			<-g.active
 			continue
 		}
-		cache := g.receipts
-		if g.continuationPath != "" {
-			cache = loadContinuationCache(g.continuationPath, now)
-		}
-		_, receipt := request.selectPrompt(cache, choice, now)
-		if best < 0 || receipt != nil {
+		receipt := account.hasReceipt(request, choice)
+		if best < 0 || receipt {
 			if best >= 0 {
 				<-p.accounts[best].gateway.active
 			}
 			best = index
-			if receipt != nil {
+			if receipt {
 				break
 			}
 		} else {
@@ -237,26 +239,42 @@ func (p *gatewayPool) reserve(request submission, pin string, attempted map[int]
 	if best >= 0 {
 		p.egressActive[p.accounts[best].egress]++
 		p.next = (best + 1) % len(p.accounts)
-		return best, 0, nil
+		return &poolReservation{index: best}, 0, nil
 	}
 	if !pinFound {
-		return -1, 0, &apiError{http.StatusNotFound, "invalid_request_error", "pool_account_not_found", "The requested pool account is not configured."}
+		return nil, 0, &apiError{http.StatusNotFound, "invalid_request_error", "pool_account_not_found", "The requested pool account is not configured."}
 	}
 	if !modelFound {
-		return -1, 0, modelNotFound
+		return nil, 0, modelNotFound
 	}
 	if choiceProblem != nil && shortest == 0 && !busy && len(attempted) == 0 {
-		return -1, 0, choiceProblem
+		return nil, 0, choiceProblem
 	}
 	if shortest > 0 && !busy {
-		return -1, shortest, poolCooling
+		return nil, shortest, poolCooling
 	}
-	return -1, time.Second, poolUnavailable
+	return nil, time.Second, poolUnavailable
 }
 
-// The caller owns p.mu and this account's active slot.
-func (p *gatewayPool) accountWait(account *poolAccount, now time.Time) (time.Duration, time.Duration) {
+func (account *poolAccount) hasReceipt(request submission, choice *webModeChoice) bool {
 	g := account.gateway
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	now := g.now()
+	cache := g.receipts
+	if g.continuationPath != "" {
+		cache = loadContinuationCache(g.continuationPath, now)
+	}
+	_, receipt := request.selectPrompt(cache, choice, now)
+	return receipt != nil
+}
+
+// The caller owns p.mu.
+func (p *gatewayPool) accountWait(account *poolAccount) (time.Duration, time.Duration) {
+	g := account.gateway
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	now := g.now()
 	cooldown := max(g.googleCooldown(), g.errorCooldownUntil.Sub(now), p.egressCooldown[account.egress].Sub(now), time.Duration(0))
 	wait := max(cooldown, g.lastSendStart.Add(g.policy.minInterval).Sub(now), p.egressNext[account.egress].Sub(now))
 	if g.errorReplies > 0 {
@@ -265,11 +283,13 @@ func (p *gatewayPool) accountWait(account *poolAccount, now time.Time) (time.Dur
 	return cooldown, wait
 }
 
-func (p *gatewayPool) release(index int, result *journalResponseWriter) {
+func (p *gatewayPool) release(slot *poolReservation, result *journalResponseWriter) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	account := &p.accounts[index]
+	account := &p.accounts[slot.index]
 	g := account.gateway
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
 	account.lastErrorCode = ""
 	if _, known := poolErrorActions[result.errorCode]; known {
 		account.lastErrorCode = result.errorCode
@@ -277,13 +297,12 @@ func (p *gatewayPool) release(index int, result *journalResponseWriter) {
 	if result.dispatched && !result.notSent {
 		p.egressNext[account.egress] = g.now().Add(g.policy.minInterval)
 		p.egressGeneration[account.egress]++
-	} else if account.egressReservation != 0 && p.egressGeneration[account.egress] == account.egressReservation {
+	} else if slot.generation != 0 && p.egressGeneration[account.egress] == slot.generation {
 		// Timestamps can coincide across concurrent completions. A unique
 		// generation proves this attempt still owns the spacing reservation.
-		p.egressNext[account.egress] = account.priorEgressUntil
+		p.egressNext[account.egress] = slot.priorEgressUntil
 		p.egressGeneration[account.egress]++
 	}
-	account.priorEgressUntil, account.egressReservation = time.Time{}, 0
 	if result.errorCode == "browser_login_required" {
 		// This request remains unknown. Later new requests should not keep
 		// selecting the member that requires manual sign-in.
@@ -315,20 +334,19 @@ type poolDispatchWait struct{ wait time.Duration }
 
 func (e *poolDispatchWait) Error() string { return "pool egress is not ready" }
 
-func (p *gatewayPool) startAccount(index int) error {
+func (p *gatewayPool) startAccount(slot *poolReservation) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	account := &p.accounts[index]
+	account := &p.accounts[slot.index]
 	g := account.gateway
-	now := g.now()
-	wait := max(p.egressNext[account.egress].Sub(now), p.egressCooldown[account.egress].Sub(now), g.googleCooldown())
+	_, wait := p.accountWait(account)
 	if wait > 0 {
 		return &poolDispatchWait{wait: wait}
 	}
-	account.priorEgressUntil = p.egressNext[account.egress]
+	slot.priorEgressUntil = p.egressNext[account.egress]
 	p.egressGeneration[account.egress]++
-	account.egressReservation = p.egressGeneration[account.egress]
-	p.egressNext[account.egress] = now.Add(g.policy.minInterval)
+	slot.generation = p.egressGeneration[account.egress]
+	p.egressNext[account.egress] = g.now().Add(g.policy.minInterval)
 	return nil
 }
 
@@ -370,9 +388,11 @@ func (p *gatewayPool) status(w http.ResponseWriter, _ *http.Request) {
 			item["last_outcome"] = account.lastOutcome
 		}
 		g := account.gateway
-		select {
-		case g.active <- struct{}{}:
-			cooldown, wait := p.accountWait(&account, g.now())
+		inFlight := len(g.active)
+		item["in_flight"] = inFlight
+		item["max_concurrent_per_account"] = cap(g.active)
+		if inFlight < cap(g.active) {
+			cooldown, wait := p.accountWait(&account)
 			item["busy"] = false
 			item["state"] = "ready"
 			item["action"] = "none"
@@ -391,8 +411,6 @@ func (p *gatewayPool) status(w http.ResponseWriter, _ *http.Request) {
 				item["state"] = "waiting_interval"
 				item["action"] = "wait"
 			}
-			<-g.active
-		default:
 		}
 		if account.lastErrorCode != "" {
 			item["last_error_code"] = account.lastErrorCode
@@ -408,8 +426,9 @@ func (p *gatewayPool) status(w http.ResponseWriter, _ *http.Request) {
 func (p *gatewayPool) modelUnion() []listedModel {
 	models := []listedModel{{id: modelID}}
 	seen := map[string]int{modelID: 0}
-	for _, account := range p.accounts {
-		g := account.gateway
+	// Avoid copying outcome fields that release may update concurrently.
+	for i := range p.accounts {
+		g := p.accounts[i].gateway
 		g.webModelsMu.Lock()
 		for _, model := range g.webModels {
 			if index, exists := seen[model.id]; exists {
@@ -447,7 +466,8 @@ func (p *gatewayPool) getModel(w http.ResponseWriter, r *http.Request) {
 func (p *gatewayPool) capabilities(w http.ResponseWriter, _ *http.Request) {
 	data := p.control.capabilityData()
 	data["pooling"] = map[string]any{"enabled": true, "id": p.id, "max_accounts": maxPoolAccounts,
-		"max_concurrent_per_egress": p.maxConcurrentPerEgress, "selection": "receipt_affinity_then_round_robin",
+		"max_concurrent_per_account": cap(p.control.active),
+		"max_concurrent_per_egress":  p.maxConcurrentPerEgress, "selection": "receipt_affinity_then_round_robin",
 		"account_header": poolAccountHeader, "failover": "proven_no_send_only", "queue": false}
 	data["idempotency"].(map[string]any)["scope"] = []string{"api_key", "pool"}
 	data["idempotency"].(map[string]any)["account_pin_in_fingerprint"] = true

@@ -181,9 +181,10 @@ the account pin under the same key is a conflict.
 | Invalid request or proven pre-dispatch failure | No generation recorded; the same key can be retried after correction |
 | Journal unavailable, full, corrupt or commit failed | 503; fail closed without releasing uncommitted tool calls |
 
-Single-account mode preserves its namespace-wide serialization. A pool uses
-bounded request stripes and short store transactions so unrelated requests can
-run on different members. A stripe collision with no record for this key is a
+Single-account mode with one slot serializes keyed requests. Multiple slots
+and pools use bounded request stripes and short store transactions so unrelated
+requests can overlap. Changing the account cap preserves existing replay keys.
+A stripe collision with no record for this key is a
 pre-dispatch 503 `journal_busy` with `Retry-After` and
 `X-Should-Retry: true`. An existing pending/unknown request is never made
 retryable by that path.

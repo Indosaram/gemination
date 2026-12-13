@@ -197,6 +197,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
     GEMINATION_CONTEXT_WINDOW: "24576",
     GEMINATION_MAX_OUTPUT_TOKENS: "6144",
     GEMINATION_BROWSER_TIMEOUT_MS: "300000",
+    GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "3",
   });
 
   expect(result.exitCode).toBe(0);
@@ -222,6 +223,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
       GEMINATION_CONTEXT_WINDOW: "24576",
       GEMINATION_MAX_OUTPUT_TOKENS: "6144",
       GEMINATION_BROWSER_TIMEOUT_MS: "300000",
+      GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "3",
     },
   });
   expect(invocation.env.PATH.split(delimiter)).toContain(root);
@@ -246,6 +248,7 @@ test("an explicit Chromium selection starts the CDP gateway with the CLI-selecte
   expect(env).toMatchObject({ GEMINATION_BROWSER: "brave", GEMINATION_CHROME_BIN: process.execPath, GEMINATION_BROWSER_HEADLESS: "0", GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
     GEMINATION_BROWSER_PROFILE_DIR: profileDir, GEMINATION_DRIVER_PATH: join(repo, "src", "chromium-driver.ts") });
   expect(env).not.toHaveProperty("GEMINATION_ASIDE_PROFILE");
+  expect(env.GEMINATION_MAX_CONCURRENT_PER_ACCOUNT).toBe("2");
   expect(env).not.toHaveProperty("GEMINATION_PROVIDER_ADMIN_TOKEN");
 }, 30_000);
 

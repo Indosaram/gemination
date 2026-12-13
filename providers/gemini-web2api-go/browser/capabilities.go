@@ -11,9 +11,10 @@ func (g *gateway) capabilities(w http.ResponseWriter, _ *http.Request) {
 
 func (g *gateway) capabilityData() map[string]any {
 	return map[string]any{
-		"object":           "gemination.capabilities",
-		"contract_version": 1,
-		"backend":          "browser",
+		"object":                     "gemination.capabilities",
+		"contract_version":           1,
+		"backend":                    "browser",
+		"max_concurrent_per_account": cap(g.active),
 		"local_memory": map[string]any{"supported": g.policy.stateDir != "", "version": 1, "local": true, "encrypted": true,
 			"extra_model_calls": false, "api": "/v1/memory/sessions/{session}", "managed_completions": "/v1/sessions/{session}/chat/completions",
 			"session_is_authentication": false, "physical_context_expansion": false},

@@ -35,8 +35,13 @@ type gateway struct {
 	requests          requestJournal
 	memory            *memoryStore
 	active            chan struct{}
-	// The fields below belong to the request that holds active.
+	sendGate          chan struct{}
+	groupMu           sync.Mutex
+	group             *accountGroup
+	// Only hold stateMu for the shared receipts, timings and cooldowns.
+	stateMu            sync.Mutex
 	receipts           continuationCache
+	conversations      map[string]bool
 	errorReplies       int // consecutive turns Gemini ended with an error sentence
 	lastErrorReply     time.Time
 	errorCooldownUntil time.Time
@@ -54,15 +59,19 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 	}
 	contPath := continuationStorePath(settings.traffic.stateDir, scope)
 	modelsPath := modelsStorePath(settings.traffic.stateDir, scope)
+	slots := max(1, settings.maxConcurrentPerAccount)
+	journal := newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey)))
+	journal.parallel = slots > 1
 	return &gateway{
 		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits,
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
 		browserTimeout: settings.browserTimeout,
 		sorryPath:      egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
-		requests: newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey))),
+		requests: journal,
 		memory:   newMemoryStore(settings.traffic.stateDir, sha256.Sum256([]byte(apiKey))),
-		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
+		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, slots),
+		sendGate: make(chan struct{}, 1), conversations: make(map[string]bool),
 	}
 }
 
@@ -74,11 +83,12 @@ func (g *gateway) handler() http.Handler {
 			mode = "auto"
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":             "ok",
-			"context_window":     g.limits.contextWindow,
-			"max_output_tokens":  g.limits.outputTokens,
-			"max_prompt_bytes":   g.maxPromptBytes,
-			"context_compaction": mode,
+			"status":                     "ok",
+			"max_concurrent_per_account": cap(g.active),
+			"context_window":             g.limits.contextWindow,
+			"max_output_tokens":          g.limits.outputTokens,
+			"max_prompt_bytes":           g.maxPromptBytes,
+			"context_compaction":         mode,
 		})
 	})
 	mux.HandleFunc("GET /v1/models", g.authenticated(g.listModels))
@@ -151,53 +161,43 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 			return
 		}
 	}
-	if g.continuationPath != "" {
-		g.receipts = loadContinuationCache(g.continuationPath, g.now())
+	release := g.lockSubmission(r)
+	if release == nil {
+		failTurnResponse(w, nil, true, browserError(r.Context().Err()))
+		return
 	}
-	selected, receipt := request.selectPrompt(g.receipts, choice, g.now())
-	prompt, receipt, compacted, problem := g.fitPrompt(request, selected, receipt)
-	if problem != nil {
+	defer release()
+	// Validate before waiting, then resolve the receipt again under the
+	// cross-process account lease. Another gateway may have advanced it.
+	if _, _, _, problem := g.selectTurn(request, choice, false); problem != nil {
+		if problem == browserBusy {
+			refuseRetry(w, 0)
+		}
 		writeAPIError(w, problem)
 		return
 	}
-	if g.refuseDuringCooldown(w) {
+	if !g.waitForSend(w, r) {
 		return
 	}
-	// The client may send the request again after Gemini ended a turn with an
-	// error sentence; space that send out.
-	if g.errorReplies > 0 && !g.holdUntil(w, r, g.lastErrorReply.Add(g.policy.retryDelay)) {
-		return
-	}
-	// The slot's sends start at least the minimum interval apart.
-	if !g.holdUntil(w, r, g.lastSendStart.Add(g.policy.minInterval)) {
-		return
-	}
-
-	lease, err := g.driver.acquireAccount()
+	group, err := g.joinAccount()
 	if err != nil {
 		refuseRetry(w, 0)
 		writeAPIError(w, browserError(err))
 		return
 	}
-	defer lease.Close()
-	var priorReceipt *continuationReceipt
-	if g.continuationPath != "" {
-		g.receipts = loadContinuationCache(g.continuationPath, g.now())
-		selected, priorReceipt = request.selectPrompt(g.receipts, choice, g.now())
-		prompt, receipt, compacted, problem = g.fitPrompt(request, selected, priorReceipt)
-		if problem != nil {
-			writeAPIError(w, problem)
-			return
+	defer g.leaveAccount()
+	prompt, receipt, compacted, problem := g.selectTurn(request, choice, true)
+	if problem != nil {
+		if problem == browserBusy {
+			refuseRetry(w, 0)
 		}
-	} else {
-		priorReceipt = receipt
-	}
-	if priorReceipt != nil && receipt == nil && g.receipts.consume(priorReceipt.key) {
-		saveContinuationCache(g.continuationPath, g.receipts, g.now())
+		writeAPIError(w, problem)
+		return
 	}
 	var continuation *browserContinuation
 	priorPromptBytes := 0
 	if receipt != nil {
+		defer g.releaseConversation(receipt.ID)
 		if g.now().Before(receipt.expires) {
 			continuation = &receipt.browserContinuation
 			priorPromptBytes = receipt.promptBytes
@@ -224,6 +224,12 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		failTurnResponse(w, nil, true, browserError(err))
 		return
 	}
+	if g.refuseDuringCooldown(w) {
+		return
+	}
+	g.stateMu.Lock()
+	allowResend := group.driver == nil && request.tools.nonce == "" && continuation == nil && g.errorReplies == 0 && !isJournalResponse(w)
+	g.stateMu.Unlock()
 	if err := prepareJournalDispatch(w); err != nil {
 		var spacing *poolDispatchWait
 		if errors.As(err, &spacing) {
@@ -234,31 +240,46 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The dispatch marker could not be persisted. Nothing was sent.")
 		return
 	}
+	// Journal I/O can take time. A sibling may have recorded a cooldown
+	// since admission. No browser has received this turn yet.
+	if cap(g.active) > 1 && !g.readyToDispatch(w, ctx, reserved) {
+		if capture, ok := w.(*journalResponseWriter); ok {
+			capture.notSent = true
+		}
+		return
+	}
 	// Never repeat a tool request even if the first send has no visible acknowledgement.
 	reply, sse, err := g.runDriverWithKeepalive(ctx, w, request.stream, request.model, continuation != nil, compacted.compactedTurns, driverInput{
 		Prompt:              prompt,
 		TurnNonce:           request.tools.nonce,
 		IncludeConversation: request.trackConversation,
 		Continuation:        continuation,
-		AllowResend:         request.tools.nonce == "" && continuation == nil && g.errorReplies == 0 && !isJournalResponse(w),
-		MinSendIntervalMS:   (min(g.policy.minInterval, g.browserTimeout) + time.Millisecond - 1).Milliseconds(),
-		BrowserTimeoutMS:    g.browserTimeout.Milliseconds(),
-		CooldownPath:        g.sorryPath,
-		WebModel:            choice,
-		ListModels:          listModels,
-	}, lease)
+		AllowResend:         allowResend,
+		Parallel:            group.driver,
+		OnSent: func() {
+			g.noteSend(g.now())
+			release()
+		},
+		MinSendIntervalMS: (min(g.policy.minInterval, g.browserTimeout) + time.Millisecond - 1).Milliseconds(),
+		BrowserTimeoutMS:  g.browserTimeout.Milliseconds(),
+		CooldownPath:      g.sorryPath,
+		WebModel:          choice,
+		ListModels:        listModels,
+	}, group.lease)
 	if err == nil {
 		observeJournalReply(w)
 	} else {
 		observeJournalNoSend(w, err)
 	}
+	g.stateMu.Lock()
 	if continuation != nil && g.receipts.consume(receipt.key) {
 		// Even a failed send may have advanced the native conversation.
 		saveContinuationCache(g.continuationPath, g.receipts, g.now())
 	}
+	g.stateMu.Unlock()
 	// A failed driver may have sent before losing the reply. Keep the full
 	// interval from its exit when it cannot report a verified send.
-	g.lastSendStart = g.now().Add(-reply.lastSendAge)
+	g.noteSend(g.now().Add(-reply.lastSendAge))
 	if g.refuseAfterBrowserCooldown(w, sse, err) {
 		return
 	}
@@ -274,22 +295,12 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	if reply.models != nil {
 		g.rememberWebModels(reply.models)
 	}
-	if geminiErrorReplies[strings.TrimSpace(reply.text)] {
-		g.errorReplies++
-		g.lastErrorReply = g.now()
-		// A prompt the driver already resent may not be sent a third time.
-		final := reply.sends > 1
-		// Only the first error turns may be sent again; the last one starts the cooldown.
-		if g.errorReplies >= g.policy.limit {
-			g.errorReplies = 0
-			g.errorCooldownUntil = g.lastErrorReply.Add(g.policy.cooldown)
-			final = true
-		}
+	failed := geminiErrorReplies[strings.TrimSpace(reply.text)]
+	final := g.recordAnswer(failed, reply.sends > 1)
+	if failed {
 		failTurnResponse(w, sse, final, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
 		return
 	}
-	// Gemini answered, so earlier error turns are no longer consecutive.
-	g.errorReplies = 0
 	parsed, valid := request.tools.parseReply(reply.text)
 	if !valid {
 		failTurnResponse(w, sse, true, &apiError{http.StatusBadGateway, "upstream_error", "invalid_browser_tool_reply", "Browser reply did not satisfy the requested tool policy."})
@@ -319,9 +330,13 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	if !parsed.hasRejectionNote && !parsed.transcriptChanged {
 		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
 		replyHash := sha256.Sum256([]byte(reply.text))
-		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, effectivePromptBytes+completionBytes, g.continuationTTL, g.now()) {
+		g.stateMu.Lock()
+		before := len(g.receipts)
+		if request.rememberTurn(&g.receipts, choice, issued, reply.conversation, replyHash, effectivePromptBytes+completionBytes, g.continuationTTL, g.now()) || len(g.receipts) < before {
+			// Persist removals too. Conflicting histories invalidate both receipts.
 			saveContinuationCache(g.continuationPath, g.receipts, g.now())
 		}
+		g.stateMu.Unlock()
 	}
 	setGatewayResponseHeaders(w, sse, continuation != nil, compacted.compactedTurns)
 	writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)

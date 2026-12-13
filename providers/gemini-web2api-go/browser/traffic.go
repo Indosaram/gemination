@@ -147,9 +147,13 @@ func (g *gateway) refuseAfterBrowserCooldown(w http.ResponseWriter, sse sseStrea
 	var wait time.Duration
 	switch {
 	case errors.Is(err, errDriverSorry):
+		g.stateMu.Lock()
 		wait = g.recordGoogleSorry()
+		g.stateMu.Unlock()
 	case errors.Is(err, errDriverNetworkCooldown):
+		g.stateMu.Lock()
 		wait = g.googleCooldown()
+		g.stateMu.Unlock()
 	default:
 		return false
 	}
@@ -200,12 +204,15 @@ var googleSorryCooldown = &apiError{http.StatusTooManyRequests, "rate_limit_erro
 // refuseDuringCooldown answers 429 without reaching Gemini while the network
 // or the account cools down.
 func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
-	if wait := g.googleCooldown(); wait > 0 {
+	g.stateMu.Lock()
+	googleWait, accountWait := g.googleCooldown(), g.errorCooldownUntil.Sub(g.now())
+	g.stateMu.Unlock()
+	if wait := googleWait; wait > 0 {
 		refuseRetry(w, wait)
 		writeAPIError(w, googleSorryCooldown)
 		return true
 	}
-	if wait := g.errorCooldownUntil.Sub(g.now()); wait > 0 {
+	if wait := accountWait; wait > 0 {
 		refuseRetry(w, wait)
 		writeAPIError(w, &apiError{http.StatusTooManyRequests, "rate_limit_error", "gemini_error_cooldown", "Gemini ended consecutive turns with an error message; the account is cooling down."})
 		return true
@@ -217,6 +224,10 @@ func (g *gateway) refuseDuringCooldown(w http.ResponseWriter) bool {
 // false when the client went away or a cooldown began meanwhile, because
 // another gateway on this machine may have met Google's page.
 func (g *gateway) holdUntil(w http.ResponseWriter, r *http.Request, until time.Time) bool {
+	if err := r.Context().Err(); err != nil {
+		failTurnResponse(w, nil, true, browserError(err))
+		return false
+	}
 	wait := until.Sub(g.now())
 	if wait <= 0 {
 		return true
@@ -224,6 +235,7 @@ func (g *gateway) holdUntil(w http.ResponseWriter, r *http.Request, until time.T
 	select {
 	case <-time.After(wait):
 	case <-r.Context().Done():
+		failTurnResponse(w, nil, true, browserError(r.Context().Err()))
 		return false
 	}
 	return !g.refuseDuringCooldown(w)
