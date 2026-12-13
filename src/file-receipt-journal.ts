@@ -15,7 +15,7 @@ const READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const receiptSchema = z.object({
   operationId: z.string().min(1),
-  tool: z.enum(["write_file", "edit_file", "undo_file", "trash_file", "move_file"]),
+  tool: z.enum(["write_file", "edit_file", "undo_file", "trash_file", "move_file", "fetch_chat_images"]),
   path: z.string().refine(isAbsolute),
   beforeSha256: sha256Schema.nullable(),
   afterSha256: sha256Schema.nullable(),
