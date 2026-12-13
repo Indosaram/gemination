@@ -361,6 +361,41 @@ function fallbackSearch(
     contentRegex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
   }
 
+  function scanFile(full: string, rel: string): void {
+    if (results.length >= maxResults || timedOut) return;
+    if (isProtected(full)) return;
+    const relPosix = rel.replaceAll("\\", "/");
+    if (globRegex && !globRegex.test(relPosix)) return;
+
+    if (mode === "files") {
+      if (contentRegex.test(rel)) {
+        results.push({ path: full, relativePath: rel });
+      }
+      return;
+    }
+
+    try {
+      const st = statSync(full);
+      if (st.size > 1024 * 1024) return;
+      const raw = readFileSync(full);
+      if (raw.includes(0)) return;
+      const lines = raw.toString("utf8").split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        if (contentRegex.test(lines[idx]!)) {
+          results.push({
+            path: full,
+            relativePath: rel,
+            line: idx + 1,
+            text: lines[idx]!.slice(0, 300),
+          });
+          if (results.length >= maxResults) return;
+        }
+      }
+    } catch {
+      // Skip unreadable files.
+    }
+  }
+
   function walk(dir: string): void {
     if (results.length >= maxResults || timedOut) return;
     if (isProtected(dir)) return;
@@ -380,45 +415,26 @@ function fallbackSearch(
       const full = join(dir, entry.name);
       if (isProtected(full)) continue;
       const rel = relative(rootDir, full) || entry.name;
-      const relPosix = rel.replaceAll("\\", "/");
       if (entry.isDirectory()) {
         walk(full);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (globRegex && !globRegex.test(relPosix)) continue;
-
-      if (mode === "files") {
-        if (contentRegex.test(rel)) {
-          results.push({ path: full, relativePath: rel });
-        }
-        continue;
-      }
-
-      try {
-        const st = statSync(full);
-        if (st.size > 1024 * 1024) continue;
-        const raw = readFileSync(full);
-        if (raw.includes(0)) continue;
-        const lines = raw.toString("utf8").split(/\r?\n/);
-        for (let idx = 0; idx < lines.length; idx += 1) {
-          if (contentRegex.test(lines[idx]!)) {
-            results.push({
-              path: full,
-              relativePath: rel,
-              line: idx + 1,
-              text: lines[idx]!.slice(0, 300),
-            });
-            if (results.length >= maxResults) return;
-          }
-        }
-      } catch {
-        // Skip unreadable files.
-      }
+      scanFile(full, rel);
     }
   }
 
-  walk(rootDir);
+  let rootStat;
+  try {
+    rootStat = statSync(rootDir);
+  } catch {
+    return { results, timedOut };
+  }
+  if (rootStat.isFile()) {
+    scanFile(rootDir, basename(rootDir));
+  } else {
+    walk(rootDir);
+  }
   return { results, timedOut };
 }
 
@@ -806,6 +822,17 @@ export function createGeminationMcpServer(
           readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
+        let targetStat;
+        try {
+          targetStat = statSync(searchRoot);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return errorResult(`Path does not exist: ${searchRoot}`);
+          }
+          throw err;
+        }
+        const isSingleFile = targetStat.isFile();
+        const searchCwd = isSingleFile ? dirname(searchRoot) : searchRoot;
         const isProtected = protectedPathCheck(ctx.configDir);
 
         const rgBin = Bun.which("rg");
@@ -828,7 +855,7 @@ export function createGeminationMcpServer(
                 searchRoot,
               ];
 
-          const res = await runArgv(argv, searchRoot, 15_000, ctx.config.maxOutputBytes * 4);
+          const res = await runArgv(argv, searchCwd, 15_000, ctx.config.maxOutputBytes * 4);
           // rg exits 2 when some files were unreadable (EDEADLK on evicted iCloud files, EACCES) and is
           // killed on timeout; the matches it reported are still valid, so these never fall back to the
           // synchronous walk, which blocks every other MCP request until it finishes.
@@ -850,7 +877,10 @@ export function createGeminationMcpServer(
               .filter(Boolean)
               .filter((line) => filterRegex.test(line) && !isProtected(line))
               .slice(0, maxResults)
-              .map((full) => ({ path: full, relativePath: relative(searchRoot, full) || full }));
+              .map((full) => ({
+                path: full,
+                relativePath: isSingleFile ? basename(searchRoot) : (relative(searchCwd, full) || full),
+              }));
             return jsonResult({ root: searchRoot, mode, count: lines.length, results: lines, ...partial });
           }
 
@@ -873,7 +903,7 @@ export function createGeminationMcpServer(
                 if (isProtected(fullPath)) continue;
                 matches.push({
                   path: fullPath,
-                  relativePath: relative(searchRoot, fullPath) || fullPath,
+                  relativePath: isSingleFile ? basename(searchRoot) : (relative(searchCwd, fullPath) || fullPath),
                   line: event.data.line_number,
                   text: (event.data.lines?.text ?? "").trimEnd().slice(0, 300),
                 });

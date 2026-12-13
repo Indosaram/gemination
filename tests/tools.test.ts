@@ -323,6 +323,118 @@ describe("Gemination MCP tools", () => {
     }
   }, 30_000);
 
+  test.each([
+    ["default", false],
+    ["fallback", true],
+  ] as const)("search_files handles a single regular file path in content and files modes (%s)", async (_label, forceFallback) => {
+    const subDir = join(workspaceDir, "nested");
+    mkdirSync(subDir, { recursive: true });
+    const targetFile = join(subDir, "sample.txt");
+    const siblingFile = join(subDir, "sibling.txt");
+    writeFileSync(targetFile, "first line\nneedle here\nlast line\n");
+    writeFileSync(siblingFile, "needle in sibling\n");
+    const realTargetFile = realpathSync(targetFile);
+
+    const which = Bun.which;
+    const spy = forceFallback
+      ? spyOn(Bun, "which").mockImplementation((command, options) => (command === "rg" ? null : which(command, options)))
+      : undefined;
+    const { client, close } = await connectTestClient();
+    try {
+      const contentRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "needle", mode: "content" },
+      });
+      expect(contentRaw.isError).not.toBe(true);
+      const contentRes = parseToolJson(contentRaw);
+      expect(contentRes.count).toBe(1);
+      expect(contentRes.results).toEqual([
+        expect.objectContaining({
+          path: realTargetFile,
+          relativePath: "sample.txt",
+          line: 2,
+          text: "needle here",
+        }),
+      ]);
+
+      const filesMatchRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "sample", mode: "files" },
+      });
+      expect(filesMatchRaw.isError).not.toBe(true);
+      const filesMatchRes = parseToolJson(filesMatchRaw);
+      expect(filesMatchRes.count).toBe(1);
+      expect(filesMatchRes.results).toEqual([
+        { path: realTargetFile, relativePath: "sample.txt" },
+      ]);
+
+      const filesMissRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "sibling", mode: "files" },
+      });
+      expect(filesMissRaw.isError).not.toBe(true);
+      const filesMissRes = parseToolJson(filesMissRaw);
+      expect(filesMissRes.count).toBe(0);
+      expect(filesMissRes.results).toEqual([]);
+    } finally {
+      spy?.mockRestore();
+      await close();
+    }
+  });
+
+  test("search_files searches a subdirectory and rejects nonexistent or outside-root paths", async () => {
+    const subDir = join(workspaceDir, "subdir");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, "alpha.txt"), "needle alpha\n");
+    writeFileSync(join(subDir, "beta.txt"), "needle beta\n");
+    const outsideDir = mkdtempSync(join(tmpdir(), "gemination-search-outside-"));
+    const outsideFile = join(outsideDir, "secret.txt");
+    writeFileSync(outsideFile, "needle outside\n");
+
+    const { client, close } = await connectTestClient();
+    try {
+      const dirContentRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: subDir, pattern: "needle", mode: "content" },
+      });
+      expect(dirContentRaw.isError).not.toBe(true);
+      const dirContentRes = parseToolJson(dirContentRaw);
+      expect(dirContentRes.count).toBe(2);
+      const relPaths = (dirContentRes.results as Array<{ relativePath: string }>).map((r) => r.relativePath).sort();
+      expect(relPaths).toEqual(["alpha.txt", "beta.txt"]);
+
+      const dirFilesRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: subDir, pattern: "alpha", mode: "files" },
+      });
+      expect(dirFilesRaw.isError).not.toBe(true);
+      const dirFilesRes = parseToolJson(dirFilesRaw);
+      expect(dirFilesRes.count).toBe(1);
+      expect(dirFilesRes.results).toEqual([
+        { path: realpathSync(join(subDir, "alpha.txt")), relativePath: "alpha.txt" },
+      ]);
+
+      const missingRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: join(workspaceDir, "does-not-exist.txt"), pattern: "needle", mode: "content" },
+      });
+      expect(missingRaw.isError).toBe(true);
+      const missingBody = parseToolJson(missingRaw);
+      expect(String(missingBody.error)).toMatch(/not exist|ENOENT/i);
+
+      const outsideRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: outsideFile, pattern: "needle", mode: "content" },
+      });
+      expect(outsideRaw.isError).toBe(true);
+      const outsideBody = parseToolJson(outsideRaw);
+      expect(String(outsideBody.error)).toMatch(/Access denied|outside allowed workspace roots/i);
+    } finally {
+      await close();
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
   test("filesystem read/write/edit/search/list tools work end-to-end", async () => {
     const { client, close } = await connectTestClient();
     try {
