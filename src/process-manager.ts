@@ -6,6 +6,34 @@ import type { ManagedProcessInfo } from "./types.ts";
 const MAX_CONCURRENT_PROCESSES = 16;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
 const DEFAULT_POLL_BYTES = 32 * 1024;
+const MIN_WAIT_TIMEOUT_MS = 500;
+const MAX_WAIT_TIMEOUT_MS = 115_000;
+const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
+const MAX_WAIT_PATTERN_LENGTH = 512;
+const EXIT_DRAIN_GRACE_MS = 100;
+
+export interface WaitProcessOptions {
+  timeoutMs?: number;
+  untilPattern?: string;
+  stdoutOffset?: number;
+  stderrOffset?: number;
+  maxBytes?: number;
+}
+
+export type WaitProcessReason = "exited" | "pattern_matched" | "timeout";
+
+export interface WaitProcessResult {
+  info: ManagedProcessInfo;
+  stdoutChunk: string;
+  stderrChunk: string;
+  nextStdoutOffset: number;
+  nextStderrOffset: number;
+  waitReason: WaitProcessReason;
+  matchedPattern?: string;
+}
+
+type ProcessEvent = "stdout" | "stderr" | "exit";
+type ProcessEventListener = (event: ProcessEvent) => void;
 
 interface StreamBuffer {
   chunks: Uint8Array[];
@@ -27,6 +55,11 @@ interface ManagedEntry {
   endedAt?: string;
   stdout: StreamBuffer;
   stderr: StreamBuffer;
+  listeners: Set<ProcessEventListener>;
+  stdoutDrained: Promise<void>;
+  stderrDrained: Promise<void>;
+  exitSettled: Promise<void>;
+  exitedAndDrained: boolean;
 }
 
 function createStreamBuffer(): StreamBuffer {
@@ -89,9 +122,127 @@ function readStreamSlice(
   };
 }
 
+function compileSafeWaitPattern(untilPattern: string): RegExp {
+  if (untilPattern.length === 0) {
+    throw new Error("Invalid untilPattern: pattern must not be empty");
+  }
+  if (untilPattern.length > MAX_WAIT_PATTERN_LENGTH) {
+    throw new Error(
+      `Invalid untilPattern: length ${untilPattern.length} exceeds maximum of ${MAX_WAIT_PATTERN_LENGTH} characters`,
+    );
+  }
+  const groupStack: Array<{ quantified: boolean }> = [];
+  let inClass = false;
+  let classStart = false;
+  let lastClosedGroup: { quantified: boolean } | null = null;
+  let i = 0;
+
+  while (i < untilPattern.length) {
+    const ch = untilPattern[i] ?? "";
+    if (ch === "\\") {
+      const next = untilPattern[i + 1] ?? "";
+      if (!inClass && next >= "1" && next <= "9") {
+        throw new Error(`Invalid untilPattern regex "${untilPattern}": backreferences are not allowed`);
+      }
+      lastClosedGroup = null;
+      i += 2;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]" && !classStart) {
+        inClass = false;
+      }
+      classStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      classStart = true;
+      lastClosedGroup = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ quantified: false });
+      lastClosedGroup = null;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      lastClosedGroup = groupStack.pop() ?? null;
+      if (lastClosedGroup?.quantified && groupStack.length > 0) {
+        const outer = groupStack[groupStack.length - 1];
+        if (outer) outer.quantified = true;
+      }
+      i += 1;
+      continue;
+    }
+    const isBraceQuantifier = ch === "{" && /^\{\d+,(?:\d+)?\}/.test(untilPattern.slice(i));
+    if (ch === "+" || ch === "*" || isBraceQuantifier) {
+      if (lastClosedGroup?.quantified) {
+        throw new Error(
+          `Invalid untilPattern regex "${untilPattern}": nested repetition quantifiers are not allowed`,
+        );
+      }
+      for (const frame of groupStack) {
+        frame.quantified = true;
+      }
+      lastClosedGroup = null;
+      if (isBraceQuantifier) {
+        const end = untilPattern.indexOf("}", i);
+        i = end >= i ? end + 1 : i + 1;
+      } else {
+        i += 1;
+      }
+      if (untilPattern[i] === "?") i += 1;
+      continue;
+    }
+    lastClosedGroup = null;
+    i += 1;
+  }
+
+  try {
+    return new RegExp(untilPattern);
+  } catch (err) {
+    throw new Error(
+      `Invalid untilPattern regex "${untilPattern}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function clampWaitTimeout(timeoutMs?: number): number {
+  if (timeoutMs === undefined || Number.isNaN(timeoutMs)) {
+    return DEFAULT_WAIT_TIMEOUT_MS;
+  }
+  if (!Number.isFinite(timeoutMs)) {
+    return timeoutMs > 0 ? MAX_WAIT_TIMEOUT_MS : MIN_WAIT_TIMEOUT_MS;
+  }
+  return Math.max(MIN_WAIT_TIMEOUT_MS, Math.min(MAX_WAIT_TIMEOUT_MS, Math.trunc(timeoutMs)));
+}
+
+function waitForStreamsDrain(
+  stdoutDrained: Promise<void>,
+  stderrDrained: Promise<void>,
+  graceMs = EXIT_DRAIN_GRACE_MS,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, graceMs);
+    void Promise.all([stdoutDrained, stderrDrained]).then(finish, finish);
+  });
+}
+
 async function drainReadable(
   stream: ReadableStream<Uint8Array> | number | undefined | null,
   target: StreamBuffer,
+  onChunk?: () => void,
 ): Promise<void> {
   if (!stream || typeof stream === "number") return;
   const reader = stream.getReader();
@@ -99,7 +250,10 @@ async function drainReadable(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (value) appendStreamChunk(target, value);
+      if (value && value.byteLength > 0) {
+        appendStreamChunk(target, value);
+        onChunk?.();
+      }
     }
   } catch {
     // Stream closed or terminated.
@@ -143,6 +297,16 @@ export class ProcessManager {
     };
   }
 
+  private notifyListeners(entry: ManagedEntry, event: ProcessEvent): void {
+    for (const listener of entry.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate individual waiter callback failures.
+      }
+    }
+  }
+
   start(command: string, cwd: string): ManagedProcessInfo {
     this.pruneFinishedIfFull();
     const id = `proc_${randomBytes(6).toString("hex")}`;
@@ -166,20 +330,131 @@ export class ProcessManager {
       startedAt: new Date().toISOString(),
       stdout: createStreamBuffer(),
       stderr: createStreamBuffer(),
+      listeners: new Set<ProcessEventListener>(),
+      stdoutDrained: Promise.resolve(),
+      stderrDrained: Promise.resolve(),
+      exitSettled: Promise.resolve(),
+      exitedAndDrained: false,
     };
     this.entries.set(id, entry);
 
-    void drainReadable(proc.stdout, entry.stdout);
-    void drainReadable(proc.stderr, entry.stderr);
-    void proc.exited.then((code) => {
+    entry.stdoutDrained = drainReadable(proc.stdout, entry.stdout, () => this.notifyListeners(entry, "stdout"));
+    entry.stderrDrained = drainReadable(proc.stderr, entry.stderr, () => this.notifyListeners(entry, "stderr"));
+    entry.exitSettled = proc.exited.then(async (code) => {
       if (entry.status === "running") {
         entry.status = "exited";
       }
       entry.exitCode = code;
       entry.endedAt = new Date().toISOString();
+      await waitForStreamsDrain(entry.stdoutDrained, entry.stderrDrained, EXIT_DRAIN_GRACE_MS);
+      entry.exitedAndDrained = true;
+      this.notifyListeners(entry, "exit");
     });
 
     return this.toInfo(entry);
+  }
+
+  async wait(id: string, options: WaitProcessOptions = {}): Promise<WaitProcessResult> {
+    const entry = this.entries.get(id);
+    if (!entry) {
+      throw new Error(`Unknown process id: ${id}`);
+    }
+
+    const timeoutMs = clampWaitTimeout(options.timeoutMs);
+    const stdoutOffset = options.stdoutOffset ?? 0;
+    const stderrOffset = options.stderrOffset ?? 0;
+    const maxBytes = options.maxBytes ?? DEFAULT_POLL_BYTES;
+
+    const untilPattern = options.untilPattern;
+    const pattern = untilPattern !== undefined ? compileSafeWaitPattern(untilPattern) : undefined;
+
+    const buildResult = (waitReason: WaitProcessReason): WaitProcessResult => {
+      const stdoutSlice = readStreamSlice(entry.stdout, stdoutOffset, maxBytes);
+      const stderrSlice = readStreamSlice(entry.stderr, stderrOffset, maxBytes);
+      const result: WaitProcessResult = {
+        info: this.toInfo(entry),
+        stdoutChunk: stdoutSlice.text,
+        stderrChunk: stderrSlice.text,
+        nextStdoutOffset: stdoutSlice.nextOffset,
+        nextStderrOffset: stderrSlice.nextOffset,
+        waitReason,
+      };
+      if (waitReason === "pattern_matched" && untilPattern !== undefined) {
+        result.matchedPattern = untilPattern;
+      }
+      return result;
+    };
+
+    let checkedStdoutTotal = -1;
+    let checkedStderrTotal = -1;
+    const matchesStream = (stream: "stdout" | "stderr"): boolean => {
+      if (!pattern) return false;
+      if (stream === "stdout") {
+        if (entry.stdout.totalBytes === checkedStdoutTotal) return false;
+        checkedStdoutTotal = entry.stdout.totalBytes;
+        return pattern.test(readStreamSlice(entry.stdout, stdoutOffset, MAX_STREAM_BUFFER_BYTES).text);
+      }
+      if (entry.stderr.totalBytes === checkedStderrTotal) return false;
+      checkedStderrTotal = entry.stderr.totalBytes;
+      return pattern.test(readStreamSlice(entry.stderr, stderrOffset, MAX_STREAM_BUFFER_BYTES).text);
+    };
+    const matchesAnyStream = (): boolean => matchesStream("stdout") || matchesStream("stderr");
+
+    if (entry.exitCode !== null && !entry.exitedAndDrained) {
+      await entry.exitSettled;
+    }
+
+    if (matchesAnyStream()) {
+      return buildResult("pattern_matched");
+    }
+
+    if (entry.exitedAndDrained) {
+      return buildResult("exited");
+    }
+
+    let listener: ProcessEventListener | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const waitReason = await new Promise<WaitProcessReason>((resolve) => {
+        let settled = false;
+        const finish = (reason: WaitProcessReason) => {
+          if (settled) return;
+          settled = true;
+          resolve(reason);
+        };
+
+        listener = (event: ProcessEvent) => {
+          if (event === "stdout" || event === "stderr") {
+            if (matchesStream(event)) {
+              finish("pattern_matched");
+            }
+          } else if (event === "exit") {
+            if (matchesAnyStream()) {
+              finish("pattern_matched");
+            } else {
+              finish("exited");
+            }
+          }
+        };
+
+        entry.listeners.add(listener);
+        timer = setTimeout(() => finish("timeout"), timeoutMs);
+      });
+
+      return buildResult(waitReason);
+    } finally {
+      if (listener) {
+        entry.listeners.delete(listener);
+      }
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  getListenerCount(id: string): number {
+    return this.entries.get(id)?.listeners.size ?? 0;
   }
 
   poll(

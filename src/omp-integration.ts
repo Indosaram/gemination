@@ -83,10 +83,11 @@ Gemination is a local MCP server that exposes this machine — file read/write/e
 | \`undo_file\` | revert \`write_file\`/\`edit_file\`/\`trash_file\`/\`move_file\` | restores pre-mutation snapshot/location or lists receipts |
 | \`trash_file\` | reversible regular-file delete | moves existing non-symlink file to managed undo trash with snapshot + receipt; works with \`--no-shell\` |
 | \`move_file\` | reversible move/rename | moves paths within writable workspace roots |
+| \`fetch_chat_images\` | extract Gemini Web images | saves verified images via Aside or loopback CDP |
 | \`search_files\` | content or name search | ripgrep-backed |
 | \`git_inspect\` | status, diff, log | read-only git (also allowed on \`readonlyRoots\`) |
 | \`run_command\` | one-shot commands | timeout and output caps apply |
-| \`start_process\` / \`poll_process\` / \`stop_process\` / \`list_processes\` | dev servers, watchers, long jobs | poll with backoff, never busy-loop |
+| \`start_process\` / \`wait_process\` / \`poll_process\` / \`stop_process\` / \`list_processes\` | dev servers, watchers, long jobs | prefer \`wait_process\` (event-driven); never sleep-poll |
 | \`accounts_status\` / \`accounts_wait_ready\` | Gemini account profiles & cooldowns | inspect account status/cooldowns or wait until ready |
 | \`work_context\` | persistent task progress state | \`get\` / \`record\` / \`list\` by \`work_key\` |
 

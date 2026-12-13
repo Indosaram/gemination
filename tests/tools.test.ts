@@ -323,6 +323,132 @@ describe("Gemination MCP tools", () => {
     }
   }, 30_000);
 
+  test.each([
+    ["default", false],
+    ["fallback", true],
+  ] as const)("search_files handles a single regular file path in content and files modes (%s)", async (_label, forceFallback) => {
+    const subDir = join(workspaceDir, "nested-parent");
+    mkdirSync(subDir, { recursive: true });
+    const targetFile = join(subDir, "sample.txt");
+    const siblingFile = join(subDir, "sibling.txt");
+    writeFileSync(targetFile, "first line\nneedle here\nlast line\n");
+    writeFileSync(siblingFile, "needle in sibling\n");
+    const realTargetFile = realpathSync(targetFile);
+
+    const which = Bun.which;
+    const spy = forceFallback
+      ? spyOn(Bun, "which").mockImplementation((command, options) => (command === "rg" ? null : which(command, options)))
+      : undefined;
+    const { client, close } = await connectTestClient();
+    try {
+      const contentRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "needle", mode: "content" },
+      });
+      expect(contentRaw.isError).not.toBe(true);
+      const contentRes = parseToolJson(contentRaw);
+      expect(contentRes.count).toBe(1);
+      expect(contentRes.results).toEqual([
+        expect.objectContaining({
+          path: realTargetFile,
+          relativePath: "sample.txt",
+          line: 2,
+          text: "needle here",
+        }),
+      ]);
+
+      const filesMatchRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "sample", mode: "files", glob: "*.txt" },
+      });
+      expect(filesMatchRaw.isError).not.toBe(true);
+      const filesMatchRes = parseToolJson(filesMatchRaw);
+      expect(filesMatchRes.count).toBe(1);
+      expect(filesMatchRes.results).toEqual([
+        { path: realTargetFile, relativePath: "sample.txt" },
+      ]);
+
+      const filesGlobMissRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "sample", mode: "files", glob: "*.ts" },
+      });
+      expect(filesGlobMissRaw.isError).not.toBe(true);
+      expect(parseToolJson(filesGlobMissRaw).count).toBe(0);
+
+      const filesParentMissRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "nested-parent", mode: "files" },
+      });
+      expect(filesParentMissRaw.isError).not.toBe(true);
+      expect(parseToolJson(filesParentMissRaw).count).toBe(0);
+
+      const filesMissRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "sibling", mode: "files" },
+      });
+      expect(filesMissRaw.isError).not.toBe(true);
+      const filesMissRes = parseToolJson(filesMissRaw);
+      expect(filesMissRes.count).toBe(0);
+      expect(filesMissRes.results).toEqual([]);
+    } finally {
+      spy?.mockRestore();
+      await close();
+    }
+  });
+
+  test("search_files searches a subdirectory and rejects nonexistent or outside-root paths", async () => {
+    const subDir = join(workspaceDir, "subdir");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, "alpha.txt"), "needle alpha\n");
+    writeFileSync(join(subDir, "beta.txt"), "needle beta\n");
+    const outsideDir = mkdtempSync(join(tmpdir(), "gemination-search-outside-"));
+    const outsideFile = join(outsideDir, "secret.txt");
+    writeFileSync(outsideFile, "needle outside\n");
+
+    const { client, close } = await connectTestClient();
+    try {
+      const dirContentRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: subDir, pattern: "needle", mode: "content" },
+      });
+      expect(dirContentRaw.isError).not.toBe(true);
+      const dirContentRes = parseToolJson(dirContentRaw);
+      expect(dirContentRes.count).toBe(2);
+      const relPaths = (dirContentRes.results as Array<{ relativePath: string }>).map((r) => r.relativePath).sort();
+      expect(relPaths).toEqual(["alpha.txt", "beta.txt"]);
+
+      const dirFilesRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: subDir, pattern: "alpha", mode: "files" },
+      });
+      expect(dirFilesRaw.isError).not.toBe(true);
+      const dirFilesRes = parseToolJson(dirFilesRaw);
+      expect(dirFilesRes.count).toBe(1);
+      expect(dirFilesRes.results).toEqual([
+        { path: realpathSync(join(subDir, "alpha.txt")), relativePath: "alpha.txt" },
+      ]);
+
+      const missingRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: join(workspaceDir, "does-not-exist.txt"), pattern: "needle", mode: "content" },
+      });
+      expect(missingRaw.isError).toBe(true);
+      const missingBody = parseToolJson(missingRaw);
+      expect(String(missingBody.error)).toMatch(/not exist|ENOENT/i);
+
+      const outsideRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: outsideFile, pattern: "needle", mode: "content" },
+      });
+      expect(outsideRaw.isError).toBe(true);
+      const outsideBody = parseToolJson(outsideRaw);
+      expect(String(outsideBody.error)).toMatch(/Access denied|outside allowed workspace roots/i);
+    } finally {
+      await close();
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
   test("filesystem read/write/edit/search/list tools work end-to-end", async () => {
     const { client, close } = await connectTestClient();
     try {
@@ -1083,6 +1209,119 @@ console.log("written");`;
         await client.callTool({ name: "git_inspect", arguments: { action: "log", limit: 5 } }),
       );
       expect(String(gitLog.stdout)).toContain("init");
+    } finally {
+      await close();
+    }
+  });
+
+  test("wait_process handles early exit, untilPattern match, and timeout", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      // 1. Happy path: early exit
+      const exitProc = parseToolJson(
+        await client.callTool({
+          name: "start_process",
+          arguments: { command: "bun -e 'console.log(\"done-early\")'" },
+        }),
+      );
+      const exitWaitRaw = await client.callTool({
+        name: "wait_process",
+        arguments: { id: String(exitProc.id), timeoutMs: 5_000 },
+      });
+      expect(exitWaitRaw.isError).not.toBe(true);
+      const exitWait = parseToolJson(exitWaitRaw);
+      expect(exitWait.waitReason).toBe("exited");
+      expect((exitWait.info as { status: string; exitCode: number }).status).toBe("exited");
+      expect((exitWait.info as { status: string; exitCode: number }).exitCode).toBe(0);
+      expect(String(exitWait.stdoutChunk)).toContain("done-early");
+
+      // 2. untilPattern match path
+      const patternProc = parseToolJson(
+        await client.callTool({
+          name: "start_process",
+          arguments: {
+            command: "bun -e 'setTimeout(() => console.log(\"SERVER_READY:3000\"), 80); setTimeout(() => {}, 10000);'",
+          },
+        }),
+      );
+      const patternId = String(patternProc.id);
+      try {
+        const patternWaitRaw = await client.callTool({
+          name: "wait_process",
+          arguments: { id: patternId, timeoutMs: 5_000, untilPattern: "SERVER_READY:\\d+" },
+        });
+        expect(patternWaitRaw.isError).not.toBe(true);
+        const patternWait = parseToolJson(patternWaitRaw);
+        expect(patternWait.waitReason).toBe("pattern_matched");
+        expect(patternWait.matchedPattern).toBe("SERVER_READY:\\d+");
+        expect(String(patternWait.stdoutChunk)).toContain("SERVER_READY:3000");
+      } finally {
+        await client.callTool({ name: "stop_process", arguments: { id: patternId, force: true } });
+      }
+
+      // 3. timeout path
+      const slowProc = parseToolJson(
+        await client.callTool({
+          name: "start_process",
+          arguments: { command: "bun -e 'setTimeout(() => {}, 10000)'" },
+        }),
+      );
+      const slowId = String(slowProc.id);
+      try {
+        const timeoutWaitRaw = await client.callTool({
+          name: "wait_process",
+          arguments: { id: slowId, timeoutMs: 500 },
+        });
+        expect(timeoutWaitRaw.isError).not.toBe(true);
+        const timeoutWait = parseToolJson(timeoutWaitRaw);
+        expect(timeoutWait.waitReason).toBe("timeout");
+        expect((timeoutWait.info as { status: string }).status).toBe("running");
+      } finally {
+        await client.callTool({ name: "stop_process", arguments: { id: slowId, force: true } });
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("run_command blocks standalone sleep >= 10s but allows short sleep and compound sleep commands", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      const started = Date.now();
+      const blockedRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "sleep 45" },
+      });
+      const elapsedMs = Date.now() - started;
+      expect(blockedRaw.isError).toBe(true);
+      expect(elapsedMs).toBeLessThan(50);
+      const blockedBody = parseToolJson(blockedRaw);
+      expect(String(blockedBody.error)).toContain("wait_process");
+
+      const blockedUnitRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "sleep 1m" },
+      });
+      expect(blockedUnitRaw.isError).toBe(true);
+      expect(String(parseToolJson(blockedUnitRaw).error)).toContain("wait_process");
+
+      const shortRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "sleep 2" },
+      });
+      expect(shortRaw.isError).not.toBe(true);
+      const shortBody = parseToolJson(shortRaw);
+      expect(shortBody.exitCode).toBe(0);
+
+      const compoundRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "echo a && sleep 1 && echo b" },
+      });
+      expect(compoundRaw.isError).not.toBe(true);
+      const compoundBody = parseToolJson(compoundRaw);
+      expect(compoundBody.exitCode).toBe(0);
+      expect(String(compoundBody.stdout)).toContain("a");
+      expect(String(compoundBody.stdout)).toContain("b");
     } finally {
       await close();
     }

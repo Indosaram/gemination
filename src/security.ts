@@ -347,6 +347,11 @@ export function resolveSafePath(
   return canonicalTarget;
 }
 
+// A command run by this server is its child: stopping the Gemination service kills the shell
+// before any follow-up `bootstrap`/`start` runs, leaving the service unloaded for good.
+const SELF_SERVICE_STOP_REASON =
+  "Stopping or unloading the Gemination service from inside Gemination kills this server before it can come back. Restart it in place instead: `launchctl kickstart -k gui/$(id -u)/com.gemination.agent` (macOS) or `systemctl --user restart gemination` (Linux).";
+
 const CATASTROPHIC_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern: /(^|[;&|\s])(?:[^\s;&|]*\/)?rm\s+[^\n]*(?:-[a-zA-Z]*[rR][a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*[rR]|-[a-zA-Z]*[rR][a-zA-Z]*\s+-[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*[rR]|--recursive\b[^\n]*--force\b|--force\b[^\n]*--recursive\b)[^\n]*(\s+\/+(\*|\s|$)|["']?~\/?["']?(\s|$)|["']?\$\{?HOME\}?\/?["']?(\s|$))/,
@@ -490,7 +495,7 @@ function collectRawSegments(
         }
         if (inner === "$" && input[i + 1] === "(") {
           i = collectRawSegments(input, i + 2, true, segments);
-          buf += " ";
+          buf += "$(...)";
           continue;
         }
         if (inner === "`") {
@@ -518,6 +523,12 @@ function collectRawSegments(
         buf += '"';
         i += 1;
       }
+      continue;
+    }
+
+    if (ch === "$" && input[i + 1] === "(") {
+      i = collectRawSegments(input, i + 2, true, segments);
+      buf += "$(...)";
       continue;
     }
 
@@ -673,13 +684,14 @@ function unquoteCommandWord(token: string): string {
   return out;
 }
 
-function findFirstExecutableToken(segment: string): string | null {
+function parseSegmentCommand(segment: string): { readonly executable: string; readonly args: readonly string[] } | null {
   const tokens = splitSegmentTokens(segment);
   let activeWrapper: string | null = null;
   let skipNextToken = false;
   let skipNextRedirTarget = false;
 
-  for (const rawToken of tokens) {
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const rawToken = tokens[idx] ?? "";
     if (skipNextRedirTarget) {
       skipNextRedirTarget = false;
       continue;
@@ -719,7 +731,7 @@ function findFirstExecutableToken(segment: string): string | null {
       } else if (
         activeWrapper === "sudo"
         && /^-[A-Za-z]+$/.test(token)
-        && SUDO_SHORT_VALUE_CHARS.has(token[token.length - 1]!)
+        && SUDO_SHORT_VALUE_CHARS.has(token[token.length - 1] ?? "")
       ) {
         skipNextToken = true;
       }
@@ -731,21 +743,122 @@ function findFirstExecutableToken(segment: string): string | null {
       activeWrapper = base;
       continue;
     }
-    return base;
+
+    const args: string[] = [];
+    let skipArgRedir = false;
+    for (let argIdx = idx + 1; argIdx < tokens.length; argIdx += 1) {
+      const rawArg = tokens[argIdx] ?? "";
+      if (skipArgRedir) {
+        skipArgRedir = false;
+        continue;
+      }
+      if (rawArg === "<" || rawArg === ">" || rawArg === ">>" || /^\d*[<>]+$/.test(rawArg)) {
+        skipArgRedir = true;
+        continue;
+      }
+      if (REDIR_PREFIX_RE.test(rawArg)) {
+        continue;
+      }
+      const unquoted = unquoteCommandWord(rawArg);
+      if (unquoted) {
+        args.push(unquoted);
+      }
+    }
+    return { executable: base, args };
   }
   return null;
 }
 
-function hasDangerousPowerCommand(command: string): boolean {
+const LAUNCHCTL_STOP_SUBCOMMANDS = new Set(["bootout", "unload", "remove", "stop"]);
+const SYSTEMCTL_IMMEDIATE_STOP_SUBCOMMANDS = new Set(["stop", "kill"]);
+const SYSTEMCTL_NOW_STOP_SUBCOMMANDS = new Set(["disable", "mask"]);
+const SHELL_INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
+const GEMINATION_LABEL_RE = /(?:^|[/:\\])com\.gemination\.agent(?:\b|\.plist$|$)/i;
+const GEMINATION_UNIT_RE = /^(?:.*[/\\])?gemination(?:[-.@][a-zA-Z0-9._-]*)?(?:\.service)?$/i;
+const LAUNCHD_BARE_DOMAIN_RE = /^(?:gui|user)\/\d+\/?$/i;
+
+function extractShellInlineScript(executable: string, args: readonly string[]): string | null {
+  if (!SHELL_INTERPRETERS.has(executable)) return null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "--") break;
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) {
+      return args[i + 1] ?? null;
+    }
+    if (!arg.startsWith("-")) break;
+  }
+  return null;
+}
+
+function isSelfServiceStopInvocation(executable: string, args: readonly string[]): boolean {
+  if (executable === "launchctl") {
+    let launchArgs = args;
+    if (launchArgs[0]?.toLowerCase() === "asuser" && launchArgs.length >= 2) {
+      launchArgs = launchArgs.slice(2);
+      const nested = launchArgs[0]?.replace(/^.*[/\\]/, "").toLowerCase();
+      if (nested === "launchctl") {
+        launchArgs = launchArgs.slice(1);
+      }
+    }
+    const sub = (launchArgs[0] ?? "").toLowerCase();
+    if (!LAUNCHCTL_STOP_SUBCOMMANDS.has(sub)) return false;
+    const rest = launchArgs.slice(1);
+    if (rest.some((arg) => GEMINATION_LABEL_RE.test(arg))) {
+      return true;
+    }
+    const nonFlags = rest.filter((arg) => !arg.startsWith("-"));
+    if (sub === "bootout" && nonFlags.length === 1 && LAUNCHD_BARE_DOMAIN_RE.test(nonFlags[0] ?? "")) {
+      return true;
+    }
+    return false;
+  }
+
+  if (executable === "systemctl") {
+    const flags: string[] = [];
+    const positionals: string[] = [];
+    let afterDoubleDash = false;
+    for (const arg of args) {
+      if (!afterDoubleDash && arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith("-")) {
+        flags.push(arg);
+      } else {
+        positionals.push(arg);
+      }
+    }
+    const sub = (positionals[0] ?? "").toLowerCase();
+    const isStopLike =
+      SYSTEMCTL_IMMEDIATE_STOP_SUBCOMMANDS.has(sub) ||
+      (SYSTEMCTL_NOW_STOP_SUBCOMMANDS.has(sub) && flags.includes("--now"));
+    if (!isStopLike) return false;
+    return positionals.slice(1).some((unit) => GEMINATION_UNIT_RE.test(unit));
+  }
+
+  return false;
+}
+
+function classifyCommandSafety(command: string, depth = 0): "power" | "self_service_stop" | null {
+  if (depth > 4) return null;
   const segments: string[] = [];
   collectRawSegments(command, 0, false, segments);
   for (const segment of segments) {
-    const cmd = findFirstExecutableToken(segment);
-    if (cmd && POWER_COMMANDS.has(cmd)) {
-      return true;
+    const parsed = parseSegmentCommand(segment);
+    if (!parsed) continue;
+    if (POWER_COMMANDS.has(parsed.executable)) {
+      return "power";
+    }
+    if (isSelfServiceStopInvocation(parsed.executable, parsed.args)) {
+      return "self_service_stop";
+    }
+    const inlineScript = extractShellInlineScript(parsed.executable, parsed.args);
+    if (inlineScript) {
+      const nestedHit = classifyCommandSafety(inlineScript, depth + 1);
+      if (nestedHit) return nestedHit;
     }
   }
-  return false;
+  return null;
 }
 
 export function checkCommandSafety(command: string): void {
@@ -762,8 +875,12 @@ export function checkCommandSafety(command: string): void {
       throw new SecurityError(`Blocked dangerous command: ${rule.reason}`);
     }
   }
-  if (hasDangerousPowerCommand(trimmed) || hasDangerousPowerCommand(flattened)) {
+  const hit = classifyCommandSafety(trimmed) ?? classifyCommandSafety(flattened);
+  if (hit === "power") {
     throw new SecurityError("Blocked dangerous command: System power/reboot commands are blocked");
+  }
+  if (hit === "self_service_stop") {
+    throw new SecurityError(`Blocked dangerous command: ${SELF_SERVICE_STOP_REASON}`);
   }
 }
 

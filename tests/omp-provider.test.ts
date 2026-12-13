@@ -22,7 +22,7 @@ const configDirName = "test-omp-config";
 // A Windows CI child hit the old 4s cutoff before its publication hook ran.
 // Keep process failures distinct from expected registrar exits, and budget the
 // longest test as one nested registrar plus two subsequent direct registrations.
-const childTimeoutMs = process.platform === "win32" ? 10_000 : 4_000;
+const childTimeoutMs = process.platform === "win32" ? 20_000 : 4_000;
 const competingTimeoutMs = 2 * childTimeoutMs + 2_000;
 const registrationTestTimeoutMs = competingTimeoutMs + 2 * childTimeoutMs + 2_000;
 let registrarSequence = 0;

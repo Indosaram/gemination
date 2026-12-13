@@ -24,6 +24,7 @@ import { captureFileSnapshot } from "./file-undo.ts";
 import { openApprovedGitRepository } from "./git-inspection.ts";
 import { registerUndoTool } from "./tools-undo.ts";
 import { registerLifecycleTools } from "./tools-lifecycle.ts";
+import { registerChatImagesTool } from "./tools-chat-images.ts";
 import { createCodeModeToolCollector, registerCodeModeTools } from "./code-mode.ts";
 import {
   killProcessGracefully,
@@ -361,6 +362,42 @@ function fallbackSearch(
     contentRegex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
   }
 
+  function scanFile(full: string, rel: string): void {
+    if (results.length >= maxResults || timedOut) return;
+    if (isProtected(full)) return;
+    const relPosix = rel.replaceAll("\\", "/");
+    if (globRegex && !globRegex.test(relPosix)) return;
+
+    if (mode === "files") {
+      if (contentRegex.test(rel)) {
+        results.push({ path: full, relativePath: rel });
+      }
+      return;
+    }
+
+    try {
+      const st = statSync(full);
+      if (st.size > 1024 * 1024) return;
+      const raw = readFileSync(full);
+      if (raw.includes(0)) return;
+      const lines = raw.toString("utf8").split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const line = lines[idx] ?? "";
+        if (contentRegex.test(line)) {
+          results.push({
+            path: full,
+            relativePath: rel,
+            line: idx + 1,
+            text: line.slice(0, 300),
+          });
+          if (results.length >= maxResults) return;
+        }
+      }
+    } catch {
+      // Skip unreadable files.
+    }
+  }
+
   function walk(dir: string): void {
     if (results.length >= maxResults || timedOut) return;
     if (isProtected(dir)) return;
@@ -380,45 +417,26 @@ function fallbackSearch(
       const full = join(dir, entry.name);
       if (isProtected(full)) continue;
       const rel = relative(rootDir, full) || entry.name;
-      const relPosix = rel.replaceAll("\\", "/");
       if (entry.isDirectory()) {
         walk(full);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (globRegex && !globRegex.test(relPosix)) continue;
-
-      if (mode === "files") {
-        if (contentRegex.test(rel)) {
-          results.push({ path: full, relativePath: rel });
-        }
-        continue;
-      }
-
-      try {
-        const st = statSync(full);
-        if (st.size > 1024 * 1024) continue;
-        const raw = readFileSync(full);
-        if (raw.includes(0)) continue;
-        const lines = raw.toString("utf8").split(/\r?\n/);
-        for (let idx = 0; idx < lines.length; idx += 1) {
-          if (contentRegex.test(lines[idx]!)) {
-            results.push({
-              path: full,
-              relativePath: rel,
-              line: idx + 1,
-              text: lines[idx]!.slice(0, 300),
-            });
-            if (results.length >= maxResults) return;
-          }
-        }
-      } catch {
-        // Skip unreadable files.
-      }
+      scanFile(full, rel);
     }
   }
 
-  walk(rootDir);
+  let rootStat;
+  try {
+    rootStat = statSync(rootDir);
+  } catch {
+    return { results, timedOut };
+  }
+  if (rootStat.isFile()) {
+    scanFile(rootDir, basename(rootDir));
+  } else {
+    walk(rootDir);
+  }
   return { results, timedOut };
 }
 
@@ -438,7 +456,7 @@ export function createGeminationMcpServer(
     {
       instructions: codeMode
         ? "Use search_tools to inspect local tools. Use execute_code only for trusted local code with the permissions of this user."
-        : "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process/poll_process for long-running tasks.",
+        : "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process + wait_process for long-running tasks (never sleep polling).",
     },
   );
   const collector = codeMode ? createCodeModeToolCollector() : null;
@@ -806,6 +824,23 @@ export function createGeminationMcpServer(
           readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
+        let targetStat;
+        try {
+          targetStat = statSync(searchRoot);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return errorResult(`Path does not exist: ${searchRoot}`);
+          }
+          throw err;
+        }
+        if (!targetStat.isFile() && !targetStat.isDirectory()) {
+          return errorResult(`Not a file or directory: ${searchRoot}`);
+        }
+        const isSingleFile = targetStat.isFile();
+        if (isSingleFile && glob && !globToRegex(glob).test(basename(searchRoot))) {
+          return jsonResult({ root: searchRoot, mode, count: 0, results: [] });
+        }
+        const searchCwd = isSingleFile ? dirname(searchRoot) : searchRoot;
         const isProtected = protectedPathCheck(ctx.configDir);
 
         const rgBin = Bun.which("rg");
@@ -828,7 +863,7 @@ export function createGeminationMcpServer(
                 searchRoot,
               ];
 
-          const res = await runArgv(argv, searchRoot, 15_000, ctx.config.maxOutputBytes * 4);
+          const res = await runArgv(argv, searchCwd, 15_000, ctx.config.maxOutputBytes * 4);
           // rg exits 2 when some files were unreadable (EDEADLK on evicted iCloud files, EACCES) and is
           // killed on timeout; the matches it reported are still valid, so these never fall back to the
           // synchronous walk, which blocks every other MCP request until it finishes.
@@ -848,9 +883,13 @@ export function createGeminationMcpServer(
             const lines = res.stdout
               .split(/\r?\n/)
               .filter(Boolean)
-              .filter((line) => filterRegex.test(line) && !isProtected(line))
-              .slice(0, maxResults)
-              .map((full) => ({ path: full, relativePath: relative(searchRoot, full) || full }));
+              .filter((full) => !isProtected(full))
+              .map((full) => ({
+                path: full,
+                relativePath: isSingleFile ? basename(searchRoot) : (relative(searchCwd, full) || full),
+              }))
+              .filter((item) => filterRegex.test(item.relativePath))
+              .slice(0, maxResults);
             return jsonResult({ root: searchRoot, mode, count: lines.length, results: lines, ...partial });
           }
 
@@ -873,7 +912,7 @@ export function createGeminationMcpServer(
                 if (isProtected(fullPath)) continue;
                 matches.push({
                   path: fullPath,
-                  relativePath: relative(searchRoot, fullPath) || fullPath,
+                  relativePath: isSingleFile ? basename(searchRoot) : (relative(searchCwd, fullPath) || fullPath),
                   line: event.data.line_number,
                   text: (event.data.lines?.text ?? "").trimEnd().slice(0, 300),
                 });
@@ -919,6 +958,17 @@ export function createGeminationMcpServer(
           throw new SecurityError("Shell execution is disabled (--no-shell mode)");
         }
         checkCommandSafety(command);
+        const sleepMatch = command.match(/^\s*sleep\s+(\d+(?:\.\d+)?)([smhd])?\s*;?\s*$/i);
+        if (sleepMatch) {
+          const unitMultipliers: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400 };
+          const unit = (sleepMatch[2] ?? "s").toLowerCase();
+          const sleepSeconds = Number(sleepMatch[1]) * (unitMultipliers[unit] ?? 1);
+          if (sleepSeconds >= 10) {
+            return errorResult(
+              `Standalone sleep (${sleepMatch[1]}${sleepMatch[2] ?? "s"}) is blocked. Use wait_process on a managed background process (start_process + wait_process) instead of sleeping.`,
+            );
+          }
+        }
         const safeCwd = resolveSafePath(cwd ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           readonlyRoots: ctx.config.readonlyRoots,
           requireWrite: true,
@@ -935,7 +985,7 @@ export function createGeminationMcpServer(
           ...(result.timedOut
             ? {
                 recoveryHint:
-                  "Command timed out. Narrow the scope or switch to start_process + poll_process for long-running jobs.",
+                  "Command timed out. Narrow the scope or switch to start_process + wait_process for long-running jobs (never sleep polling).",
               }
             : {}),
         });
@@ -983,6 +1033,35 @@ export function createGeminationMcpServer(
     ({ id, stdoutOffset, stderrOffset, maxBytes }) =>
       runTool("poll_process", `poll ${id}`, () =>
         jsonResult(ctx.processManager.poll(id, stdoutOffset, stderrOffset, maxBytes)),
+      ),
+  );
+
+  server.registerTool(
+    "wait_process",
+    {
+      description:
+        "Wait for a managed background process to exit, emit a regex pattern, or reach a timeout, returning incremental stdout/stderr output.",
+      inputSchema: {
+        id: z.string().min(1),
+        timeoutMs: z.number().int().min(500).max(115_000).optional().default(30_000),
+        untilPattern: z.string().min(1).max(512).optional(),
+        stdoutOffset: z.number().int().min(0).optional().default(0),
+        stderrOffset: z.number().int().min(0).optional().default(0),
+        maxBytes: z.number().int().min(256).max(262_144).optional().default(32_768),
+      },
+      annotations: readOnlyAnn,
+    },
+    ({ id, timeoutMs, untilPattern, stdoutOffset, stderrOffset, maxBytes }) =>
+      runTool("wait_process", `wait ${id}`, async () =>
+        jsonResult(
+          await ctx.processManager.wait(id, {
+            timeoutMs,
+            ...(untilPattern !== undefined ? { untilPattern } : {}),
+            stdoutOffset,
+            stderrOffset,
+            maxBytes,
+          }),
+        ),
       ),
   );
 
@@ -1156,6 +1235,7 @@ export function createGeminationMcpServer(
   };
   registerUndoTool(lifecycleDeps);
   registerLifecycleTools(lifecycleDeps);
+  registerChatImagesTool(lifecycleDeps);
 
   if (collector) {
     registerCodeModeTools({
