@@ -91,8 +91,36 @@ export function generateOwnerPin(): string {
   return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
 }
 
+// Keys of the Korean 2-set layout, so a code typed while the Hangul input source is active still matches.
+const HANGUL_JAMO_KEYS: Record<string, string> = {
+  ㄱ: "r", ㄲ: "R", ㄳ: "rt", ㄴ: "s", ㄵ: "sw", ㄶ: "sg", ㄷ: "e", ㄸ: "E", ㄹ: "f", ㄺ: "fr", ㄻ: "fa",
+  ㄼ: "fq", ㄽ: "ft", ㄾ: "fx", ㄿ: "fv", ㅀ: "fg", ㅁ: "a", ㅂ: "q", ㅃ: "Q", ㅄ: "qt", ㅅ: "t", ㅆ: "T",
+  ㅇ: "d", ㅈ: "w", ㅉ: "W", ㅊ: "c", ㅋ: "z", ㅌ: "x", ㅍ: "v", ㅎ: "g", ㅏ: "k", ㅐ: "o", ㅑ: "i", ㅒ: "O",
+  ㅓ: "j", ㅔ: "p", ㅕ: "u", ㅖ: "P", ㅗ: "h", ㅘ: "hk", ㅙ: "ho", ㅚ: "hl", ㅛ: "y", ㅜ: "n", ㅝ: "nj", ㅞ: "np",
+  ㅟ: "nl", ㅠ: "b", ㅡ: "m", ㅢ: "ml", ㅣ: "l",
+};
+const HANGUL_INITIALS = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+const HANGUL_MEDIALS = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
+const HANGUL_FINALS = ["", ..."ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"];
+
+function hangulToKeys(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0)! - 0xac00;
+    if (code >= 0 && code < 11172) {
+      const jamo = HANGUL_INITIALS[Math.floor(code / 588)]! + HANGUL_MEDIALS[Math.floor((code % 588) / 28)]! + HANGUL_FINALS[code % 28]!;
+      for (const j of jamo) out += HANGUL_JAMO_KEYS[j] ?? j;
+    } else {
+      out += HANGUL_JAMO_KEYS[ch] ?? ch;
+    }
+  }
+  return out;
+}
+
+// Canonical XXXX-XXXX-XXXX: tolerates spaces, missing or odd dashes, full-width and Hangul-layout input.
 function normalizePinInput(pin: string): string {
-  return pin.trim().toUpperCase();
+  const chars = hangulToKeys(pin).normalize("NFKC").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return chars.length === 12 ? `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8)}` : chars;
 }
 
 function pinCredentials(pin: string): Pick<PersistedOAuthState, "pinSalt" | "pinHash"> {
@@ -899,7 +927,7 @@ export class OAuthServer {
       border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px;
     }
     label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
-    input[type="password"] {
+    input#pin {
       width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 8px;
       border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 15px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em;
@@ -936,7 +964,7 @@ export class OAuthServer {
     <form method="post" action="/oauth/authorize">
       ${hiddenFields}
       <label for="pin">Local Owner Approval Code (from terminal or Gemination Studio)</label>
-      <input id="pin" name="pin" type="password" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX" autofocus>
+      <input id="pin" name="pin" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" autofocus>
       <div class="actions">
         <button class="approve" type="submit" name="decision" value="approve">Approve Connection</button>
         <button class="deny" type="submit" name="decision" value="deny">Deny</button>

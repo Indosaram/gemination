@@ -476,6 +476,40 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     expect(lockedRes.status).toBe(429);
   });
 
+  test("accepts the approval code typed with the Korean layout, full-width, lowercase or without dashes", async () => {
+    const redirectUri = "https://vertexaisearch.cloud.google.com/oauth-redirect";
+    const staticId = oauth.getStaticClientId()!;
+    const approve = (pin: string) =>
+      oauth.handleAuthorizePost(
+        new Request(`${BASE_URL}/oauth/authorize`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ response_type: "code", client_id: staticId, redirect_uri: redirectUri, pin, decision: "approve" }).toString(),
+        }),
+        BASE_URL,
+      );
+
+    // TEST_PIN is 2345-ABCD-EFGH. With the Hangul input source on, the same keys give
+    // composed syllables or bare jamo; Shift+E gives the double consonant.
+    for (const typed of [
+      "2345-뮻ㅇ-ㄷㄹ호",
+      "2345-ㅁㅠㅊㅇ-ㄸㄹㅎㅗ",
+      "２３４５－ＡＢＣＤ－ＥＦＧＨ",
+      " 2345-abcd-efgh ",
+      "2345 ABCD EFGH",
+      "2345abcdefgh",
+    ]) {
+      expect({ typed, status: (await approve(typed)).status }).toEqual({ typed, status: 302 });
+    }
+    expect((await approve("2345-뮻ㅇ-ㄷㄹ효")).status).toBe(401);
+    expect((await approve("2345-ABCD-EFGJ")).status).toBe(401);
+
+    const getUrl = new URL(`${BASE_URL}/oauth/authorize`);
+    getUrl.search = new URLSearchParams({ response_type: "code", client_id: staticId, redirect_uri: redirectUri }).toString();
+    const html = await oauth.handleAuthorizeGet(getUrl, BASE_URL).text();
+    expect(html).toMatch(/<input id="pin" name="pin" type="text"/);
+  });
+
   test("static confidential client authenticates with both Basic and POST body", async () => {
     const creds = oauth.rotateStaticClient();
     const redirectUri = "https://vertexaisearch.cloud.google.com/oauth-redirect";
