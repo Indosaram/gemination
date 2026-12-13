@@ -78,12 +78,16 @@ func TestChatRequiresBearerAndReturnsText(t *testing.T) {
 }
 
 // Gemini Web shows these sentences in place of an answer when it fails a turn.
+// Signed-in accounts whose turns failed answered a one-word prompt with the
+// last two.
 var geminiErrorSentences = []string{
 	"I encountered an error doing what you asked. Could you try again?",
 	"Sorry, something went wrong. Please try your request again.",
+	"I seem to be encountering an error. Can I try something else for you?",
+	"I'm having a hard time fulfilling your request. Can I help you with something else instead?",
 }
 
-func TestGeminiErrorSentenceIsARetryableUpstreamError(t *testing.T) {
+func TestGeminiErrorSentenceIsAnUpstreamError(t *testing.T) {
 	for _, sentence := range geminiErrorSentences {
 		for _, input := range []string{validChat, strings.TrimSuffix(validChat, "}") + `,"stream":true}`} {
 			g := startTestGateway(t, driverPlan{Reply: sentence + "\n"})
@@ -95,14 +99,20 @@ func TestGeminiErrorSentenceIsARetryableUpstreamError(t *testing.T) {
 		}
 	}
 
-	tests := []struct {
+	// Only a reply that is wholly one sentence is an error: an answer that
+	// goes on after it or quotes it is an answer.
+	type answer struct {
 		name, reply, tools string
 		calls              int
-	}{
-		{"longer reply", geminiErrorSentences[1] + " Here is the answer anyway.", "", 0},
-		{"quoted sentence", "Gemini sometimes says \"" + geminiErrorSentences[0] + "\"", "", 0},
-		{"sentence with a tool call", geminiErrorSentences[0] + "\n\n" + boundCall("lookup", `{"query":"rain"}`), lookupDefinition, 1},
 	}
+	var tests []answer
+	for _, sentence := range geminiErrorSentences {
+		tests = append(tests,
+			answer{"longer reply: " + sentence, sentence + " Here is the answer anyway.", "", 0},
+			answer{"answer on the next line: " + sentence, sentence + "\n\nOK", "", 0},
+			answer{"quoted sentence: " + sentence, "Gemini sometimes says \"" + sentence + "\"", "", 0})
+	}
+	tests = append(tests, answer{"sentence with a tool call", geminiErrorSentences[0] + "\n\n" + boundCall("lookup", `{"query":"rain"}`), lookupDefinition, 1})
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			g := startTestGateway(t, driverPlan{Reply: test.reply})
@@ -186,6 +196,41 @@ func TestAPromptTheDriverResentIsNotSentAgainAfterAGeminiErrorSentence(t *testin
 	response, body := g.chat(t, validChat)
 	assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
 	assertRetryHeaders(t, response, "", "false")
+}
+
+// Gemini also declines some requests with its "hard time" sentence, so the
+// client is never invited to send that request again; the other sentences
+// still are.
+func TestADeclineSentenceIsNotSentAgain(t *testing.T) {
+	// A first error turn below the limit is the one that may invite a resend.
+	t.Setenv(errorReplyLimitEnv, "2")
+	t.Setenv(errorReplyRetryDelayEnv, "0s")
+	t.Setenv(errorReplyCooldownEnv, "15m")
+	t.Setenv(minSendIntervalEnv, "0s")
+	for _, test := range []struct{ sentence, shouldRetry string }{
+		{geminiErrorSentences[2], ""},
+		{geminiErrorSentences[3], "false"},
+	} {
+		g := startTestGateway(t, driverPlan{Reply: test.sentence})
+		response, body := g.chat(t, validChat)
+		assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+		assertRetryHeaders(t, response, "", test.shouldRetry)
+	}
+
+	// The decline still counts as an error turn: a second one in a row starts
+	// the cooldown.
+	g := launchTestGateway(t, driverPlan{Reply: geminiErrorSentences[3]}, newTestClock().now)
+	for range 2 {
+		response, body := g.chat(t, validChat)
+		assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+		assertRetryHeaders(t, response, "", "false")
+	}
+	response, body := g.chat(t, validChat)
+	assertAPIError(t, response, body, http.StatusTooManyRequests, "gemini_error_cooldown")
+	assertRetryHeaders(t, response, "900", "false")
+	if runs := g.runs(t); runs != 2 {
+		t.Fatalf("3 requests ran the driver %d times, want 2", runs)
+	}
 }
 
 func TestGeminiErrorRepliesAreSpacedOutAndCapped(t *testing.T) {

@@ -143,6 +143,39 @@ func TestAccountParallelHTTP(t *testing.T) {
 	}
 }
 
+// The pair driver answers in reverse order. Both observed failures count,
+// even when the same account has two tabs waiting on Gemini at once.
+func TestParallelGeminiErrorRepliesShareAccountCooldown(t *testing.T) {
+	d := parallelFixtureDriver(t, "pair")
+	t.Setenv(accountConcurrencyEnv, "2")
+	t.Setenv(errorReplyLimitEnv, "2")
+	t.Setenv(errorReplyCooldownEnv, "15m")
+	t.Setenv(minSendIntervalEnv, "0s")
+	settings, err := gatewaySettingsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := newGateway(testAPIKey, d, settings, newTestClock().now)
+	h := g.handler()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- parallelHTTP(ctx, h, "", geminiErrorSentences[2]) }()
+	awaitParallelState(t, ctx, func() bool {
+		g.stateMu.Lock()
+		defer g.stateMu.Unlock()
+		return !g.lastSendStart.IsZero()
+	})
+	decline := parallelHTTP(ctx, h, "", geminiErrorSentences[3])
+	for _, w := range []*httptest.ResponseRecorder{decline, <-first} {
+		assertAPIError(t, w.Result(), w.Body.Bytes(), http.StatusBadGateway, "gemini_error_reply")
+	}
+	assertRetryHeaders(t, decline.Result(), "", "false")
+	blocked := parallelHTTP(ctx, h, "", "new turn")
+	assertAPIError(t, blocked.Result(), blocked.Body.Bytes(), http.StatusTooManyRequests, "gemini_error_cooldown")
+	assertRetryHeaders(t, blocked.Result(), "900", "false")
+}
+
 func TestAccountParallelCanceledWaiter(t *testing.T) {
 	d := parallelFixtureDriver(t, "pair")
 	settings, err := gatewaySettingsFromEnv()
