@@ -439,7 +439,7 @@ export function createGeminationMcpServer(
     {
       instructions: codeMode
         ? "Use search_tools to inspect local tools. Use execute_code only for trusted local code with the permissions of this user."
-        : "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process/poll_process for long-running tasks.",
+        : "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process + wait_process for long-running tasks (never sleep polling).",
     },
   );
   const collector = codeMode ? createCodeModeToolCollector() : null;
@@ -920,6 +920,12 @@ export function createGeminationMcpServer(
           throw new SecurityError("Shell execution is disabled (--no-shell mode)");
         }
         checkCommandSafety(command);
+        const sleepMatch = command.match(/^\s*sleep\s+(\d+(?:\.\d+)?)\s*(?:;?\s*)?$/i);
+        if (sleepMatch && Number(sleepMatch[1]) >= 10) {
+          return errorResult(
+            `Standalone sleep (${sleepMatch[1]}s) is blocked. Use wait_process on a managed background process (start_process + wait_process) or end the turn for subagent wakeup instead of sleeping.`,
+          );
+        }
         const safeCwd = resolveSafePath(cwd ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           readonlyRoots: ctx.config.readonlyRoots,
           requireWrite: true,
@@ -936,7 +942,7 @@ export function createGeminationMcpServer(
           ...(result.timedOut
             ? {
                 recoveryHint:
-                  "Command timed out. Narrow the scope or switch to start_process + poll_process for long-running jobs.",
+                  "Command timed out. Narrow the scope or switch to start_process + wait_process for long-running jobs (never sleep polling).",
               }
             : {}),
         });
@@ -984,6 +990,35 @@ export function createGeminationMcpServer(
     ({ id, stdoutOffset, stderrOffset, maxBytes }) =>
       runTool("poll_process", `poll ${id}`, () =>
         jsonResult(ctx.processManager.poll(id, stdoutOffset, stderrOffset, maxBytes)),
+      ),
+  );
+
+  server.registerTool(
+    "wait_process",
+    {
+      description:
+        "Wait for a managed background process to exit, emit a regex pattern, or reach a timeout, returning incremental stdout/stderr output.",
+      inputSchema: {
+        id: z.string().min(1),
+        timeoutMs: z.number().int().min(500).max(115_000).optional().default(30_000),
+        untilPattern: z.string().min(1).max(512).optional(),
+        stdoutOffset: z.number().int().min(0).optional().default(0),
+        stderrOffset: z.number().int().min(0).optional().default(0),
+        maxBytes: z.number().int().min(256).max(262_144).optional().default(32_768),
+      },
+      annotations: readOnlyAnn,
+    },
+    ({ id, timeoutMs, untilPattern, stdoutOffset, stderrOffset, maxBytes }) =>
+      runTool("wait_process", `wait ${id}`, async () =>
+        jsonResult(
+          await ctx.processManager.wait(id, {
+            timeoutMs,
+            ...(untilPattern !== undefined ? { untilPattern } : {}),
+            stdoutOffset,
+            stderrOffset,
+            maxBytes,
+          }),
+        ),
       ),
   );
 

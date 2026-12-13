@@ -356,6 +356,7 @@ describe("MCP stdio transport end-to-end", () => {
         "run_command",
         "start_process",
         "poll_process",
+        "wait_process",
         "stop_process",
         "list_processes",
         "git_inspect",

@@ -86,7 +86,7 @@ Gemination is a local MCP server that exposes this machine — file read/write/e
 | \`search_files\` | content or name search | ripgrep-backed |
 | \`git_inspect\` | status, diff, log | read-only git (also allowed on \`readonlyRoots\`) |
 | \`run_command\` | one-shot commands | timeout and output caps apply |
-| \`start_process\` / \`poll_process\` / \`stop_process\` / \`list_processes\` | dev servers, watchers, long jobs | poll with backoff, never busy-loop |
+| \`start_process\` / \`wait_process\` / \`poll_process\` / \`stop_process\` / \`list_processes\` | dev servers, watchers, long jobs | prefer \`wait_process\` (event-driven); never sleep-poll |
 | \`accounts_status\` / \`accounts_wait_ready\` | Gemini account profiles & cooldowns | inspect account status/cooldowns or wait until ready |
 | \`work_context\` | persistent task progress state | \`get\` / \`record\` / \`list\` by \`work_key\` |
 
