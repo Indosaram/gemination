@@ -40,13 +40,16 @@ async function connectTestClient(overrides: Partial<GeminationConfig> = {}, clie
     roots: [realpathSync(workspaceDir)],
     ...overrides,
   };
-  const mcpServer = createGeminationMcpServer({
-    config: cfg,
-    configDir: clientConfigDir,
-    defaultCwd: cfg.roots[0]!,
-    audit: new AuditLogger(clientConfigDir),
-    processManager,
-  });
+  const mcpServer = createGeminationMcpServer(
+    {
+      config: cfg,
+      configDir: clientConfigDir,
+      defaultCwd: cfg.roots[0]!,
+      audit: new AuditLogger(clientConfigDir),
+      processManager,
+    },
+    { exposeDirectTools: true },
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0.0" });
   await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);

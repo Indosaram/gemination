@@ -299,7 +299,14 @@ describe("MCP stdio transport end-to-end", () => {
     try {
       await client.connect(transport);
       const listed = await client.listTools();
-      const names = listed.tools.map((tool) => tool.name);
+      expect(listed.tools.map((tool) => tool.name).sort()).toEqual(["execute_code", "search_tools"]);
+
+      const catalog = await client.callTool({ name: "search_tools", arguments: {} });
+      expect(catalog.isError).not.toBe(true);
+      const catalogJson = JSON.parse(
+        ((catalog.content as Array<{ text?: string }>)[0]?.text ?? "{}"),
+      ) as { tools: Array<{ name: string }> };
+      const names = catalogJson.tools.map((tool) => tool.name);
       for (const required of [
         "local_info",
         "read_file",
@@ -325,17 +332,28 @@ describe("MCP stdio transport end-to-end", () => {
       // The original local tools keep their contracts; rotation adds tools, it does not replace any.
       expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(15);
 
-      const info = await client.callTool({ name: "local_info", arguments: {} });
-      expect(info.isError).not.toBe(true);
-
-      const readRes = await client.callTool({ name: "read_file", arguments: { path: "sample.txt" } });
-      const text = (readRes.content as Array<{ text?: string }>)[0]?.text ?? "";
+      const infoAndRead = await client.callTool({
+        name: "execute_code",
+        arguments: {
+          language: "ts",
+          code: `
+            const info = await gemination.local_info();
+            const sample = await gemination.read_file({ path: "sample.txt" });
+            return { info, sample };
+          `,
+        },
+      });
+      expect(infoAndRead.isError).not.toBe(true);
+      const text = (infoAndRead.content as Array<{ text?: string }>)[0]?.text ?? "";
       expect(text).not.toContain("ghp_1234567890");
       expect(text).toContain("hidden]");
 
       const escaped = await client.callTool({
-        name: "write_file",
-        arguments: { path: join(outside, "pwn.txt"), content: "x" },
+        name: "execute_code",
+        arguments: {
+          language: "ts",
+          code: `return await gemination.write_file({ path: ${JSON.stringify(join(outside, "pwn.txt"))}, content: "x" });`,
+        },
       });
       expect(escaped.isError).toBe(true);
     } finally {
@@ -363,11 +381,15 @@ describe("MCP stdio transport end-to-end", () => {
       try {
         await client.connect(transport);
         const result = CallToolResultSchema.parse(await client.callTool({
-          name: "work_context", arguments: { work_key: workKey, ...args },
+          name: "execute_code",
+          arguments: {
+            language: "ts",
+            code: `return await gemination.work_context(${JSON.stringify({ work_key: workKey, ...args })});`,
+          },
         }));
         const content = result.content[0];
         if (result.isError || content?.type !== "text") throw new Error(JSON.stringify(result));
-        return JSON.parse(content.text);
+        return (JSON.parse(content.text) as { value: unknown }).value;
       } finally {
         await client.close();
         await transport.close();

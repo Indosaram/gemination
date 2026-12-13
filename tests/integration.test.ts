@@ -193,25 +193,36 @@ describe("Full HTTP OAuth + Streamable HTTP MCP integration", () => {
     });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listJson.result.tools.map((t) => t.name)).toContain("run_command");
+    expect(listJson.result.tools.map((t) => t.name).sort()).toEqual(["execute_code", "search_tools"]);
 
-    const writeCall = await mcpPost(mcpUrl, tokens.access_token, {
+    const searchCall = await mcpPost(mcpUrl, tokens.access_token, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "write_file", arguments: { path: "e2e.txt", content: "hello-gemini" } },
+      params: { name: "search_tools", arguments: {} },
     });
-    expect(writeCall.status).toBe(200);
+    expect(searchCall.status).toBe(200);
+    const searchJson = (await searchCall.json()) as { result: { content: Array<{ text: string }> } };
+    expect(searchJson.result.content[0]?.text).toContain("run_command");
 
-    const readCall = await mcpPost(mcpUrl, tokens.access_token, {
+    const execCall = await mcpPost(mcpUrl, tokens.access_token, {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
-      params: { name: "read_file", arguments: { path: "e2e.txt" } },
+      params: {
+        name: "execute_code",
+        arguments: {
+          language: "ts",
+          code: `
+            await gemination.write_file({ path: "e2e.txt", content: "hello-gemini" });
+            return await gemination.read_file({ path: "e2e.txt" });
+          `,
+        },
+      },
     });
-    expect(readCall.status).toBe(200);
-    const readJson = (await readCall.json()) as { result: { content: Array<{ text: string }> } };
-    expect(readJson.result.content[0]?.text).toContain("hello-gemini");
+    expect(execCall.status).toBe(200);
+    const execJson = (await execCall.json()) as { result: { content: Array<{ text: string }> } };
+    expect(execJson.result.content[0]?.text).toContain("hello-gemini");
 
     // 7. Refresh token & revoke
     const refreshRes = await fetch(asMeta.token_endpoint, {

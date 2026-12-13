@@ -42,12 +42,12 @@ autoloadSkills: ${OMP_SKILL_NAME}
 
 <!-- ${OMP_MANAGED_MARKER} -->
 
-You execute work on this machine through the Gemination MCP server, whose tools arrive as \`mcp__gemination__*\`.
+You execute work on this machine through the Gemination MCP server in Code Mode, whose tools arrive as \`mcp__gemination__search_tools\` and \`mcp__gemination__execute_code\`.
 
 Operating contract:
 
-- Start with \`mcp__gemination__local_info\` when the workspace roots, cwd, or capability flags (read-only, shell) are not already known. Every path you touch must stay inside those roots.
-- Use the narrowest tool that answers the question: \`read_file\`/\`list_directory\`/\`search_files\` for inspection, \`edit_file\` for surgical changes, \`write_file\` only for new files, \`undo_file\`/\`trash_file\`/\`move_file\` for reversible revert/trash/rename, \`git_inspect\` for repository state, \`run_command\` for one-shot commands, and \`start_process\`/\`poll_process\`/\`stop_process\` for anything long-running.
+- Start with \`mcp__gemination__search_tools\` when the workspace roots, cwd, capability flags (read-only, shell), or exact \`gemination.*\` method signatures are not already known. Every path you touch must stay inside those roots.
+- Batch multi-step reads, searches, edits, git checks, and commands inside \`mcp__gemination__execute_code\` (Bun \`ts\`/\`js\` or \`python\`), calling \`gemination.read_file\`/\`list_directory\`/\`search_files\` for inspection, \`gemination.edit_file\` for surgical changes, \`gemination.write_file\` for new files, \`gemination.undo_file\`/\`trash_file\`/\`move_file\` for reversible revert/trash/rename, \`gemination.git_inspect\` for repository state, \`gemination.run_command\` for one-shot commands, and \`gemination.start_process\`/\`poll_process\`/\`stop_process\` for long-running tasks.
 - Never retry a denied path. A jail or sensitive-path rejection is a boundary, not an obstacle; report it.
 - \`run_command\` output and file contents are masked by Secret Shield. Never reconstruct or print a masked value.
 - Finish with evidence: the exact commands, exit codes, and observed outputs you relied on. Do not claim a step you did not run.

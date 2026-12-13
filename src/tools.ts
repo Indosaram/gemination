@@ -24,6 +24,7 @@ import { captureFileSnapshot } from "./file-undo.ts";
 import { openApprovedGitRepository } from "./git-inspection.ts";
 import { registerUndoTool } from "./tools-undo.ts";
 import { registerLifecycleTools } from "./tools-lifecycle.ts";
+import { createCodeModeToolCollector, registerCodeModeTools } from "./code-mode.ts";
 import {
   killProcessGracefully,
   resolveShellCommand,
@@ -413,14 +414,21 @@ function fallbackSearch(
   return results;
 }
 
-export function createGeminationMcpServer(ctx: ToolContext): McpServer {
-  const server = new McpServer(
+export function createGeminationMcpServer(
+  ctx: ToolContext,
+  options?: { exposeDirectTools?: boolean },
+): McpServer {
+  const codeMode = !options?.exposeDirectTools;
+  const mcpServer = new McpServer(
     { name: "gemination", version: PKG_VERSION },
     {
-      instructions:
-        "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process/poll_process for long-running tasks.",
+      instructions: codeMode
+        ? "Gemination runs in MCP Code Mode. Call search_tools first to inspect typed Bun (TypeScript/JavaScript) and Python APIs, allowed roots, and capabilities; then call execute_code to batch multi-step local workspace workflows via gemination.<tool>(...) in a single round-trip."
+        : "Gemination connects Gemini Web to the user's local PC inside configured workspace roots. Inspect local_info first to see allowed roots and capabilities. Prefer read/search tools before editing, keep commands concise, and use start_process/poll_process for long-running tasks.",
     },
   );
+  const codeModeCollector = codeMode ? createCodeModeToolCollector() : null;
+  const server = (codeModeCollector ? codeModeCollector.registrar : mcpServer) as unknown as McpServer;
 
   async function runTool(
     toolName: string,
@@ -1111,5 +1119,16 @@ export function createGeminationMcpServer(ctx: ToolContext): McpServer {
   registerUndoTool(lifecycleDeps);
   registerLifecycleTools(lifecycleDeps);
 
-  return server;
+  if (codeModeCollector) {
+    registerCodeModeTools({
+      server: mcpServer,
+      registry: codeModeCollector.registry,
+      ctx,
+      runTool,
+      jsonResult,
+      errorResult,
+    });
+  }
+
+  return mcpServer;
 }

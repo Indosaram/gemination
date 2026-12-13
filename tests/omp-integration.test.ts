@@ -45,7 +45,8 @@ describe("OMP integration (src/omp-integration.ts)", () => {
     const agent = readFileSync(result.agentPath, "utf8");
     expect(agent).toContain("name: gemination");
     expect(agent).toContain("autoloadSkills: gemination");
-    expect(agent).toContain("mcp__gemination__local_info");
+    expect(agent).toContain("mcp__gemination__search_tools");
+    expect(agent).toContain("mcp__gemination__execute_code");
     expect(agent).toContain("tools: read, grep, glob");
     const skill = readFileSync(result.skillPath, "utf8");
     expect(skill).toContain("mcp__gemination__*");
