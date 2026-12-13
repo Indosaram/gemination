@@ -328,6 +328,8 @@ Windows에서는 Windows가 실제로 여는 폴더를 기준으로 확인합니
 
 기본 설치라면 실행 파일을 자동으로 찾습니다. 외장 디스크나 사용자 지정 경로에 설치했다면 `GEMINATION_CHROME_BIN`에 macOS 앱 본체 `ego lite.app/Contents/MacOS/ego lite` 또는 Windows의 `Citro Labs\ego lite\Application\ego.exe` 전체 경로를 넣으세요. `ego-browser`는 앱 본체가 아니라 별도 명령이므로 지정하지 마세요. Linux용 ego lite 앱은 없습니다. [릴리스 노트에서 실제 앱 검증 범위](docs/release-notes-chromium.md)를 확인할 수 있습니다.
 
+**ABKit:** omp·Tern이 `~/.o2/lib/abkit`에 설치하는 WebKit 호스트 [ABKit](https://github.com/stencil-hq/abkit)(프로토콜 revision 2 이상, `curl -fsSL https://stencil.so/abkit.sh | sh`)를 `GEMINATION_BROWSER=abkit`으로 씁니다. `provider serve`·`provider login` 전용이며, Studio와 계정 창은 Chromium 계열만 엽니다. `--browser-bin`(`GEMINATION_ABKIT_BIN`)은 `ABHost` 경로, `--browser-profile-dir`(`GEMINATION_ABKIT_DATA_DIR`)은 데이터 폴더(기본: 설정 폴더의 `abkit-data`), `GEMINATION_ABKIT_PROFILE`은 그 안의 프로필 이름(기본 `gemination`)입니다. 데이터 폴더는 전용 프로필과 같은 권한 확인을 거칩니다. 프록시·헤드리스·Chromium 프로필 설정은 받지 않습니다. macOS에서 `provider login --browser abkit`은 ABKit의 ABView 창에 Google 로그인 화면을 이메일이 채워진 채로 띄웁니다. 패스키는 쓸 수 없으니 비밀번호나 휴대폰 확인으로 로그인하고 창을 닫으세요. 풀에서는 계정마다 같은 데이터 폴더 안의 다른 프로필을 씁니다([풀 가이드](docs/provider-pool.md)).
+
 ### Aside에서 로그인한 Gemini Web 계정 사용
 
 Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.

@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { openAbkitLogin } from "./abkit-login.ts";
+import { abkitBinding, abkitDataDirectory, findAbkitHost, type AbkitBinding } from "./abkit-settings.ts";
 import { asideBinding, browserEnvironment, selectEnvironment } from "./aside-environment.ts";
 import { browserKind, type BrowserOptions, type ChromiumBinding, chromiumBinding, chromiumOptions, dedicatedDirectory, unsafeProfileLocation } from "./chromium-settings.ts";
 import { openBoundBrowserLogin, openGeminiLoginWindow } from "./browser-launcher.ts";
@@ -25,7 +27,7 @@ const gatewaySettingsEnv = [
   "GEMINATION_CONTINUATION_TTL", "GEMINATION_STREAM_KEEPALIVE",
 ] as const;
 
-type BrowserBinding = ChromiumBinding | {
+type BrowserBinding = ChromiumBinding | AbkitBinding | {
   readonly GEMINATION_ASIDE_BIN: string;
   readonly GEMINATION_ASIDE_PROFILE: string;
   readonly GEMINATION_GOOGLE_ACCOUNT: string;
@@ -55,7 +57,33 @@ function apiRoot(value: string): string {
   return url.origin + (prefix || "/v1");
 }
 
+// ABKit takes its host as --browser-bin and its data dir as
+// --browser-profile-dir; the profile in it is GEMINATION_ABKIT_PROFILE.
+function readAbkitBinding(dir: string, options: BrowserOptions): AbkitBinding {
+  if (hasProxySettings(options) || options.browserHeadless !== undefined || process.env.GEMINATION_BROWSER_HEADLESS !== undefined ||
+      process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined || process.env.GEMINATION_ASIDE_PROFILE !== undefined) {
+    throw new ProviderError("ABKit takes --browser-bin, --browser-profile-dir (its data dir) and GEMINATION_ABKIT_PROFILE; proxy, headless, Aside and Chromium profile settings do not apply.");
+  }
+  const executable = findAbkitHost(options.browserBin ?? process.env.GEMINATION_ABKIT_BIN);
+  if (!executable) throw new ProviderError("Install ABKit (https://stencil.so/abkit.sh) or name its ABHost with --browser-bin / GEMINATION_ABKIT_BIN.");
+  const dataDir = options.browserProfileDir ?? process.env.GEMINATION_ABKIT_DATA_DIR ?? join(dir, "abkit-data");
+  const binding = abkitBinding.safeParse({
+    GEMINATION_BROWSER: "abkit", GEMINATION_ABKIT_BIN: resolve(executable), GEMINATION_ABKIT_DATA_DIR: dataDir,
+    GEMINATION_ABKIT_PROFILE: process.env.GEMINATION_ABKIT_PROFILE ?? "gemination",
+    GEMINATION_GOOGLE_ACCOUNT: process.env.GEMINATION_GOOGLE_ACCOUNT, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID,
+    ...(unsafeProfileLocation() ? { GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: "1" } : {}),
+  });
+  if (!binding.success) {
+    throw new ProviderError("Invalid ABKit binding. Set GEMINATION_GOOGLE_ACCOUNT to the account email, an absolute data dir, and a GEMINATION_ABKIT_PROFILE of letters, digits, _ and -.");
+  }
+  return binding.data;
+}
+
 function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBinding | undefined {
+  if ((options.browser ?? process.env.GEMINATION_BROWSER) === "abkit") {
+    const binding = readAbkitBinding(dir, options);
+    return { ...binding, GEMINATION_ABKIT_DATA_DIR: abkitDataDirectory(binding.GEMINATION_ABKIT_DATA_DIR) };
+  }
   const kind = browserKind(options);
   const profile = process.env.GEMINATION_ASIDE_PROFILE;
   const account = process.env.GEMINATION_GOOGLE_ACCOUNT;
@@ -106,7 +134,8 @@ function checkPoolOptions(options: ProviderOptions): void {
   if (options.browser !== undefined || options.browserBin !== undefined || options.browserProfileDir !== undefined ||
       options.browserHeadless !== undefined || hasProxySettings(options) ||
       ["GEMINATION_BROWSER", "GEMINATION_CHROME_BIN", "GEMINATION_BROWSER_PROFILE_DIR", "GEMINATION_BROWSER_HEADLESS",
-        "GEMINATION_GOOGLE_ACCOUNT", "GEMINATION_ASIDE_PROFILE", "GEMINATION_ASIDE_BIN", "GEMINATION_ASIDE_MODE_ID"].some(name => process.env[name] !== undefined)) {
+        "GEMINATION_GOOGLE_ACCOUNT", "GEMINATION_ASIDE_PROFILE", "GEMINATION_ASIDE_BIN", "GEMINATION_ASIDE_MODE_ID",
+        "GEMINATION_ABKIT_BIN", "GEMINATION_ABKIT_DATA_DIR", "GEMINATION_ABKIT_PROFILE"].some(name => process.env[name] !== undefined)) {
     throw new ProviderError("A provider pool owns its account, browser and proxy bindings. Remove single-account flags and GEMINATION_BROWSER/ASIDE/GOOGLE_ACCOUNT settings.");
   }
 }
@@ -120,7 +149,8 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
   if (!browserGatewayIsExecutable(binary)) {
     throw new ProviderError("Browser gateway is missing or not executable. Run 'bun run provider build-browser' with the same config directory.");
   }
-  const driver = join(import.meta.dir, "GEMINATION_BROWSER" in binding ? "chromium-driver.ts" : "aside-driver.ts");
+  const driver = join(import.meta.dir, !("GEMINATION_BROWSER" in binding) ? "aside-driver.ts"
+    : binding.GEMINATION_BROWSER === "abkit" ? "abkit-driver.ts" : "chromium-driver.ts");
   if (!statSync(driver, { throwIfNoEntry: false })?.isFile()) {
     throw new ProviderError("Browser driver missing. Use a complete Gemination checkout.");
   }
@@ -302,9 +332,19 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
         if (!options.account) throw new ProviderError("Select a provider pool login with --account <id>.");
         const prepared = prepareProviderPool(await readProviderPool(pool), dir, { accountId: options.account });
         const member = prepared.members[0]!;
+        if (member.abkit) {
+          await openAbkitLogin(member.abkit, member.binding.GEMINATION_GOOGLE_ACCOUNT!);
+          break;
+        }
         if (!member.launch) throw new ProviderError("Pool login supports Chromium accounts. Sign into the configured Aside profile using Aside before serving.");
         console.log(`Opening pool account ${member.id}. Sign into its designated Google account, then close the dedicated browser window.`);
         await openBoundBrowserLogin(member.launch);
+        break;
+      }
+      if ((options.browser ?? process.env.GEMINATION_BROWSER) === "abkit") {
+        const binding = readAbkitBinding(dir, options);
+        await openAbkitLogin({ executable: binding.GEMINATION_ABKIT_BIN, dataDir: binding.GEMINATION_ABKIT_DATA_DIR, profile: binding.GEMINATION_ABKIT_PROFILE },
+          binding.GEMINATION_GOOGLE_ACCOUNT);
         break;
       }
       if (!browserKind(options)) throw new ProviderError("Choose --browser / GEMINATION_BROWSER for a dedicated gateway login.");

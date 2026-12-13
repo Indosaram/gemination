@@ -338,7 +338,8 @@ Options:
   --no-prompt                   Skip interactive selection menu
   --public-url <url>            Use an existing HTTPS URL (e.g. Cloudflare Named Tunnel)
   --profile <name>              Use an isolated named profile under ~/.config/gemination/profiles/<name>
-  --browser <kind>              Provider / profiles open: chrome, edge, brave, chromium or ego-lite (macOS/Windows)
+  --browser <kind>              Provider / profiles open: chrome, edge, brave, chromium or ego-lite (macOS/Windows);
+                                provider only: abkit (ABKit's ABHost; --browser-profile-dir names its data dir)
   --browser-bin <executable>    Installed Chromium-family browser (GEMINATION_CHROME_BIN)
   --browser-profile-dir <dir>   Dedicated user-data directory; never your personal profile
   --headless | --headed         Provider serve only; manual login always opens a window

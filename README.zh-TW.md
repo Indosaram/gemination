@@ -318,6 +318,8 @@ CLI 優先於環境變數。具名的 Gemination 設定檔可用 `bun run src/cl
 
 預設安裝會自動尋找執行檔。若安裝在外接磁碟或自訂路徑，請在 `GEMINATION_CHROME_BIN` 放入 macOS 應用程式本體 `ego lite.app/Contents/MacOS/ego lite` 或 Windows `Citro Labs\ego lite\Application\ego.exe` 的完整路徑。`ego-browser` 是獨立指令而非應用程式本體，請勿指定。Linux 沒有 ego lite 應用程式。[實際應用程式驗證範圍請見發行說明](docs/release-notes-chromium.md)。
 
+**ABKit** 透過 `GEMINATION_BROWSER=abkit` 為 `provider serve` 和 `provider login` 啟用 [ABKit](https://github.com/stencil-hq/abkit)（通訊協定版本 2 以上）。預設使用 `~/.o2/lib/abkit/ABHost`。`GEMINATION_ABKIT_BIN` 指定執行檔，`GEMINATION_ABKIT_DATA_DIR` 指定專用資料目錄，`GEMINATION_ABKIT_PROFILE` 指定其中的設定檔名稱。macOS 使用者可透過 `provider login --browser abkit` 開啟 ABView 登入，完成後請關閉視窗。[帳號集區](docs/provider-pool.md)中每個帳號必須使用獨立的設定檔。同一帳號的並行請求共用一個 ABHost，各自使用獨立分頁。
+
 ### 使用在 Aside 登入的 Gemini Web 帳號
 
 在 Aside 登入 Gemini Web 後，於 `aside host profiles --host local` 確認要使用的設定檔 ID。需要 Go 1.23 以上。若 Aside 或 Go 不在 `PATH` 中，請在 `GEMINATION_ASIDE_BIN` 或 `GEMINATION_GO_BINARY` 指定執行檔的絕對路徑。

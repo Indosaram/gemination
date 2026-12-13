@@ -109,6 +109,9 @@ export function egoUserDataDir(platform: string = process.platform): string | un
 export function browserKind(options: BrowserOptions) {
   const value = options.browser ?? process.env.GEMINATION_BROWSER;
   if (value === undefined) return undefined;
+  if (value === "abkit") {
+    throw new ProviderError("ABKit serves only 'provider serve' and 'provider login'. Studio and account windows open a Chromium-family browser: unset GEMINATION_BROWSER for them or choose " + family.options.join(", ") + ".");
+  }
   const parsed = family.safeParse(value);
   if (!parsed.success) throw new ProviderError(`--browser / GEMINATION_BROWSER: choose ${family.options.join(", ")}.`);
   if (parsed.data === "ego-lite" && process.platform !== "darwin" && process.platform !== "win32") {
@@ -459,7 +462,15 @@ function keepPrivate(dir: string, access: ProfileAccess): void {
   }
 }
 
-export function dedicatedDirectory(path: string, executable: string, access: { readonly legacyLoginDir?: string; readonly requireOwned?: boolean; readonly checkOnly?: boolean } = {}): string {
+type DirectoryAccess = { readonly legacyLoginDir?: string; readonly requireOwned?: boolean; readonly checkOnly?: boolean };
+
+export function dedicatedDirectory(path: string, executable: string, access: DirectoryAccess = {}): string {
+  return claimDedicatedDirectory(path, () => canonicalizePath(executable), access);
+}
+
+// The marker's second line names what may open the directory: a browser
+// executable's canonical path, or an engine whose versions share one format.
+export function claimDedicatedDirectory(path: string, owner: () => string, access: DirectoryAccess = {}): string {
   if (!isAbsolute(path) || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new ProviderError("A dedicated, non-linked browser profile directory is required.");
   if (unsafeProfileLocation() && process.platform === "darwin") console.warn(unsafeLocationWarning);
   // macOS app-data protection can refuse to open another browser's folder
@@ -522,7 +533,7 @@ export function dedicatedDirectory(path: string, executable: string, access: { r
   }
   const existing = lstatSync(dir, { throwIfNoEntry: false });
   if (existing && !existing.isDirectory()) throw new ProviderError(attachRefusal);
-  const proof = `${dir}\n${canonicalizePath(executable)}\n`;
+  const proof = `${dir}\n${owner()}\n`;
   const file = join(dir, profileMarker);
   const claimed = existing && lstatSync(file, { throwIfNoEntry: false });
   if (claimed) {

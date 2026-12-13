@@ -71,6 +71,9 @@ test("keeps model gateway credentials and account settings out of workspace proc
     GEMINATION_BROWSER_HEADLESS: "1",
     GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test",
     GEMINATION_ASIDE_MODE_ID: "1111111111111111",
+    GEMINATION_ABKIT_BIN: join(outsideDir, "ABHost"),
+    GEMINATION_ABKIT_DATA_DIR: join(workspaceDir, "private-abkit"),
+    GEMINATION_ABKIT_PROFILE: "fixture",
   } as const;
   const entries = Object.entries(settings);
   const previous = entries.map(([name]) => process.env[name]);
@@ -82,6 +85,7 @@ test("keeps model gateway credentials and account settings out of workspace proc
       expect(process.env[name]).toBe(value);
     }
     expect(() => resolveSafePath(settings.GEMINATION_BROWSER_PROFILE_DIR, [workspaceDir], workspaceDir, { configDir, allowMissingLeaf: true })).toThrow();
+    expect(() => resolveSafePath(join(settings.GEMINATION_ABKIT_DATA_DIR, "fixture", "cookies.db"), [workspaceDir], workspaceDir, { configDir, allowMissingLeaf: true })).toThrow();
     // Windows names the variable Path; look it up the way the platform does.
     const path = (env: Record<string, string | undefined>) =>
       env[Object.keys(env).find(name => name.toUpperCase() === "PATH")!];

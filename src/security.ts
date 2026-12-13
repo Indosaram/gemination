@@ -53,6 +53,9 @@ export function buildSanitizedChildEnv(): NodeJS.ProcessEnv {
       case "GEMINATION_BROWSER_HEADLESS":
       case "GEMINATION_GOOGLE_ACCOUNT":
       case "GEMINATION_ASIDE_MODE_ID":
+      case "GEMINATION_ABKIT_BIN":
+      case "GEMINATION_ABKIT_DATA_DIR":
+      case "GEMINATION_ABKIT_PROFILE":
         delete env[name];
     }
   }
@@ -127,8 +130,9 @@ export function getSensitiveDeniedPaths(
     getAccountsBaseDir(configDir),
     ...chromiumUserDataRoots(targetPlatform),
   ];
-  const dedicatedProfile = process.env.GEMINATION_BROWSER_PROFILE_DIR;
-  if (dedicatedProfile && isAbsolute(dedicatedProfile)) candidates.push(dedicatedProfile);
+  for (const dedicated of [process.env.GEMINATION_BROWSER_PROFILE_DIR, process.env.GEMINATION_ABKIT_DATA_DIR]) {
+    if (dedicated && isAbsolute(dedicated)) candidates.push(dedicated);
+  }
   const egoRoot = egoUserDataDir(targetPlatform);
   if (egoRoot) candidates.push(egoRoot);
 
