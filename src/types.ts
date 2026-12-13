@@ -110,6 +110,24 @@ export interface ToolContext {
       nextStdoutOffset: number;
       nextStderrOffset: number;
     };
+    wait(
+      id: string,
+      options?: {
+        timeoutMs?: number;
+        untilPattern?: string;
+        stdoutOffset?: number;
+        stderrOffset?: number;
+        maxBytes?: number;
+      },
+    ): Promise<{
+      info: ManagedProcessInfo;
+      stdoutChunk: string;
+      stderrChunk: string;
+      nextStdoutOffset: number;
+      nextStderrOffset: number;
+      waitReason: "exited" | "pattern_matched" | "timeout";
+      matchedPattern?: string;
+    }>;
     stop(id: string, force?: boolean): ManagedProcessInfo;
     list(): ManagedProcessInfo[];
   };
