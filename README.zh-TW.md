@@ -108,7 +108,11 @@ bun run gui
 
 ---
 
+新產生的核准碼支援韓文兩套式鍵盤、全形字元及省略連字號。既有核准碼與自訂 PIN 沿用原本的輸入規則。若 Studio 顯示缺少帳號輪替元件，請安裝 Rust 與 Cargo，再執行 `bun run core:build`。
+
 ## Tailscale Funnel 首次一次性設定（不需自有網域 · 美國／英文帳號或 Developer Mode 適用）
+
+可用 `TAILSCALE_BIN` 指定 CLI 執行檔，以 `TS_SOCKET` 指定自訂的 tailscaled 通訊端路徑。狀態查詢與 Funnel 會使用同一個通訊端。
 
 若已安裝並登入 Tailscale，即可在不需自有網域的情況下取得免費的固定 HTTPS 位址（`https://<裝置>.<tailnet>.ts.net`）。
 
@@ -348,6 +352,10 @@ bun run provider serve
 Aside 閘道會在所有模型的 `/v1/models` 中帶上 `max_model_len` 與 `max_output_tokens`，OMP 擴充會將這些值用作脈絡與輸出預算。預設分別為 163,840（160 Ki）與 16,384（16 Ki）個權杖。若提示超過 `GEMINATION_MAX_PROMPT_BYTES`（預設 UTF-8 512 KiB），`GEMINATION_CONTEXT_COMPACTION`（預設 `auto`）會在保留系統指示·初始目標·最近的工具／回應回合的前提下，將中間歷程壓縮為結構化記憶（可用 `off` 關閉）。Google 公開的 Gemini Apps 脈絡上限為：未訂閱 AI 方案 32k、AI Plus 128k、AI Pro·Ultra 100 萬權杖。Gemini Web 回傳的輸出長度可能與設定的輸出預算不同。[Gemini Apps 上限](https://support.google.com/gemini/answer/16275805)
 
 在執行 `bun run provider serve` 前，可用 `GEMINATION_CONTEXT_WINDOW` 與 `GEMINATION_MAX_OUTPUT_TOKENS` 調整兩項預算。留空則使用預設值。設定值為 1 到 9,007,199,254,740,991 的整數，輸出預算若超過脈絡預算會縮減為其大小。值不正確時，啟動時會顯示該變數名稱與錯誤。HTTP 請求內文上限為 8 MiB，送往瀏覽器的提示上限為 `GEMINATION_MAX_PROMPT_BYTES`（預設 UTF-8 512 KiB），含格式與工具說明。續寫對話收據（continuation store）會持久化至 `$XDG_STATE_HOME/gemination/continuations`，閘道重新啟動後仍可接續增量傳送。
+
+使用 `GEMINATION_BROWSER_TIMEOUT_MS` 設定每次請求的瀏覽器時限。可填入 30000 到 1800000 的整數，單位為毫秒，預設為 120000。Chromium 預留 5 秒關閉程序，Aside 的驅動程式最多執行 115 秒。更新後請執行 `bun run provider build-browser` 並重新啟動閘道。
+
+工具請求不會自動重送。其他請求若已顯示送出的問題、串流回答、思考文字或回應區域的進度指示，驅動程式會繼續等候。若要避免伺服器已接收但畫面尚無進度時重送，請使用 `Idempotency-Key`。
 
 **未使用 key 的重送：** 新對話會在該帳號的對話首頁（`https://gemini.google.com/u/<編號>/app`）開啟一個新分頁。由於 Gemini 有時收到提示卻不開始作答，若送出後已過 40 秒且已超過最小傳送間隔，同時分頁位址沒有對話 ID、沒有回應元素，且距離期限仍有 45 秒以上，則可作為新對話重送一次。開啟新分頁前與關閉第一個分頁前都會再次確認第一個對話。若已產生對話 ID 或回應元素，則從第一個對話讀取答案。若共用冷卻已開始且第一個對話仍停滯，則關閉該對話並以既有期限回傳 429。由於已送出，不會還原所選模式。若重送前剩餘時間不足 30 秒，則以 504 `browser_timeout` 結束。單次驅動程式執行最多向 Gemini 送出 2 次。帳號確認、答案等待、答案讀取只使用所開啟分頁的位址與 DOM。驅動程式結束時會將「送出提示前所開啟的分頁數」以 `navigations=<n>` 寫入 stderr。為還原選擇而開啟的清理分頁不計入。閘道會捨棄驅動程式 stderr，因此直接執行驅動程式時可確認。
 

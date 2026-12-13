@@ -97,7 +97,7 @@ func (p *gatewayPool) complete(w http.ResponseWriter, r *http.Request, pin strin
 		writeAPIError(w, problem)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout+driverGracePeriod)
+	ctx, cancel := context.WithTimeout(r.Context(), p.control.browserTimeout+driverGracePeriod)
 	defer cancel()
 	r = r.WithContext(ctx)
 

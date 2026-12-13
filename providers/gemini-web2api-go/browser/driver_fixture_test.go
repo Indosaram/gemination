@@ -49,6 +49,7 @@ func runDriverFixture() int {
 		Prompt              string               `json:"prompt"`
 		TurnNonce           string               `json:"turnNonce"`
 		AllowResend         *bool                `json:"allowResend"`
+		BrowserTimeoutMS    int64                `json:"browserTimeoutMs"`
 		CooldownPath        string               `json:"cooldownPath"`
 		WebModel            *webModeChoice       `json:"webModel"`
 		ListModels          bool                 `json:"listModels"`
@@ -88,6 +89,9 @@ func runDriverFixture() int {
 	}
 	var plan driverPlan
 	if json.Unmarshal(data, &plan) != nil {
+		return 1
+	}
+	if plan.WantTimeoutMS != 0 && input.BrowserTimeoutMS != plan.WantTimeoutMS {
 		return 1
 	}
 	if plan.UntilParentCloses {

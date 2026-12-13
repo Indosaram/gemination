@@ -247,7 +247,7 @@ function observeReplyAddress(chat, href, fromDocument) {
 
 async function chatStarted(chat, deadline) {
   const state = await inspectChat("progress", deadline, chat);
-  if (state.turns || chatIdFromPath(new URL(state.href))) return true;
+  if (state.turns || state.generating || chatIdFromPath(new URL(state.href))) return true;
   if (bindEditor && !state.sent) throw conversationMismatch("turn_not_sent");
   return false;
 }
@@ -1328,7 +1328,17 @@ function inspectTurn(root, spec) {
       if (order.slice(at + 1).some(node => node.matches("user-query"))) return mismatch("later_turn");
     }
   }
-  if (spec.action === "progress") return { ...identity, turns, sent: bound?.sent === true };
+  if (spec.action === "progress") {
+    // A new chat can start rendering before the response host or URL appears.
+    // Ignore app-wide spinners and the Stop button, which can appear on a lost send.
+    const generating = Array.from(document.querySelectorAll(
+      'user-query, message-content, model-thoughts, .thoughts-content, .thinking-content',
+    )).some(node => visible(node) && !node.closest('nav, aside, [role="navigation"], rich-textarea, [role="textbox"]') &&
+      words(node.textContent ?? "").length > 0) ||
+      Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>
+        visible(node) && node.closest(".conversation-container, response-container, .response-container, message-content, model-thoughts"));
+    return { ...identity, turns, sent: bound?.sent === true, generating };
+  }
   if (spec.action === "historyState") {
     const loading = document.readyState !== "complete" ||
       Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>

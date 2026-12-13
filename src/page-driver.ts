@@ -17,6 +17,7 @@ const requestSchema = z.object({
   turnNonce: z.string().regex(/^gm-[a-f0-9]{32}$/).optional(),
   allowResend: z.boolean(),
   minSendIntervalMs: z.number().int().nonnegative(),
+  browserTimeoutMs: z.number().int().min(30_000).max(1_800_000).optional(),
   cooldownPath: z.string().min(1),
   webModel: z.object({ ...webMode, thinking: z.string().min(1).optional() }).strict().optional(),
   listModels: z.boolean().optional(),
@@ -95,8 +96,11 @@ const submitCode = (step: string) => `{
   console.log(${JSON.stringify(submitPrefix)} + gemination.navigations + (failure ? " " + failure : ""));
 }`;
 
-// The whole browser session must finish within this time. Aside stops each REPL call at 120 s.
-const driverTimeout = 115_000;
+// Keep the previous default for older gateways. Aside stops each REPL call
+// at 120 s, whereas a dedicated Chromium session has no such limit.
+const defaultBrowserTimeout = 120_000;
+const asideLimit = 120_000;
+const shutdownMargin = 5_000;
 // A replacement's Send must follow the host's cooldown read within this time.
 // Host and page share the machine clock.
 const cooldownFreshness = 1_000;
@@ -187,6 +191,8 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
 
   const stop = new AbortController();
   let timedOut = false;
+  const budget = request.browserTimeoutMs ?? defaultBrowserTimeout;
+  const driverTimeout = (session.dedicatedProfile ? budget : Math.min(budget, asideLimit)) - shutdownMargin;
   const driverDeadline = Date.now() + driverTimeout;
   const deadline = setTimeout(() => {
     timedOut = true;

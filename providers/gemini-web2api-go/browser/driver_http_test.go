@@ -176,6 +176,7 @@ func TestVerifiedToolReplyDoesNotRequireAnotherReceipt(t *testing.T) {
 }
 
 func TestDriverErrorsAreBoundedAndRedactedBeforeStreaming(t *testing.T) {
+	t.Setenv(browserTimeoutEnv, "")
 	const privateReply = "private fixture browser reply"
 	tests := []struct {
 		name string

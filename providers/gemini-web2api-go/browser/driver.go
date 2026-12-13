@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	browserTimeout       = 2 * time.Minute
 	driverGracePeriod    = 10 * time.Second
 	maxConversationTurns = 128
 	maxDriverOutput      = 1 << 20
@@ -199,6 +198,7 @@ type driverInput struct {
 	TurnNonce           string               `json:"turnNonce,omitempty"`
 	AllowResend         bool                 `json:"allowResend"`
 	MinSendIntervalMS   int64                `json:"minSendIntervalMs"`
+	BrowserTimeoutMS    int64                `json:"browserTimeoutMs"`
 	CooldownPath        string               `json:"cooldownPath"`
 	WebModel            *webModeChoice       `json:"webModel,omitempty"`
 	ListModels          bool                 `json:"listModels,omitempty"`
@@ -281,7 +281,7 @@ func (d browserDriver) run(ctx context.Context, request driverInput, lease *os.F
 	data := output.buffer.Bytes()
 	if !utf8.Valid(data) || strictJSON(data, &reply) != nil || reply.Text == nil || strings.TrimSpace(*reply.Text) == "" ||
 		reply.Sends < 1 || reply.Sends > 2 || reply.LastSendAgeMS == nil || *reply.LastSendAgeMS < 0 ||
-		*reply.LastSendAgeMS > browserTimeout.Milliseconds() || (reply.Models != nil && len(reply.Models) == 0) {
+		*reply.LastSendAgeMS > request.BrowserTimeoutMS || (reply.Models != nil && len(reply.Models) == 0) {
 		return driverReply{}, errDriverReply
 	}
 	if c := reply.Conversation; c != nil {

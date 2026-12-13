@@ -90,6 +90,30 @@ describe("Tailscale status & URL helpers", () => {
     expect(findTailscaleBinary({ TAILSCALE_BIN: fakeBin })).toBe(fakeBin);
   });
 
+  test("TS_SOCKET is one global argument for sync and async status and funnel", async () => {
+    const binary = makeTempScript("tailscale-socket", `
+const [socket, command, ...args] = process.argv.slice(2);
+if (socket !== "--socket=/tmp/test socket.sock") process.exit(2);
+if (command === "status" && args.join() === "--json") {
+  console.log('{"BackendState":"Running","Self":{"DNSName":"mock.tail999.ts.net."}}');
+} else if (command === "funnel" && args.join() === "--https=443,http://127.0.0.1:3847") {
+  console.log("https://mock.tail999.ts.net/");
+  setInterval(() => {}, 1000);
+} else process.exit(3);
+`);
+    const prior = process.env.TS_SOCKET;
+    try {
+      process.env.TS_SOCKET = "/tmp/test socket.sock";
+      expect(inspectTailscaleStatus(443, binary).running).toBe(true);
+      const handle = await startTailscaleFunnel("http://127.0.0.1:3847", { binary, timeoutMs: 5_000 });
+      try { expect(handle.publicUrl).toBe("https://mock.tail999.ts.net"); }
+      finally { await handle.stop(); }
+    } finally {
+      if (prior === undefined) delete process.env.TS_SOCKET;
+      else process.env.TS_SOCKET = prior;
+    }
+  }, 15_000);
+
   test("startTailscaleFunnel resolves funnel URL and cleans up cleanly", async () => {
     const fakeTailscale = makeTempScript(
       "tailscale-ok",

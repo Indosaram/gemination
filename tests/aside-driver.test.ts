@@ -958,7 +958,8 @@ test.each([
 // "chat ID only" is an original that shows its chat ID and never answers.
 type LateProgress = "chat ID" | "chat ID only" | "response element";
 
-function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, accountChangesDuringProgressCheck = false, firstFillAt = 0, readyDelay = 0, replacementOnOpen, progressWhilePreparingComposer }: {
+function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, overrun = 0, chatId = false, response = false, pending, answers = [], resendOpenAt, progressOnOpen, progressOnDispatch, accountChangesDuringProgressCheck = false, firstFillAt = 0, readyDelay = 0, replacementOnOpen, progressWhilePreparingComposer }: {
+  pending?: "busy" | "text" | "query" | "late" | "hidden";
   allowResend?: boolean; minSendIntervalMs?: number; sendAt?: number; overrun?: number; chatId?: boolean; response?: boolean;
   answers?: (string | undefined)[]; resendOpenAt?: number;
   progressOnOpen?: LateProgress; progressOnDispatch?: LateProgress;
@@ -1060,6 +1061,14 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
       // shows while it prepares Send.
       const select = chat.select;
       chat.select = (selector, ownerDocument) => {
+        if (first && sent && pending && (pending !== "late" || replacementInspected)) {
+          if (pending === "busy" ? selector.includes("progressbar")
+            : selector.includes(pending === "query" ? "user-query" : "message-content") && selector.includes("model-thoughts") && !selector.includes("progressbar")) {
+            return [{ isConnected: true, ownerDocument, textContent: pending === "busy" ? "" : "Thinking…",
+              closest: (query: string) => pending === "hidden" || (pending === "busy" && query.includes(".conversation-container")) ? {} : null,
+              getClientRects: () => [{ width: 40, height: 20 }] }];
+          }
+        }
         if (!first && selector === "user-query" && turnScanDelay) {
           now += turnScanDelay;
           turnScanDelay = 0;
@@ -1798,7 +1807,28 @@ test("rejects a same-address account switch during the final first-chat progress
     .toEqual({ sends: ["tab-1"], closed: ["tab-1", "tab-2"] });
 });
 
+test("hidden generation markers do not suppress a lost-send retry", async () => {
+  const page = resendPage({ pending: "hidden", answers: [undefined, "answer from tab-2"] });
+  await runPage(page.state);
+  expect(page.frames).toEqual(["GEMINATION_RESEND/1"]);
+  await submitPage(page.state);
+  await page.state.gemination!.finish();
+  expect(page.presses).toEqual(["tab-1", "tab-2"]);
+});
+
+test("generation that starts during replacement setup cancels the second send", async () => {
+  const page = resendPage({ pending: "late" });
+  await runPage(page.state);
+  expect(page.frames).toEqual(["GEMINATION_RESEND/1"]);
+  await submitPage(page.state);
+  await expect(page.state.gemination!.finish()).rejects.toThrow("browser_timeout");
+  expect(page.presses).toEqual(["tab-1"]);
+});
+
 test.each([
+  { scenario: "a user query is visible before a response mounts", options: { pending: "query" as const }, timeouts: [40_000, 70_000] },
+  { scenario: "a reply is visibly busy before the response mounts", options: { pending: "busy" as const }, timeouts: [40_000, 70_000] },
+  { scenario: "thinking text has started streaming", options: { pending: "text" as const }, timeouts: [40_000, 70_000] },
   { scenario: "the chat has an ID", options: { chatId: true }, timeouts: [40_000, 70_000] },
   { scenario: "the chat shows a response", options: { response: true }, timeouts: [40_000, 70_000] },
   { scenario: "the request allows no resend", options: { allowResend: false }, timeouts: [110_000] },

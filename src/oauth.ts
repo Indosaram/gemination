@@ -91,8 +91,46 @@ export function generateOwnerPin(): string {
   return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
 }
 
+// Keys of the Korean 2-set layout, so a code typed while the Hangul input source is active still matches.
+const HANGUL_JAMO_KEYS: Record<string, string> = {
+  ㄱ: "r", ㄲ: "R", ㄳ: "rt", ㄴ: "s", ㄵ: "sw", ㄶ: "sg", ㄷ: "e", ㄸ: "E", ㄹ: "f", ㄺ: "fr", ㄻ: "fa",
+  ㄼ: "fq", ㄽ: "ft", ㄾ: "fx", ㄿ: "fv", ㅀ: "fg", ㅁ: "a", ㅂ: "q", ㅃ: "Q", ㅄ: "qt", ㅅ: "t", ㅆ: "T",
+  ㅇ: "d", ㅈ: "w", ㅉ: "W", ㅊ: "c", ㅋ: "z", ㅌ: "x", ㅍ: "v", ㅎ: "g", ㅏ: "k", ㅐ: "o", ㅑ: "i", ㅒ: "O",
+  ㅓ: "j", ㅔ: "p", ㅕ: "u", ㅖ: "P", ㅗ: "h", ㅘ: "hk", ㅙ: "ho", ㅚ: "hl", ㅛ: "y", ㅜ: "n", ㅝ: "nj", ㅞ: "np",
+  ㅟ: "nl", ㅠ: "b", ㅡ: "m", ㅢ: "ml", ㅣ: "l",
+};
+const HANGUL_INITIALS = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+const HANGUL_MEDIALS = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
+const HANGUL_FINALS = ["", ..."ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"];
+
+function hangulToKeys(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0)! - 0xac00;
+    if (code >= 0 && code < 11172) {
+      const jamo = HANGUL_INITIALS[Math.floor(code / 588)]! + HANGUL_MEDIALS[Math.floor((code % 588) / 28)]! + HANGUL_FINALS[code % 28]!;
+      for (const j of jamo) out += HANGUL_JAMO_KEYS[j] ?? j;
+    } else {
+      out += HANGUL_JAMO_KEYS[ch] ?? ch;
+    }
+  }
+  return out;
+}
+
 function normalizePinInput(pin: string): string {
   return pin.trim().toUpperCase();
+}
+
+// Only codes known to have been generated here use layout conversion.
+// Custom and legacy hashes retain the original punctuation and spacing rules.
+function generatedPinInput(pin: string): string {
+  const raw = pin.trim();
+  if (raw.length > 64) return "";
+  const keys = hangulToKeys(raw.normalize("NFC")).replace(/[０-９Ａ-Ｚａ-ｚ－]/g,
+    ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+  if (!/^[a-zA-Z0-9]{4}[- \u3000]?[a-zA-Z0-9]{4}[- \u3000]?[a-zA-Z0-9]{4}$/.test(keys)) return "";
+  const chars = keys.toUpperCase().replace(/[- \u3000]/g, "");
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8)}`;
 }
 
 function pinCredentials(pin: string): Pick<PersistedOAuthState, "pinSalt" | "pinHash"> {
@@ -295,6 +333,7 @@ export class OAuthServer {
       version: 1,
       pinSalt: parsed.pinSalt,
       pinHash: parsed.pinHash,
+      generatedPin: parsed.generatedPin === true,
       clients: parsed.clients ?? {},
       tokens: parsed.tokens ?? {},
       revocationId: parsed.revocationId,
@@ -340,6 +379,7 @@ export class OAuthServer {
     const state: PersistedOAuthState = {
       version: 1,
       ...pinCredentials(pin),
+      generatedPin: !envPin,
       clients: {},
       tokens: {},
     };
@@ -389,8 +429,9 @@ export class OAuthServer {
   }
 
   initializeFreshCredentials(): { pin: string; staticClientId: string; staticClientSecret: string } {
-    const pin = process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinState = pinCredentials(pin);
+    const configured = process.env.GEMINATION_PIN?.trim();
+    const pin = configured || generateOwnerPin();
+    const pinState = { ...pinCredentials(pin), generatedPin: !configured };
     const { clientId, clientSecret } = this.withStateUpdate(() => {
       Object.assign(this.state, pinState);
       const creds = this.createStaticClientInMemory();
@@ -403,8 +444,9 @@ export class OAuthServer {
   }
 
   resetPin(explicitPin?: string): string {
-    const pin = explicitPin?.trim() || process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinState = pinCredentials(pin);
+    const configured = explicitPin?.trim() || process.env.GEMINATION_PIN?.trim();
+    const pin = configured || generateOwnerPin();
+    const pinState = { ...pinCredentials(pin), generatedPin: !configured };
     this.withStateUpdate(() => {
       Object.assign(this.state, pinState);
       this.persist();
@@ -899,7 +941,7 @@ export class OAuthServer {
       border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 13px;
     }
     label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
-    input[type="password"] {
+    input#pin {
       width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 8px;
       border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 15px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em;
@@ -936,7 +978,7 @@ export class OAuthServer {
     <form method="post" action="/oauth/authorize">
       ${hiddenFields}
       <label for="pin">Local Owner Approval Code (from terminal or Gemination Studio)</label>
-      <input id="pin" name="pin" type="password" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX" autofocus>
+      <input id="pin" name="pin" type="password" autocomplete="one-time-code" autocorrect="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" autofocus>
       <div class="actions">
         <button class="approve" type="submit" name="decision" value="approve">Approve Connection</button>
         <button class="deny" type="submit" name="decision" value="deny">Deny</button>
@@ -1097,7 +1139,9 @@ export class OAuthServer {
       });
     }
 
-    const pinInput = normalizePinInput(fields.pin ?? "");
+    const pinInput = !this.pinOverride && this.state.generatedPin
+      ? generatedPinInput(fields.pin ?? "")
+      : normalizePinInput(fields.pin ?? "");
     const { pinSalt, pinHash } = this.pinOverride ?? this.state;
     if (!pinInput || !verifyPinHash(pinSalt, pinInput, pinHash)) {
       this.recordPinFailure(now);

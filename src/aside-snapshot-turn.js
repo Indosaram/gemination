@@ -98,7 +98,8 @@ function createSnapshotTurn() {
     if (spec.action === "reply" || spec.action === "progress") {
       snapshotRequire(dispatchedHref && identity.href === dispatchedHref);
       const response = await question(chat, deadline, spec.action === "reply");
-      if (spec.action === "progress") return { ...identity, sent: true, turns: await chat.locator("model-response").count() };
+      // question() already confirmed this prompt in the conversation.
+      if (spec.action === "progress") return { ...identity, sent: true, generating: true, turns: await chat.locator("model-response").count() };
       if (turns && await priorText(chat, deadline) !== previous) throw conversationMismatch("snapshot_prior_changed");
       const text = await snapshotReply(response, deadline);
       await question(chat, deadline, true);

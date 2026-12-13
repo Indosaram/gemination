@@ -63,7 +63,7 @@ func run(ctx context.Context, port int) error {
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      browserTimeout + driverGracePeriod + 15*time.Second + max(settings.traffic.retryDelay, settings.traffic.minInterval),
+		WriteTimeout:      settings.browserTimeout + driverGracePeriod + 15*time.Second + max(settings.traffic.retryDelay, settings.traffic.minInterval),
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },

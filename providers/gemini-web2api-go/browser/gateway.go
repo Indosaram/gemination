@@ -27,6 +27,7 @@ type gateway struct {
 	compactionEnabled bool
 	continuationTTL   time.Duration
 	streamKeepalive   time.Duration
+	browserTimeout    time.Duration
 	now               func() time.Time
 	sorryPath         string
 	continuationPath  string
@@ -57,7 +58,8 @@ func newGateway(apiKey string, driver browserDriver, settings gatewaySettings, n
 		keyDigest: sha256.Sum256([]byte(apiKey)), driver: driver, policy: settings.traffic, limits: settings.limits,
 		maxPromptBytes: settings.maxPromptBytes, compactionEnabled: settings.compactionEnabled,
 		continuationTTL: settings.continuationTTL, streamKeepalive: settings.streamKeepalive, now: now,
-		sorryPath: egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
+		browserTimeout: settings.browserTimeout,
+		sorryPath:      egressCooldownPath(settings.traffic.stateDir, driver.egress), continuationPath: contPath, modelsPath: modelsPath,
 		requests: newRequestJournal(settings.traffic.stateDir, driver.accountLock, sha256.Sum256([]byte(apiKey))),
 		memory:   newMemoryStore(settings.traffic.stateDir, sha256.Sum256([]byte(apiKey))),
 		receipts: loadContinuationCache(contPath, now()), webModels: loadWebModels(modelsPath), active: make(chan struct{}, 1),
@@ -210,7 +212,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), browserTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), g.browserTimeout)
 	defer cancel()
 	// A request sent again after an error turn may not be resent in a new chat,
 	// so with the default limit one client request reaches Gemini at most twice.
@@ -232,13 +234,15 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The dispatch marker could not be persisted. Nothing was sent.")
 		return
 	}
+	// Never repeat a tool request even if the first send has no visible acknowledgement.
 	reply, sse, err := g.runDriverWithKeepalive(ctx, w, request.stream, request.model, continuation != nil, compacted.compactedTurns, driverInput{
 		Prompt:              prompt,
 		TurnNonce:           request.tools.nonce,
 		IncludeConversation: request.trackConversation,
 		Continuation:        continuation,
-		AllowResend:         continuation == nil && g.errorReplies == 0 && !isJournalResponse(w),
-		MinSendIntervalMS:   (min(g.policy.minInterval, browserTimeout) + time.Millisecond - 1).Milliseconds(),
+		AllowResend:         request.tools.nonce == "" && continuation == nil && g.errorReplies == 0 && !isJournalResponse(w),
+		MinSendIntervalMS:   (min(g.policy.minInterval, g.browserTimeout) + time.Millisecond - 1).Milliseconds(),
+		BrowserTimeoutMS:    g.browserTimeout.Milliseconds(),
 		CooldownPath:        g.sorryPath,
 		WebModel:            choice,
 		ListModels:          listModels,

@@ -21,6 +21,8 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(MODULE_DIR, "..");
 const CORE_CRATE_DIR = join(REPO_ROOT, "crates", "rotation-core");
 
+export class RotationCoreUnavailable extends Error {}
+
 export interface CorePaths {
   binary: string | null;
   cargo: string | null;
@@ -117,7 +119,7 @@ export function installBuiltBinary(
 export function buildRotationCore(): string {
   const cargo = findCargo();
   if (!cargo) {
-    throw new Error(
+    throw new RotationCoreUnavailable(
       `rotation-core 바이너리가 없고 cargo도 찾을 수 없습니다. Rust 툴체인을 설치한 뒤 \`${coreBuildCommand()}\`를 실행하세요.`,
     );
   }
@@ -140,7 +142,7 @@ export function buildRotationCore(): string {
   let build = runBuild(true);
   if (build.exitCode !== 0) build = runBuild(false);
   if (build.exitCode !== 0 || !existsSync(built)) {
-    throw new Error(
+    throw new RotationCoreUnavailable(
       `rotation-core 빌드 실패 (exit ${build.exitCode}). ${build.stderr.slice(0, 600) || "cargo 출력 없음"}`
       + " Rust 툴체인과 CARGO_HOME을 확인한 뒤 `bun run core:build`를 실행하세요.",
     );
