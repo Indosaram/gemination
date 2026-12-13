@@ -10,12 +10,14 @@ import (
 	"time"
 )
 
-// geminiErrorReplies are the sentences Gemini Web shows in place of an answer
-// when it fails a turn. A reply that is exactly one of them carries no tool
-// call, so the client can send the same request again.
+// Match the entire trimmed reply. The value says whether the client may
+// retry below the error limit. Gemini also uses the last sentence to decline
+// requests, so it always carries X-Should-Retry: false.
 var geminiErrorReplies = map[string]bool{
-	"I encountered an error doing what you asked. Could you try again?": true,
-	"Sorry, something went wrong. Please try your request again.":       true,
+	"I encountered an error doing what you asked. Could you try again?":                           true,
+	"Sorry, something went wrong. Please try your request again.":                                 true,
+	"I seem to be encountering an error. Can I try something else for you?":                       true,
+	"I'm having a hard time fulfilling your request. Can I help you with something else instead?": false,
 }
 
 type gateway struct {
@@ -295,10 +297,17 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 	if reply.models != nil {
 		g.rememberWebModels(reply.models)
 	}
-	failed := geminiErrorReplies[strings.TrimSpace(reply.text)]
+	resendable, failed := geminiErrorReplies[strings.TrimSpace(reply.text)]
+	// Record every answer under the account lock, including successful turns
+	// that break a run of consecutive errors across parallel tabs.
 	final := g.recordAnswer(failed, reply.sends > 1)
 	if failed {
-		failTurnResponse(w, sse, final, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", "Gemini Web answered with its own error message. Send the request again."})
+		final = final || !resendable || isJournalResponse(w)
+		message := "Gemini Web answered with its own error message. Send the request again."
+		if final {
+			message = "Gemini Web answered with its own error message. Do not send this request again automatically."
+		}
+		failTurnResponse(w, sse, final, &apiError{http.StatusBadGateway, "upstream_error", "gemini_error_reply", message})
 		return
 	}
 	parsed, valid := request.tools.parseReply(reply.text)

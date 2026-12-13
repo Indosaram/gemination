@@ -155,6 +155,36 @@ func TestPoolObservedErrorDoesNotFailover(t *testing.T) {
 	}
 }
 
+// A member whose turn Gemini ended with an error sentence waits before its
+// next send, so a new turn goes to another member.
+func TestPoolStepsAroundAMemberThatAnsweredWithAGeminiErrorSentence(t *testing.T) {
+	// The member is skipped only while its retry delay runs.
+	t.Setenv(errorReplyRetryDelayEnv, "1m")
+	t.Setenv(minSendIntervalEnv, "0s")
+	for _, sentence := range geminiErrorSentences {
+		t.Run(sentence, func(t *testing.T) {
+			p := startFixturePool(t, driverPlan{Reply: sentence}, driverPlan{Reply: "available"}, 1)
+			response, body := p.send(t, "error-sentence", "", validChat)
+			assertAPIError(t, response, body, http.StatusBadGateway, "gemini_error_reply")
+			assertRetryHeaders(t, response, "", "false")
+			if response.Header.Get(poolAccountHeader) != "a" || p.second.runs(t) != 0 {
+				t.Fatal("the error sentence was rerouted")
+			}
+			p.pool.mu.Lock()
+			p.pool.next = 0
+			p.pool.mu.Unlock()
+			response, body = p.send(t, "deliberately-new-turn", "", validChat)
+			if response.StatusCode != http.StatusOK || response.Header.Get(poolAccountHeader) != "b" || p.runs(t) != 1 {
+				t.Fatalf("the member that answered an error sentence was selected again: %d %s", response.StatusCode, body)
+			}
+			response, body = p.request(t, httpRequest{method: "GET", path: "/v1/pool", key: testAPIKey})
+			if response.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"last_error_code":"gemini_error_reply"`)) {
+				t.Fatalf("pool status lost the error reply: %d %s", response.StatusCode, body)
+			}
+		})
+	}
+}
+
 func TestPoolReplaySurvivesMemberRemovalAndPinIsFingerprint(t *testing.T) {
 	p := startFixturePool(t, driverPlan{Reply: boundCall("read", "{\"path\":\"x.txt\"}")}, driverPlan{Reply: "must not send"}, 1)
 	body := toolChat(fileToolDefinitions, "Read x.txt.")
