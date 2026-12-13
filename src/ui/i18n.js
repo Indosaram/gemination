@@ -130,6 +130,7 @@
     "receipts.tool.undo_file": "파일 복원",
     "receipts.tool.trash_file": "파일 휴지통 이동",
     "receipts.tool.move_file": "파일 이동",
+    "receipts.tool.fetch_chat_images": "채팅 이미지 저장",
 
     "recentTools.title": "최근 도구 실행",
     "recentTools.seeAll": "전체 보기",
@@ -542,6 +543,7 @@
     "receipts.tool.undo_file": "Restore file",
     "receipts.tool.trash_file": "Move file to trash",
     "receipts.tool.move_file": "Move file",
+    "receipts.tool.fetch_chat_images": "Save chat images",
 
     "recentTools.title": "Recent tool runs",
     "recentTools.seeAll": "See all",
@@ -954,6 +956,7 @@
     "receipts.tool.undo_file": "還原檔案",
     "receipts.tool.trash_file": "移至垃圾桶",
     "receipts.tool.move_file": "移動檔案",
+    "receipts.tool.fetch_chat_images": "儲存聊天圖片",
 
     "recentTools.title": "最近的工具執行",
     "recentTools.seeAll": "檢視全部",
@@ -1358,6 +1361,7 @@
     "receipts.tool.undo_file": "还原文件",
     "receipts.tool.trash_file": "移到回收站",
     "receipts.tool.move_file": "移动文件",
+    "receipts.tool.fetch_chat_images": "保存聊天图片",
 
     "recentTools.title": "最近的工具运行",
     "recentTools.seeAll": "查看全部",

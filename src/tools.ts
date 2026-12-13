@@ -24,6 +24,7 @@ import { captureFileSnapshot } from "./file-undo.ts";
 import { openApprovedGitRepository } from "./git-inspection.ts";
 import { registerUndoTool } from "./tools-undo.ts";
 import { registerLifecycleTools } from "./tools-lifecycle.ts";
+import { registerChatImagesTool } from "./tools-chat-images.ts";
 import { createCodeModeToolCollector, registerCodeModeTools } from "./code-mode.ts";
 import {
   killProcessGracefully,
@@ -1156,6 +1157,7 @@ export function createGeminationMcpServer(
   };
   registerUndoTool(lifecycleDeps);
   registerLifecycleTools(lifecycleDeps);
+  registerChatImagesTool(lifecycleDeps);
 
   if (collector) {
     registerCodeModeTools({

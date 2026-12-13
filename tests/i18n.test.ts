@@ -164,7 +164,7 @@ describe("Studio i18n runtime", () => {
     const dynamic = [
       ...platformKeys.map((p) => `platform.pick.${p}`),
       ...platformKeys.map((p) => `platform.keepAwake.${p}`),
-      ...["write_file", "edit_file", "undo_file", "trash_file", "move_file"].map((tool) => `receipts.tool.${tool}`),
+      ...["write_file", "edit_file", "undo_file", "trash_file", "move_file", "fetch_chat_images"].map((tool) => `receipts.tool.${tool}`),
     ];
     for (const key of dynamic) expect([key, key in KO_DICT]).toEqual([key, true]);
   });
