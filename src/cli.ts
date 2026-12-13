@@ -79,7 +79,7 @@ import {
 import { normalizeCustomPublicUrl, promptTunnelSelection } from "./tunnel-selector.ts";
 import type { GeminationConfig, TailscaleFunnelPort } from "./types.ts";
 
-interface ParsedArgs {
+export interface ParsedArgs {
   command: string;
   subArgs: string[];
   roots: string[];
@@ -94,6 +94,7 @@ interface ParsedArgs {
   readOnly: boolean;
   noSecretShield: boolean;
   noCaffeinate: boolean;
+  noLoad: boolean;
   noProbe: boolean;
   openDashboard: boolean;
   resetPin: boolean;
@@ -123,7 +124,7 @@ interface ParsedArgs {
   help: boolean;
 }
 
-function parseCliArgs(argv: string[]): ParsedArgs {
+export function parseCliArgs(argv: string[]): ParsedArgs {
   const parsed: ParsedArgs = {
     command: "help",
     subArgs: [],
@@ -135,6 +136,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     readOnly: false,
     noSecretShield: false,
     noCaffeinate: false,
+    noLoad: false,
     noProbe: false,
     openDashboard: false,
     resetPin: false,
@@ -211,6 +213,8 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.noSecretShield = true;
     } else if (token === "--no-caffeinate") {
       parsed.noCaffeinate = true;
+    } else if (token === "--no-load") {
+      parsed.noLoad = true;
     } else if (token === "--no-probe") {
       parsed.noProbe = true;
     } else if (token === "--open-dashboard") {
@@ -362,6 +366,7 @@ Options:
   --read-only                   Disable write_file / edit_file / undo_file / trash_file / move_file tools
   --no-secret-shield            Disable automatic masking of API keys/tokens in MCP tool output
   --no-caffeinate               Disable sleep prevention while serving (macOS/Windows/Linux)
+  --no-load                     Write background service file without loading/restarting it (service install)
   --no-probe                    Skip external HTTPS self-check probe after tunnel startup
   --open-dashboard              Open Studio UI in default browser when ready
   --reset-pin                   Generate and print a new owner approval PIN on serve/up/setup/gui
@@ -922,6 +927,8 @@ function runServiceCommand(parsed: ParsedArgs): void {
       tunnelMode: mode,
       publicUrl: config.publicUrl,
       profile: parsed.profile,
+      keepAwake: config.keepAwake,
+      skipServiceControl: parsed.noLoad,
     });
     const serviceLabel =
       status.kind === "launchagent"

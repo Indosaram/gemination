@@ -30,6 +30,7 @@ export interface InstallLaunchAgentOptions {
   launchAgentsDir?: string;
   serviceDir?: string;
   platform?: string;
+  keepAwake?: boolean;
   skipLaunchctl?: boolean;
   skipServiceControl?: boolean;
 }
@@ -138,7 +139,7 @@ function buildServiceProgramArgs(options: InstallLaunchAgentOptions): {
     cliPath,
     "serve",
     "--no-prompt",
-    "--no-caffeinate",
+    ...(options.keepAwake === false ? ["--no-caffeinate"] : []),
     ...(useProfileFlag ? ["--profile", options.profile!] : ["--config-dir", options.configDir]),
     "--port",
     String(options.port),
