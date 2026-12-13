@@ -21,6 +21,7 @@ import {
   setRotationEnabled,
   type AccountsSnapshot,
 } from "./accounts.ts";
+import { coreBuildCommand, RotationCoreUnavailable } from "./rotation-client.ts";
 import { discoverBrowserProfiles } from "./browser-driver.ts";
 import { ProviderError } from "./provider-release.ts";
 import { addApprovedRoot, allApprovedRoots, defaultWorkspaceCwd, expandTilde, removeApprovedRoot, saveConfig } from "./config.ts";
@@ -243,6 +244,17 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
   let tunnelController: TunnelController | undefined = options.tunnelController;
   let tailscaleCache: { expiresAt: number; port: TailscaleFunnelPort; info: TailscaleStatusInfo } | null = null;
   const studioProfile = (accounts: AccountsSnapshot) => runtimeMeta.profile ?? accounts.selected ?? accounts.active ?? DEFAULT_ACCOUNT;
+  const readAccounts = async () => {
+    try {
+      return await getAccountsSnapshot(options.configDir);
+    } catch (error) {
+      // Only return stable reason codes. Cargo diagnostics may include private paths.
+      return error instanceof RotationCoreUnavailable
+        ? { available: false, reason: "rotation_core_unavailable", hint: coreBuildCommand() } as const
+        : { available: false, reason: "accounts_unavailable" } as const;
+    }
+  };
+  const unavailable = (accounts: { reason: string }) => localJson({ error: accounts.reason, accounts }, 503);
 
   options.oauth.setOnPinConsumed(() => {
     latestSessionPin = undefined;
@@ -536,15 +548,18 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         const platformMeta = getPlatformUiMeta();
         const folderPickerSupported = isNativeFolderPickerAvailable();
         const localClients = detectLocalClients(projectRoot, options.configDir);
-        const accounts = await getAccountsSnapshot(options.configDir);
+        const accounts = await readAccounts();
         const studioRoots = allApprovedRoots(options.config).filter((root) => isAvailableStudioRoot(root, options.config, options.configDir));
         let studioState = null;
         let selectedRoot = studioRoots[0];
         try {
-          const saved = readStudioState(options.configDir, studioProfile(accounts));
-          const lastRoot = saved.lastRoot && studioRoots.includes(saved.lastRoot) ? saved.lastRoot : null;
-          studioState = { ...saved, lastRoot };
-          selectedRoot = lastRoot ?? selectedRoot;
+          const profile = "reason" in accounts ? runtimeMeta.profile : studioProfile(accounts);
+          if (profile) {
+            const saved = readStudioState(options.configDir, profile);
+            const lastRoot = saved.lastRoot && studioRoots.includes(saved.lastRoot) ? saved.lastRoot : null;
+            studioState = { ...saved, lastRoot };
+            selectedRoot = lastRoot ?? selectedRoot;
+          }
         } catch {
           // A failed preference read is distinct from a profile with no saved choices.
         }
@@ -853,7 +868,9 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             return localJson({ error: parsed.error.issues[0]?.message || "저장할 내용을 확인하세요." }, 400);
           }
           const { profile, lastRoot, geminiChatUrl } = parsed.data;
-          if (profile !== studioProfile(await getAccountsSnapshot(options.configDir))) {
+          const snapshot = await readAccounts();
+          if ("reason" in snapshot) return unavailable(snapshot);
+          if (profile !== studioProfile(snapshot)) {
             return localJson({ error: "사용할 Gemini 프로필이 바뀌었습니다. 새 프로필을 확인하세요." }, 409);
           }
           if (lastRoot !== undefined && !isAvailableStudioRoot(lastRoot, options.config, options.configDir)) {
@@ -905,7 +922,8 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
             return localJson({ error: "Gemini 채팅 주소를 확인하세요." }, 400);
           }
           const body = parsed.data;
-          const snapshot = await getAccountsSnapshot(options.configDir);
+          const snapshot = await readAccounts();
+          if ("reason" in snapshot) return unavailable(snapshot);
           if ("profile" in body) {
             const { profile, lastRoot, newChat } = body;
             if (profile !== studioProfile(snapshot)) {
@@ -1089,8 +1107,10 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           if (typeof body.enabled !== "boolean") {
             return localJson({ error: "enabled(boolean)가 필요합니다." }, 400);
           }
+          const snapshot = await readAccounts();
+          if ("reason" in snapshot) return unavailable(snapshot);
           setRotationEnabled(getAccountsBaseDir(options.configDir), body.enabled);
-          return localJson({ ok: true, accounts: await getAccountsSnapshot(options.configDir) });
+          return localJson({ ok: true, accounts: await readAccounts() });
         }
 
         if (pathname === "/_local/accounts/open") {
@@ -1104,7 +1124,8 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           if (!name) {
             return localJson({ error: "계정 이름이 필요합니다." }, 400);
           }
-          const snapshot = await getAccountsSnapshot(options.configDir);
+          const snapshot = await readAccounts();
+          if ("reason" in snapshot) return unavailable(snapshot);
           if (!snapshot.accounts.some((account) => account.name === name)) {
             return localJson({ error: `알 수 없는 계정입니다: ${name}` }, 404);
           }

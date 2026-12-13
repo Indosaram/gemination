@@ -110,7 +110,11 @@ bun run gui
 
 ---
 
+새로 자동 발급된 승인 코드는 한글 두벌식이나 전각으로 입력하거나 하이픈을 생략해도 됩니다. 기존 코드와 사용자 지정 PIN은 이전 입력 규칙을 유지합니다. 계정 전환 모듈이 없으면 Studio에서 복구 방법을 확인하세요. Rust와 Cargo를 설치한 뒤 `bun run core:build`를 실행하면 됩니다.
+
 ## Tailscale Funnel 최초 1회 설정 (본인 도메인 불필요 · 미국/영어 계정 또는 Developer Mode용)
+
+`TAILSCALE_BIN`으로 CLI 실행 파일을 지정하고 `TS_SOCKET`으로 기본값과 다른 tailscaled 소켓 경로를 지정할 수 있습니다. 상태 조회와 Funnel이 같은 소켓을 사용합니다.
 
 Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무료 고정 HTTPS 주소(`https://<내장비>.<tailnet>.ts.net`)를 받을 수 있습니다.
 
@@ -358,6 +362,10 @@ bun run provider serve
 Aside 게이트웨이는 모든 모델의 `max_model_len`과 `max_output_tokens`를 `/v1/models`에 담고 OMP 확장은 이 값을 컨텍스트와 출력 예산으로 사용합니다. 기본값은 각각 163,840(160 Ki)와 16,384(16 Ki) 토큰입니다. 프롬프트가 `GEMINATION_MAX_PROMPT_BYTES`(기본 UTF-8 512 KiB)를 넘기면 `GEMINATION_CONTEXT_COMPACTION`(기본 `auto`)이 시스템 지침·초기 목표·최근 도구/응답 턴을 유지하면서 중간 이력을 구조화된 메모리로 압축합니다(`off`로 비활성화 가능). Google이 공개한 Gemini Apps 컨텍스트 한도는 AI 요금제 미가입 32k, AI Plus 128k, AI Pro·Ultra 100만 토큰입니다. Gemini Web에서 반환할 출력 길이는 설정한 출력 예산과 다를 수 있습니다. [Gemini Apps 한도](https://support.google.com/gemini/answer/16275805)
 
 `bun run provider serve` 실행 전에 `GEMINATION_CONTEXT_WINDOW`와 `GEMINATION_MAX_OUTPUT_TOKENS`로 두 예산을 조정할 수 있습니다. 비워 두면 기본값을 사용합니다. 설정값은 1부터 9,007,199,254,740,991까지의 정수이며, 출력 예산은 컨텍스트 예산을 넘으면 그 크기로 줄입니다. 잘못된 값이면 시작할 때 해당 변수 이름과 함께 오류를 표시합니다. HTTP 요청 본문 상한은 8 MiB이며, 브라우저로 보내는 프롬프트 상한은 형식과 도구 설명을 합쳐 `GEMINATION_MAX_PROMPT_BYTES`(기본 UTF-8 512 KiB)입니다. 이어쓰기 대화 수신증(continuation store)은 `$XDG_STATE_HOME/gemination/continuations`에 디스크 영속화되어 게이트웨이 재시작 뒤에도 델타 전송을 이어갑니다.
+
+`GEMINATION_BROWSER_TIMEOUT_MS`로 요청별 브라우저 제한 시간을 설정합니다. 밀리초 단위 정수 30000~1800000을 받으며 기본값은 120000입니다. Chromium은 종료 시간 5초를 제외한 나머지를 사용하고 Aside는 최대 115초입니다. 업데이트 후 `bun run provider build-browser`로 다시 빌드하고 게이트웨이를 재시작하세요.
+
+도구 호출을 포함한 요청은 자동 재전송하지 않습니다. 일반 요청도 제출한 질문, 생성 중인 답변이나 생각 텍스트, 응답 영역의 진행 표시가 보이면 첫 채팅에서 기다립니다. 서버가 수락하고도 화면에 아무 표시가 없을 때의 중복을 피하려면 `Idempotency-Key`를 지정하세요.
 
 **키가 없는 요청의 재전송:** 새 대화는 그 계정의 채팅 첫 화면(`https://gemini.google.com/u/<번호>/app`)으로 새 탭 하나를 엽니다. Gemini가 프롬프트를 받고도 답을 시작하지 않는 일이 있어, 보낸 지 40초와 최소 전송 간격이 모두 지난 뒤 탭 주소에 채팅 ID가 없고 응답 요소도 없으며 마감까지 45초 이상 남으면 새 채팅으로 한 번 다시 보낼 수 있습니다. 새 탭을 열기 직전과 첫 탭을 닫기 직전에 첫 채팅을 다시 확인합니다. 채팅 ID나 응답 요소가 생겼으면 첫 채팅에서 답을 읽습니다. 공유 쿨다운이 시작된 경우 첫 채팅이 여전히 멈춰 있으면 그 채팅을 닫고 기존 기한으로 429를 반환합니다. 이미 보낸 뒤라 선택한 모드는 되돌리지 않습니다. 다시 보내기 직전에 30초 이상 남지 않았으면 504 `browser_timeout`으로 끝냅니다. 한 번의 드라이버 실행이 Gemini에 보내는 것은 최대 2번입니다. 계정 확인, 답 대기, 답 읽기는 연 탭의 주소와 DOM만 씁니다. 드라이버는 끝날 때 프롬프트를 보내기까지 연 탭 수를 stderr에 `navigations=<n>`으로 씁니다. 선택을 되돌리려고 여는 정리 탭은 이 수에 들어가지 않습니다. 정해진 실패 사유가 아닌 오류로 끝나 `browser_session_failed`를 쓸 때는 그 앞 줄에 `failure={"step":…,"name":…,"message":…}`를 씁니다. 멈춘 단계(예: `verify_account`, `wait_for_editor`, `fill_prompt`)와 원래 오류의 이름, 문구 앞 500자이고, 문구에는 페이지 내용이 들어갈 수 있습니다. `conversation_mismatch`로 끝날 때도 그 앞 줄에 `failure={"step":…,"name":"Error","message":"conversation_mismatch","check":…}`를 씁니다. `check`는 어긋난 비교의 이름(예: `turn_replaced`, `turn_text_differs`, `chat_moved_away`, `history_hash`)이고 페이지 내용은 담지 않습니다. 게이트웨이는 드라이버 stderr를 버리므로 드라이버를 직접 실행할 때 확인할 수 있습니다.
 

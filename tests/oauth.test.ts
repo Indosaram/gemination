@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
@@ -489,6 +489,14 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
         BASE_URL,
       );
 
+    // Seed a deterministic generated-code fixture. Real generated codes rotate after approval.
+    const statePath = join(configDir, "state.json");
+    const fixture = JSON.parse(readFileSync(statePath, "utf8"));
+    delete process.env.GEMINATION_PIN;
+    const reload = (generatedPin?: boolean) => {
+      writeFileSync(statePath, JSON.stringify({ ...fixture, generatedPin }));
+      oauth = new OAuthServer(configDir, defaultConfig());
+    };
     // TEST_PIN is 2345-ABCD-EFGH. With the Hangul input source on, the same keys give
     // composed syllables or bare jamo; Shift+E gives the double consonant.
     for (const typed of [
@@ -499,15 +507,33 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
       "2345 ABCD EFGH",
       "2345abcdefgh",
     ]) {
+      reload(true);
       expect({ typed, status: (await approve(typed)).status }).toEqual({ typed, status: 302 });
     }
+    reload(true);
+    expect((await approve("2345!ABCD-EFGH")).status).toBe(401);
+    expect((await approve("2345-ABCD-EFGH🚀")).status).toBe(401);
     expect((await approve("2345-뮻ㅇ-ㄷㄹ효")).status).toBe(401);
     expect((await approve("2345-ABCD-EFGJ")).status).toBe(401);
+    reload();
+    expect((await approve("2345abcdefgh")).status).toBe(401);
+    expect((await approve(TEST_PIN)).status).toBe(302);
+    const generated = oauth.resetPin();
+    oauth = new OAuthServer(configDir, defaultConfig());
+    expect((await approve(generated.replaceAll("-", ""))).status).toBe(302);
+    expect((await approve(generated)).status).toBe(401);
+    oauth.resetPin("A!b#- c");
+    expect((await approve("abc")).status).toBe(401);
+    expect((await approve("A!B#- C")).status).toBe(302);
+    process.env.GEMINATION_PIN = TEST_PIN;
+    oauth = new OAuthServer(configDir, defaultConfig());
+    expect((await approve("2345abcdefgh")).status).toBe(401);
+    expect((await approve(TEST_PIN)).status).toBe(302);
 
     const getUrl = new URL(`${BASE_URL}/oauth/authorize`);
     getUrl.search = new URLSearchParams({ response_type: "code", client_id: staticId, redirect_uri: redirectUri }).toString();
     const html = await oauth.handleAuthorizeGet(getUrl, BASE_URL).text();
-    expect(html).toMatch(/<input id="pin" name="pin" type="text"/);
+    expect(html).toMatch(/<input id="pin" name="pin" type="password"/);
   });
 
   test("static confidential client authenticates with both Basic and POST body", async () => {

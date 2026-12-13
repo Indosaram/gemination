@@ -110,7 +110,11 @@ After you choose, it walks through dependency checks, automatic default workspac
 
 ---
 
+Newly generated approval codes accept Korean two-set input, full-width characters and omitted dashes. Existing codes and custom PINs keep their previous input rules. If Studio reports a missing rotation core, install Rust and Cargo and run `bun run core:build`.
+
 ## One-time Tailscale Funnel setup (no domain needed · for US/English accounts or Developer Mode)
+
+Set `TAILSCALE_BIN` to the CLI executable and `TS_SOCKET` to a custom tailscaled socket path. Both status checks and Funnel use that socket.
 
 If Tailscale is already installed and signed in, you can get a free fixed HTTPS address (`https://<device>.<tailnet>.ts.net`) without a personal domain.
 
@@ -351,6 +355,10 @@ The gateway marks `reasoning: true` only for `gemini-web-<name>` models whose co
 The Aside gateway carries every model's `max_model_len` and `max_output_tokens` in `/v1/models`, and the OMP extension uses those values as the context and output budget. The defaults are 163,840 (160 Ki) and 16,384 (16 Ki) tokens respectively. If a prompt exceeds `GEMINATION_MAX_PROMPT_BYTES` (default UTF-8 512 KiB), `GEMINATION_CONTEXT_COMPACTION` (default `auto`) compacts the middle history into structured memory while keeping the system instructions, the initial goal, and recent tool/response turns (`off` disables it). Google's published Gemini Apps context limits are 32k without an AI subscription, 128k with AI Plus, and 1M tokens with AI Pro·Ultra. The output length Gemini Web returns can differ from the configured output budget. [Gemini Apps limits](https://support.google.com/gemini/answer/16275805)
 
 Before running `bun run provider serve` you can adjust both budgets with `GEMINATION_CONTEXT_WINDOW` and `GEMINATION_MAX_OUTPUT_TOKENS`. Leaving them empty uses the defaults. The values are integers from 1 to 9,007,199,254,740,991, and the output budget is reduced to the context budget when it would exceed it. An invalid value shows an error with the variable name at startup. The HTTP request body cap is 8 MiB, and the prompt cap sent to the browser is `GEMINATION_MAX_PROMPT_BYTES` (default UTF-8 512 KiB) including format and tool descriptions. The continuation store is persisted to disk under `$XDG_STATE_HOME/gemination/continuations`, so delta sending continues after a gateway restart.
+
+Set `GEMINATION_BROWSER_TIMEOUT_MS` to an integer from 30000 to 1800000 milliseconds per request. The default is 120000. Chromium reserves five seconds for shutdown. Aside also caps the driver at 115 seconds. After updating, run `bun run provider build-browser` and restart the gateway.
+
+Tool requests never use the automatic resend. For other requests the driver keeps waiting if the submitted question, streamed answer, thinking text or a progress indicator in the response area is visible. Use `Idempotency-Key` to prevent a resend even when the server accepts a prompt without showing any progress.
 
 **Resending without a key:** A new conversation opens one new tab at that account's chat home (`https://gemini.google.com/u/<number>/app`). Because Gemini sometimes receives a prompt but does not start answering, if 40 seconds have passed since sending and the minimum send interval has elapsed while the tab address has no chat ID, no response element, and more than 45 seconds remain before the deadline, it may resend once as a new chat. It re-checks the first chat right before opening the new tab and right before closing the first tab. If a chat ID or a response element appeared, it reads the answer from the first chat. If the shared cooldown started and the first chat is still stuck, it closes that chat and returns 429 with the existing deadline. Since it was already sent, the selected mode is not restored. If less than 30 seconds remain right before the resend it ends with 504 `browser_timeout`. A single driver run sends to Gemini at most twice. Account verification, answer waiting and answer reading use only the address and DOM of the tab it opened. At the end the driver writes the number of tabs opened up to sending the prompt to stderr as `navigations=<n>`. A cleanup tab opened to restore a selection does not count. The gateway discards driver stderr, so check it when running the driver directly.
 

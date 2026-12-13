@@ -117,10 +117,20 @@ function hangulToKeys(value: string): string {
   return out;
 }
 
-// Canonical XXXX-XXXX-XXXX: tolerates spaces, missing or odd dashes, full-width and Hangul-layout input.
 function normalizePinInput(pin: string): string {
-  const chars = hangulToKeys(pin).normalize("NFKC").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return chars.length === 12 ? `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8)}` : chars;
+  return pin.trim().toUpperCase();
+}
+
+// Only codes known to have been generated here use layout conversion.
+// Custom and legacy hashes retain the original punctuation and spacing rules.
+function generatedPinInput(pin: string): string {
+  const raw = pin.trim();
+  if (raw.length > 64) return "";
+  const keys = hangulToKeys(raw.normalize("NFC")).replace(/[０-９Ａ-Ｚａ-ｚ－]/g,
+    ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+  if (!/^[a-zA-Z0-9]{4}[- \u3000]?[a-zA-Z0-9]{4}[- \u3000]?[a-zA-Z0-9]{4}$/.test(keys)) return "";
+  const chars = keys.toUpperCase().replace(/[- \u3000]/g, "");
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8)}`;
 }
 
 function pinCredentials(pin: string): Pick<PersistedOAuthState, "pinSalt" | "pinHash"> {
@@ -323,6 +333,7 @@ export class OAuthServer {
       version: 1,
       pinSalt: parsed.pinSalt,
       pinHash: parsed.pinHash,
+      generatedPin: parsed.generatedPin === true,
       clients: parsed.clients ?? {},
       tokens: parsed.tokens ?? {},
       revocationId: parsed.revocationId,
@@ -368,6 +379,7 @@ export class OAuthServer {
     const state: PersistedOAuthState = {
       version: 1,
       ...pinCredentials(pin),
+      generatedPin: !envPin,
       clients: {},
       tokens: {},
     };
@@ -417,8 +429,9 @@ export class OAuthServer {
   }
 
   initializeFreshCredentials(): { pin: string; staticClientId: string; staticClientSecret: string } {
-    const pin = process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinState = pinCredentials(pin);
+    const configured = process.env.GEMINATION_PIN?.trim();
+    const pin = configured || generateOwnerPin();
+    const pinState = { ...pinCredentials(pin), generatedPin: !configured };
     const { clientId, clientSecret } = this.withStateUpdate(() => {
       Object.assign(this.state, pinState);
       const creds = this.createStaticClientInMemory();
@@ -431,8 +444,9 @@ export class OAuthServer {
   }
 
   resetPin(explicitPin?: string): string {
-    const pin = explicitPin?.trim() || process.env.GEMINATION_PIN?.trim() || generateOwnerPin();
-    const pinState = pinCredentials(pin);
+    const configured = explicitPin?.trim() || process.env.GEMINATION_PIN?.trim();
+    const pin = configured || generateOwnerPin();
+    const pinState = { ...pinCredentials(pin), generatedPin: !configured };
     this.withStateUpdate(() => {
       Object.assign(this.state, pinState);
       this.persist();
@@ -964,7 +978,7 @@ export class OAuthServer {
     <form method="post" action="/oauth/authorize">
       ${hiddenFields}
       <label for="pin">Local Owner Approval Code (from terminal or Gemination Studio)</label>
-      <input id="pin" name="pin" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" autofocus>
+      <input id="pin" name="pin" type="password" autocomplete="one-time-code" autocorrect="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" autofocus>
       <div class="actions">
         <button class="approve" type="submit" name="decision" value="approve">Approve Connection</button>
         <button class="deny" type="submit" name="decision" value="deny">Deny</button>
@@ -1125,7 +1139,9 @@ export class OAuthServer {
       });
     }
 
-    const pinInput = normalizePinInput(fields.pin ?? "");
+    const pinInput = !this.pinOverride && this.state.generatedPin
+      ? generatedPinInput(fields.pin ?? "")
+      : normalizePinInput(fields.pin ?? "");
     const { pinSalt, pinHash } = this.pinOverride ?? this.state;
     if (!pinInput || !verifyPinHash(pinSalt, pinInput, pinHash)) {
       this.recordPinFailure(now);

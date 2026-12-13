@@ -196,6 +196,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
     GEMINATION_MIN_SEND_INTERVAL: "45s",
     GEMINATION_CONTEXT_WINDOW: "24576",
     GEMINATION_MAX_OUTPUT_TOKENS: "6144",
+    GEMINATION_BROWSER_TIMEOUT_MS: "300000",
   });
 
   expect(result.exitCode).toBe(0);
@@ -220,6 +221,7 @@ test("starts the browser gateway with its driver paths, account binding and scop
       GEMINATION_MIN_SEND_INTERVAL: "45s",
       GEMINATION_CONTEXT_WINDOW: "24576",
       GEMINATION_MAX_OUTPUT_TOKENS: "6144",
+      GEMINATION_BROWSER_TIMEOUT_MS: "300000",
     },
   });
   expect(invocation.env.PATH.split(delimiter)).toContain(root);

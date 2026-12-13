@@ -383,6 +383,11 @@ function buildTailscaleStatusFromOutput(
   }
 }
 
+function tailscaleArgs(binary: string, ...args: string[]): string[] {
+  const socket = process.env.TS_SOCKET?.trim();
+  return socket ? [binary, `--socket=${socket}`, ...args] : [binary, ...args];
+}
+
 export function inspectTailscaleStatus(
   httpsPort: TailscaleFunnelPort = 443,
   binaryOverride?: string | null,
@@ -399,7 +404,7 @@ export function inspectTailscaleStatus(
     };
   }
 
-  const res = Bun.spawnSync([binary, "status", "--json"], {
+  const res = Bun.spawnSync(tailscaleArgs(binary, "status", "--json"), {
     stdout: "pipe",
     stderr: "pipe",
     env: process.env,
@@ -430,7 +435,7 @@ export async function inspectTailscaleStatusAsync(
     };
   }
 
-  const proc = Bun.spawn([binary, "status", "--json"], {
+  const proc = Bun.spawn(tailscaleArgs(binary, "status", "--json"), {
     stdout: "pipe",
     stderr: "pipe",
     env: buildSanitizedChildEnv(),
@@ -513,7 +518,7 @@ export async function startTailscaleFunnel(
     throw new Error("Tunnel startup aborted");
   }
 
-  const proc = Bun.spawn([binary, "funnel", `--https=${httpsPort}`, localUrl], {
+  const proc = Bun.spawn(tailscaleArgs(binary, "funnel", `--https=${httpsPort}`, localUrl), {
     stdout: "pipe",
     stderr: "pipe",
     env: buildSanitizedChildEnv(),

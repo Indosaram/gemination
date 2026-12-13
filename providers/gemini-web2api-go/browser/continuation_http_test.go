@@ -127,7 +127,7 @@ func TestContinuationChainsCanonicalOMPToolCallsBeyondFullPromptLimit(t *testing
 		t.Fatalf("wrong second continuation or final answer: %+v %+v", prior, choice)
 	}
 	prompt = g.prompt(t)
-	if strings.Contains(prompt, firstResult) || !strings.Contains(prompt, secondResult) || g.allowResend(t) != "true\nfalse\nfalse\n" {
+	if strings.Contains(prompt, firstResult) || !strings.Contains(prompt, secondResult) || g.allowResend(t) != "false\nfalse\nfalse\n" {
 		t.Fatal("second continuation reused older results or allowed a resend")
 	}
 	response, body = g.sendChat(t, receiptChat(history))
@@ -240,7 +240,7 @@ func TestContinuationMismatchClosesTheTurnWithoutRetry(t *testing.T) {
 	response, body = g.sendChat(t, receiptChat(history))
 	assertAPIError(t, response, body, http.StatusConflict, "conversation_mismatch")
 	assertRetryHeaders(t, response, "", "false")
-	if g.runs(t) != 2 || g.allowResend(t) != "true\nfalse\n" {
+	if g.runs(t) != 2 || g.allowResend(t) != "false\nfalse\n" {
 		t.Fatal("conversation mismatch allowed a resend or fallback")
 	}
 	g.replan(t, driverPlan{Reply: "Done."})

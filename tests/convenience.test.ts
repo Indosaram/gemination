@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as accounts from "../src/accounts.ts";
+import { RotationCoreUnavailable } from "../src/rotation-client.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -263,6 +265,50 @@ describe("Profile config resolution, lockfile, and LaunchAgent helpers", () => {
 });
 
 describe("Local-only management dashboard & control endpoints", () => {
+  test("status survives missing rotation-core, blocks account writes and recovers", async () => {
+    const configDir = makeTempDir("gemination-missing-core-");
+    const config = { ...defaultConfig(), port: 0, roots: [makeTempDir("gemination-work-")] };
+    const server = startGeminationHttpServer({
+      config, configDir, oauth: new OAuthServer(configDir, config),
+      audit: new AuditLogger(configDir), processManager: new ProcessManager(),
+    });
+    const snapshot = spyOn(accounts, "getAccountsSnapshot").mockRejectedValue(new RotationCoreUnavailable("private path"));
+    const base = server.studioBaseUrl;
+    try {
+      const status = await fetch(base + "/_local/status");
+      expect(status.status).toBe(200);
+      expect(status.headers.get("content-type")).toContain("application/json");
+      const data = await status.json();
+      expect(data.ok).toBe(true);
+      expect(data.studioBaseUrl).toBe(base);
+      expect(data.studioState).toBeNull();
+      expect(data.accounts).toEqual({ available: false, reason: "rotation_core_unavailable", hint: "bun run core:build" });
+      const html = await (await fetch(base)).text();
+      const csrf = html.match(/<meta name="gemination-csrf" content="([a-f0-9]+)">/)?.[1] ?? "";
+      for (const [path, body] of [
+        ["accounts/rotation", { enabled: true }], ["accounts/open", { name: "default" }],
+        ["browser/open-gemini", {}], ["studio-state", { profile: "default", lastRoot: config.roots[0] }],
+      ] as const) {
+        const response = await fetch(base + "/_local/" + path, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-Gemination-Local-Token": csrf },
+          body: JSON.stringify(body),
+        });
+        expect([path, response.status]).toEqual([path, 503]);
+        expect((await response.json()).accounts).toEqual(data.accounts);
+      }
+      expect(existsSync(join(accounts.getAccountsBaseDir(configDir), "accounts.json"))).toBe(false);
+      snapshot.mockRejectedValue(new Error("private path"));
+      expect((await (await fetch(base + "/_local/status")).json()).accounts).toEqual({
+        available: false, reason: "accounts_unavailable",
+      });
+      snapshot.mockRestore();
+      expect((await getStudioStatus(base)).studioState).not.toBeNull();
+    } finally {
+      snapshot.mockRestore();
+      await server.stop();
+    }
+  });
+
   test("Studio omits Git context until the repository discovered above the folder is approved", async () => {
     const repo = realpathSync(makeTempDir("gemination-studio-repo-"));
     const folder = join(repo, "approved folder");

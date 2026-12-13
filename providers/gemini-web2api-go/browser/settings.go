@@ -19,6 +19,10 @@ const (
 	maxConfigurablePromptBytes = 4 << 20
 	minStreamKeepalive         = 5 * time.Millisecond
 	maxStreamKeepalive         = 5 * time.Minute
+	defaultBrowserTimeout      = 2 * time.Minute
+	minBrowserTimeout          = 30 * time.Second
+	maxBrowserTimeout          = 30 * time.Minute
+	browserTimeoutEnv          = "GEMINATION_BROWSER_TIMEOUT_MS"
 	maxPromptBytesEnv          = "GEMINATION_MAX_PROMPT_BYTES"
 	contextCompactionEnv       = "GEMINATION_CONTEXT_COMPACTION"
 	continuationTTLEnv         = "GEMINATION_CONTINUATION_TTL"
@@ -44,6 +48,7 @@ type gatewaySettings struct {
 	compactionEnabled bool
 	continuationTTL   time.Duration
 	streamKeepalive   time.Duration
+	browserTimeout    time.Duration
 }
 
 func gatewaySettingsFromEnv() (gatewaySettings, error) {
@@ -75,6 +80,10 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 	if err != nil {
 		return gatewaySettings{}, err
 	}
+	timeout, err := browserTimeoutFromEnv()
+	if err != nil {
+		return gatewaySettings{}, err
+	}
 	return gatewaySettings{
 		traffic:           traffic,
 		limits:            modelLimits{contextWindow: contextWindow, outputTokens: min(outputTokens, contextWindow)},
@@ -82,7 +91,21 @@ func gatewaySettingsFromEnv() (gatewaySettings, error) {
 		compactionEnabled: compaction,
 		continuationTTL:   ttl,
 		streamKeepalive:   keepalive,
+		browserTimeout:    timeout,
 	}, nil
+}
+
+func browserTimeoutFromEnv() (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(browserTimeoutEnv))
+	if value == "" {
+		return defaultBrowserTimeout, nil
+	}
+	// Bound the integer before multiplying, so large inputs cannot wrap.
+	ms, err := strconv.ParseUint(value, 10, 32)
+	if err != nil || ms < uint64(minBrowserTimeout.Milliseconds()) || ms > uint64(maxBrowserTimeout.Milliseconds()) {
+		return 0, fmt.Errorf("%s must be a whole number from %d through %d", browserTimeoutEnv, minBrowserTimeout.Milliseconds(), maxBrowserTimeout.Milliseconds())
+	}
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 func tokenLimitFromEnv(name string, fallback uint64) (uint64, error) {

@@ -61,6 +61,7 @@ export interface PersistedOAuthState {
   version: 1;
   pinSalt: string;
   pinHash: string;
+  generatedPin?: boolean;
   clients: Record<string, OAuthClientRecord>;
   tokens: Record<string, TokenRecord>;
   revocationId?: string;

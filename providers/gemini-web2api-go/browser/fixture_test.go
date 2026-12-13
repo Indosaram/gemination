@@ -42,6 +42,8 @@ type driverPlan struct {
 	Sends int
 	// LastSendAgeMS is measured from the most recent send to the driver's reply.
 	LastSendAgeMS int64
+	// When set, check the deadline passed on the actual driver input pipe.
+	WantTimeoutMS int64
 	// Models are the web modes the driver reports its picker listed.
 	Models                 []webMode
 	Conversation           *browserConversation

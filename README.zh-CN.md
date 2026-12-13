@@ -108,7 +108,11 @@ bun run gui
 
 ---
 
+新生成的批准码支持韩文两套式键盘、全角字符及省略连字符。已有批准码与自定义 PIN 沿用原有输入规则。若 Studio 提示缺少账号轮换组件，请安装 Rust 和 Cargo，再运行 `bun run core:build`。
+
 ## Tailscale Funnel 首次一次性设置（无需自有域名 · 美国／英文账号或 Developer Mode 适用）
+
+可用 `TAILSCALE_BIN` 指定 CLI 可执行文件，用 `TS_SOCKET` 指定自定义的 tailscaled 套接字路径。状态查询与 Funnel 会使用同一个套接字。
 
 若已安装并登录 Tailscale，即可在无需自有域名的情况下获得免费的固定 HTTPS 地址（`https://<设备>.<tailnet>.ts.net`）。
 
@@ -348,6 +352,10 @@ bun run provider serve
 Aside 网关会在所有模型的 `/v1/models` 中带上 `max_model_len` 与 `max_output_tokens`，OMP 扩展会将这些值用作上下文与输出预算。默认分别为 163,840（160 Ki）与 16,384（16 Ki）个令牌。若提示超过 `GEMINATION_MAX_PROMPT_BYTES`（默认 UTF-8 512 KiB），`GEMINATION_CONTEXT_COMPACTION`（默认 `auto`）会在保留系统指示·初始目标·最近的工具／响应回合的前提下，将中间历史压缩为结构化记忆（可用 `off` 关闭）。Google 公开的 Gemini Apps 上下文上限为：未订阅 AI 方案 32k、AI Plus 128k、AI Pro·Ultra 100 万令牌。Gemini Web 返回的输出长度可能与设置的输出预算不同。[Gemini Apps 上限](https://support.google.com/gemini/answer/16275805)
 
 在运行 `bun run provider serve` 前，可用 `GEMINATION_CONTEXT_WINDOW` 与 `GEMINATION_MAX_OUTPUT_TOKENS` 调整两项预算。留空则使用默认值。设置值为 1 到 9,007,199,254,740,991 的整数，输出预算若超过上下文预算会缩减为其大小。值不正确时，启动时会显示该变量名称与错误。HTTP 请求正文上限为 8 MiB，送往浏览器的提示上限为 `GEMINATION_MAX_PROMPT_BYTES`（默认 UTF-8 512 KiB），含格式与工具说明。续写对话记录（continuation store）会持久化至 `$XDG_STATE_HOME/gemination/continuations`，网关重启后仍可接续增量发送。
+
+使用 `GEMINATION_BROWSER_TIMEOUT_MS` 设置每次请求的浏览器时限。可填写 30000 到 1800000 的整数，单位为毫秒，默认为 120000。Chromium 预留 5 秒关闭进程，Aside 驱动程序最多运行 115 秒。更新后请运行 `bun run provider build-browser` 并重启网关。
+
+工具请求不会自动重发。其他请求若已显示发出的问题、流式回答、思考文本或响应区域的进度指示，驱动程序会继续等待。如需避免服务器已接收但页面尚无进度时重发，请使用 `Idempotency-Key`。
 
 **未使用 key 的重发：** 新对话会在该账号的对话首页（`https://gemini.google.com/u/<编号>/app`）打开一个新标签页。由于 Gemini 有时收到提示却不开始作答，若发送后已过 40 秒且已超过最小发送间隔，同时标签页地址没有对话 ID、没有响应元素，且距离期限仍有 45 秒以上，则可作为新对话重发一次。打开新标签页前与关闭第一个标签页前都会再次确认第一个对话。若已产生对话 ID 或响应元素，则从第一个对话读取答案。若共享冷却已开始且第一个对话仍停滞，则关闭该对话并以既有期限返回 429。由于已发送，不会还原所选模式。若重发前剩余时间不足 30 秒，则以 504 `browser_timeout` 结束。单次驱动程序运行最多向 Gemini 发送 2 次。账号确认、答案等待、答案读取只使用所打开标签页的地址与 DOM。驱动程序结束时会将「发送提示前所打开的标签页数」以 `navigations=<n>` 写入 stderr。为还原选择而打开的清理标签页不计入。网关会丢弃驱动程序 stderr，因此直接运行驱动程序时可确认。
 

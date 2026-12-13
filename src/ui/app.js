@@ -322,7 +322,7 @@
   }
 
   function syncStudioControls() {
-    const disabled = studioBusy || consecutiveFailures > 0 || !state?.studioState;
+    const disabled = studioBusy || consecutiveFailures > 0 || !state?.studioState || state.accounts?.available === false;
     const newChatButton = document.getElementById("btnLaunchNewChat");
     const forgetChatButton = document.getElementById("btnForgetChat");
     newChatButton.hidden = !renderedChatUrl;
@@ -478,6 +478,7 @@
   function renderAccounts(accounts) {
     if (!accounts) return;
     const rotationToggle = document.getElementById("chkAccountsRotation");
+    if (rotationToggle) rotationToggle.disabled = accounts.available === false;
     if (rotationToggle && document.activeElement !== rotationToggle) {
       rotationToggle.checked = Boolean(accounts.rotationEnabled);
     }
@@ -487,6 +488,12 @@
 
     const list = document.getElementById("accountsList");
     list.replaceChildren();
+    if (accounts.available === false) {
+      document.getElementById("accountsStateText").textContent = accounts.reason === "rotation_core_unavailable"
+        ? t("accounts.coreUnavailable", { command: accounts.hint })
+        : t("accounts.unavailable");
+      return;
+    }
     for (const account of accounts.accounts || []) {
       const li = document.createElement("li");
       const row = document.createElement("div");
@@ -1381,13 +1388,14 @@
   });
 
   document.getElementById("chkAccountsRotation").addEventListener("change", async (e) => {
-    const enabled = e.currentTarget.checked;
+    const toggle = e.currentTarget;
+    const enabled = toggle.checked;
     try {
       await apiPost("/_local/accounts/rotation", { enabled });
       showToast(enabled ? t("toast.rotationOn") : t("toast.rotationOff"));
       await refresh();
     } catch (err) {
-      e.currentTarget.checked = !enabled;
+      toggle.checked = !enabled;
       showToast(err.message);
     }
   });
