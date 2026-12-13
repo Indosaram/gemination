@@ -327,7 +327,7 @@ describe("Gemination MCP tools", () => {
     ["default", false],
     ["fallback", true],
   ] as const)("search_files handles a single regular file path in content and files modes (%s)", async (_label, forceFallback) => {
-    const subDir = join(workspaceDir, "nested");
+    const subDir = join(workspaceDir, "nested-parent");
     mkdirSync(subDir, { recursive: true });
     const targetFile = join(subDir, "sample.txt");
     const siblingFile = join(subDir, "sibling.txt");
@@ -359,7 +359,7 @@ describe("Gemination MCP tools", () => {
 
       const filesMatchRaw = await client.callTool({
         name: "search_files",
-        arguments: { path: targetFile, pattern: "sample", mode: "files" },
+        arguments: { path: targetFile, pattern: "sample", mode: "files", glob: "*.txt" },
       });
       expect(filesMatchRaw.isError).not.toBe(true);
       const filesMatchRes = parseToolJson(filesMatchRaw);
@@ -367,6 +367,20 @@ describe("Gemination MCP tools", () => {
       expect(filesMatchRes.results).toEqual([
         { path: realTargetFile, relativePath: "sample.txt" },
       ]);
+
+      const filesGlobMissRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "sample", mode: "files", glob: "*.ts" },
+      });
+      expect(filesGlobMissRaw.isError).not.toBe(true);
+      expect(parseToolJson(filesGlobMissRaw).count).toBe(0);
+
+      const filesParentMissRaw = await client.callTool({
+        name: "search_files",
+        arguments: { path: targetFile, pattern: "nested-parent", mode: "files" },
+      });
+      expect(filesParentMissRaw.isError).not.toBe(true);
+      expect(parseToolJson(filesParentMissRaw).count).toBe(0);
 
       const filesMissRaw = await client.callTool({
         name: "search_files",
@@ -1283,6 +1297,13 @@ console.log("written");`;
       expect(elapsedMs).toBeLessThan(50);
       const blockedBody = parseToolJson(blockedRaw);
       expect(String(blockedBody.error)).toContain("wait_process");
+
+      const blockedUnitRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "sleep 1m" },
+      });
+      expect(blockedUnitRaw.isError).toBe(true);
+      expect(String(parseToolJson(blockedUnitRaw).error)).toContain("wait_process");
 
       const shortRaw = await client.callTool({
         name: "run_command",

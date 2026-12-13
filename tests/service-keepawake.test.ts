@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseCliArgs } from "../src/cli.ts";
@@ -19,8 +19,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+  for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -218,6 +217,27 @@ describe("service keepAwake & --no-load", () => {
     ).toThrow("Invalid control characters");
   });
 
+  test("refuses live service install/uninstall when running under GEMINATION_SERVICE_MODE=1 without --no-load", () => {
+    const cfgDir = makeTempDir("gemination-self-svc-");
+    const prevMode = process.env.GEMINATION_SERVICE_MODE;
+    process.env.GEMINATION_SERVICE_MODE = "1";
+    try {
+      expect(() =>
+        installBackgroundService({
+          projectRoot: process.cwd(),
+          configDir: cfgDir,
+          port: 3847,
+          tunnelMode: "none",
+          platform: "darwin",
+          keepAwake: true,
+        }),
+      ).toThrow(/GEMINATION_SERVICE_MODE=1/);
+    } finally {
+      if (prevMode === undefined) delete process.env.GEMINATION_SERVICE_MODE;
+      else process.env.GEMINATION_SERVICE_MODE = prevMode;
+    }
+  });
+
   test("CLI service install --no-load forwards config.keepAwake in isolated HOME without loading", () => {
     if (process.platform !== "darwin") return;
 
@@ -228,7 +248,7 @@ describe("service keepAwake & --no-load", () => {
 
     // 1. config.keepAwake = true -> plist omits --no-caffeinate
     const cfgPath = join(cfgDir, "config.json");
-    Bun.spawnSync(["mkdir", "-p", cfgDir]);
+    mkdirSync(cfgDir, { recursive: true });
     writeFileSync(
       cfgPath,
       JSON.stringify({

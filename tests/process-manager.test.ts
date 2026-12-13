@@ -151,6 +151,14 @@ describe("ProcessManager.wait", () => {
       pm.wait(started.id, { untilPattern: "a".repeat(513) }),
     ).rejects.toThrow(/exceeds maximum of 512/);
 
+    await expect(
+      pm.wait(started.id, { untilPattern: "(a+)+$" }),
+    ).rejects.toThrow(/nested repetition quantifiers/);
+
+    await expect(
+      pm.wait(started.id, { untilPattern: "(a)\\1" }),
+    ).rejects.toThrow(/backreferences/);
+
     expect(pm.getListenerCount(started.id)).toBe(0);
   });
 

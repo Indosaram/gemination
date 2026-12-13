@@ -382,12 +382,13 @@ function fallbackSearch(
       if (raw.includes(0)) return;
       const lines = raw.toString("utf8").split(/\r?\n/);
       for (let idx = 0; idx < lines.length; idx += 1) {
-        if (contentRegex.test(lines[idx]!)) {
+        const line = lines[idx] ?? "";
+        if (contentRegex.test(line)) {
           results.push({
             path: full,
             relativePath: rel,
             line: idx + 1,
-            text: lines[idx]!.slice(0, 300),
+            text: line.slice(0, 300),
           });
           if (results.length >= maxResults) return;
         }
@@ -832,7 +833,13 @@ export function createGeminationMcpServer(
           }
           throw err;
         }
+        if (!targetStat.isFile() && !targetStat.isDirectory()) {
+          return errorResult(`Not a file or directory: ${searchRoot}`);
+        }
         const isSingleFile = targetStat.isFile();
+        if (isSingleFile && glob && !globToRegex(glob).test(basename(searchRoot))) {
+          return jsonResult({ root: searchRoot, mode, count: 0, results: [] });
+        }
         const searchCwd = isSingleFile ? dirname(searchRoot) : searchRoot;
         const isProtected = protectedPathCheck(ctx.configDir);
 
@@ -876,12 +883,13 @@ export function createGeminationMcpServer(
             const lines = res.stdout
               .split(/\r?\n/)
               .filter(Boolean)
-              .filter((line) => filterRegex.test(line) && !isProtected(line))
-              .slice(0, maxResults)
+              .filter((full) => !isProtected(full))
               .map((full) => ({
                 path: full,
                 relativePath: isSingleFile ? basename(searchRoot) : (relative(searchCwd, full) || full),
-              }));
+              }))
+              .filter((item) => filterRegex.test(item.relativePath))
+              .slice(0, maxResults);
             return jsonResult({ root: searchRoot, mode, count: lines.length, results: lines, ...partial });
           }
 
@@ -950,11 +958,16 @@ export function createGeminationMcpServer(
           throw new SecurityError("Shell execution is disabled (--no-shell mode)");
         }
         checkCommandSafety(command);
-        const sleepMatch = command.match(/^\s*sleep\s+(\d+(?:\.\d+)?)\s*(?:;?\s*)?$/i);
-        if (sleepMatch && Number(sleepMatch[1]) >= 10) {
-          return errorResult(
-            `Standalone sleep (${sleepMatch[1]}s) is blocked. Use wait_process on a managed background process (start_process + wait_process) or end the turn for subagent wakeup instead of sleeping.`,
-          );
+        const sleepMatch = command.match(/^\s*sleep\s+(\d+(?:\.\d+)?)([smhd])?\s*;?\s*$/i);
+        if (sleepMatch) {
+          const unitMultipliers: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400 };
+          const unit = (sleepMatch[2] ?? "s").toLowerCase();
+          const sleepSeconds = Number(sleepMatch[1]) * (unitMultipliers[unit] ?? 1);
+          if (sleepSeconds >= 10) {
+            return errorResult(
+              `Standalone sleep (${sleepMatch[1]}${sleepMatch[2] ?? "s"}) is blocked. Use wait_process on a managed background process (start_process + wait_process) instead of sleeping.`,
+            );
+          }
         }
         const safeCwd = resolveSafePath(cwd ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           readonlyRoots: ctx.config.readonlyRoots,

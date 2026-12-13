@@ -335,9 +335,18 @@ export function getBackgroundServiceStatus(options: {
 
 export const getLaunchAgentStatus = getBackgroundServiceStatus;
 
+function assertSafeServiceControl(skipCtrl: boolean, hasCustomDir: boolean): void {
+  if (!skipCtrl && !hasCustomDir && process.env.GEMINATION_SERVICE_MODE === "1") {
+    throw new Error(
+      "Cannot unload/restart the live background service from inside the Gemination service (`GEMINATION_SERVICE_MODE=1`). Pass `--no-load` and restart in place (`launchctl kickstart -k` or `systemctl --user restart`), or run from a separate terminal.",
+    );
+  }
+}
+
 export function installBackgroundService(options: InstallLaunchAgentOptions): LaunchAgentStatus {
   const platform = options.platform ?? process.platform;
   const skipCtrl = Boolean(options.skipServiceControl ?? options.skipLaunchctl);
+  assertSafeServiceControl(skipCtrl, Boolean(options.serviceDir ?? options.launchAgentsDir));
   const logDir = join(options.configDir, "logs");
   ensureDirSecure(options.configDir);
   ensureDirSecure(logDir);
@@ -421,6 +430,7 @@ export function uninstallBackgroundService(options: {
 }): { removed: boolean; status: LaunchAgentStatus } {
   const platform = options.platform ?? process.platform;
   const skipCtrl = Boolean(options.skipServiceControl ?? options.skipLaunchctl);
+  assertSafeServiceControl(skipCtrl, Boolean(options.serviceDir ?? options.launchAgentsDir));
   const servicePath = getBackgroundServiceFilePath(options);
   const existed = existsSync(servicePath);
 

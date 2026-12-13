@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   assertLoopbackCdpUrl,
   decodeBase64Image,
+  isTrustedGeminiImageUrl,
   normalizeGeminiConversationUrl,
   registerChatImagesTool,
   sanitizeImageFilename,
@@ -62,7 +64,11 @@ async function connectToolClient(ctx: ToolContext, extractor: ChatImageExtractor
     maxEditableBytes: 10 * 1024 * 1024,
     isProtectedGitMetadataPath: (absPath: string) => absPath.split(/[/\\]+/).includes(".git"),
     writeAnn: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    runTool: async (_name: string, _summary: string, fn: (auditReceipt: () => void) => Promise<any> | any) => {
+    runTool: async (
+      _name: string,
+      _summary: string,
+      fn: (auditReceipt: () => void) => Promise<CallToolResult> | CallToolResult,
+    ) => {
       try {
         return await fn(() => {});
       } catch (err) {
@@ -113,6 +119,17 @@ describe("fetch_chat_images pure validators", () => {
     expect(() => normalizeGeminiConversationUrl("https://evil.example.com/app/523cecedc9bc8bff")).toThrow();
     expect(() => normalizeGeminiConversationUrl("http://gemini.google.com/app/523cecedc9bc8bff")).toThrow();
     expect(() => normalizeGeminiConversationUrl("file:///etc/passwd")).toThrow();
+    expect(() => normalizeGeminiConversationUrl("https://gemini.google.com/saved-info")).toThrow();
+    expect(() => normalizeGeminiConversationUrl("https://gemini.google.com/app/523cecedc9bc8bff?x=1")).toThrow();
+  });
+
+  test("validates trusted Gemini image sources and blocks third-party URLs", () => {
+    expect(isTrustedGeminiImageUrl("https://lh3.googleusercontent.com/gg-dl/sample")).toBe(true);
+    expect(isTrustedGeminiImageUrl("blob:https://gemini.google.com/abc-123")).toBe(true);
+    expect(isTrustedGeminiImageUrl(`data:image/png;base64,${TINY_PNG.toString("base64")}`)).toBe(true);
+    expect(isTrustedGeminiImageUrl("https://evil.example.com/track.png")).toBe(false);
+    expect(isTrustedGeminiImageUrl("https://lh3.googleusercontent.com/a/avatar")).toBe(false);
+    expect(isTrustedGeminiImageUrl("blob:https://evil.example.com/abc-123")).toBe(false);
   });
 
   test("enforces loopback-only CDP URLs", () => {
@@ -199,13 +216,14 @@ describe("fetch_chat_images MCP tool end-to-end", () => {
         arguments: {
           conversation_url: "c_523cecedc9bc8bff",
           output_dir: pubDir,
-          mirror_dirs: [hfDir],
+          mirror_dirs: [pubDir, hfDir, hfDir],
           filenames: ["cover.jpg", "scene1.png"],
         },
       });
       expect(res.isError).not.toBe(true);
       const payload = parseToolJson(res);
       expect(payload.savedCount).toBe(2);
+      expect(payload.mirrorDirs).toEqual([realpathSync(hfDir)]);
       expect(readFileSync(join(pubDir, "cover.jpg")).equals(TINY_JPEG)).toBe(true);
       expect(readFileSync(join(hfDir, "cover.jpg")).equals(TINY_JPEG)).toBe(true);
       expect(readFileSync(join(pubDir, "scene1.png")).equals(TINY_PNG)).toBe(true);
@@ -278,6 +296,19 @@ describe("fetch_chat_images MCP tool end-to-end", () => {
       expect(existsSync(join(base, "outside"))).toBe(false);
     } finally {
       await scopedSession.close();
+    }
+
+    // 3. --no-shell & remote HTTP callers cannot specify cdp_url or profile overrides
+    const noShellCtx = makeTestContext(root, cfg, { allowShell: false });
+    const noShellSession = await connectToolClient(noShellCtx, mockExtractor);
+    try {
+      const blockedCdp = await noShellSession.client.callTool({
+        name: "fetch_chat_images",
+        arguments: { conversation_url: "c_523cecedc9bc8bff", output_dir: root, source: "cdp", cdp_url: "http://127.0.0.1:9222" },
+      });
+      expect(blockedCdp.isError).toBe(true);
+    } finally {
+      await noShellSession.close();
       rmSync(base, { recursive: true, force: true });
     }
   });

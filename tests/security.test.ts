@@ -389,15 +389,27 @@ describe("checkCommandSafety", () => {
     expect(() => checkCommandSafety("launchctl unload ~/Library/LaunchAgents/com.gemination.agent.plist")).toThrow(SecurityError);
     expect(() => checkCommandSafety("launchctl remove com.gemination.agent.work")).toThrow(SecurityError);
     expect(() => checkCommandSafety("launchctl stop com.gemination.agent")).toThrow(SecurityError);
+    expect(() => checkCommandSafety('/bin/launchctl bootout "gui/501/com.gemination.agent"')).toThrow(SecurityError);
+    expect(() => checkCommandSafety('launchctl bootout "gui/$(id -u)/com.gemination.agent"')).toThrow(SecurityError);
+    expect(() => checkCommandSafety("launchctl bootout gui/$(id -u)/com.gemination.agent")).toThrow(SecurityError);
+    expect(() => checkCommandSafety("(launchctl bootout gui/501/com.gemination.agent)")).toThrow(SecurityError);
+    expect(() => checkCommandSafety("launchctl asuser 501 launchctl stop com.gemination.agent")).toThrow(SecurityError);
+    expect(() => checkCommandSafety("launchctl bootout gui/501")).toThrow(SecurityError);
+    expect(() => checkCommandSafety("nohup sh -c 'sleep 2; launchctl bootout gui/$(id -u)/com.gemination.agent'")).toThrow(SecurityError);
+    expect(() => checkCommandSafety("bash -lc 'launchctl bootout gui/501/com.gemination.agent'")).toThrow(SecurityError);
     expect(() => checkCommandSafety("systemctl --user stop gemination")).toThrow(SecurityError);
     expect(() => checkCommandSafety("systemctl --user disable --now gemination-work.service")).toThrow(SecurityError);
+    expect(() => checkCommandSafety("sudo /usr/bin/systemctl --user --now disable gemination.service")).toThrow(SecurityError);
 
     expect(() => checkCommandSafety("launchctl kickstart -k gui/$(id -u)/com.gemination.agent")).not.toThrow();
     expect(() => checkCommandSafety("launchctl print gui/501/com.gemination.agent")).not.toThrow();
     expect(() => checkCommandSafety("launchctl bootout gui/501/com.example.other")).not.toThrow();
     expect(() => checkCommandSafety("launchctl bootout gui/501/com.example.other; echo com.gemination.agent")).not.toThrow();
+    expect(() => checkCommandSafety("git commit -m 'launchctl bootout gui/501/com.gemination.agent'")).not.toThrow();
+    expect(() => checkCommandSafety("command -v launchctl")).not.toThrow();
     expect(() => checkCommandSafety("systemctl --user restart gemination")).not.toThrow();
     expect(() => checkCommandSafety("systemctl --user status gemination")).not.toThrow();
+    expect(() => checkCommandSafety("systemctl --user disable gemination")).not.toThrow();
   });
 
   test("isPathInside handles Windows case-insensitive paths, macOS case-insensitive denied checks, and separator boundaries", () => {
