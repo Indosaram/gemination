@@ -318,6 +318,8 @@ CLI 优先于环境变量。命名的 Gemination 配置文件可用 `bun run src
 
 默认安装会自动查找可执行文件。若安装在外接磁盘或自定义路径，请在 `GEMINATION_CHROME_BIN` 放入 macOS 应用本体 `ego lite.app/Contents/MacOS/ego lite` 或 Windows `Citro Labs\ego lite\Application\ego.exe` 的完整路径。`ego-browser` 是独立命令而非应用本体，请勿指定。Linux 没有 ego lite 应用。[实际应用验证范围请见发行说明](docs/release-notes-chromium.md)。
 
+**ABKit** 通过 `GEMINATION_BROWSER=abkit` 为 `provider serve` 和 `provider login` 启用 [ABKit](https://github.com/stencil-hq/abkit)（协议版本 2 及以上）。默认使用 `~/.o2/lib/abkit/ABHost`。`GEMINATION_ABKIT_BIN` 指定可执行文件，`GEMINATION_ABKIT_DATA_DIR` 指定专用数据目录，`GEMINATION_ABKIT_PROFILE` 指定其中的配置文件名。macOS 用户可以通过 `provider login --browser abkit` 打开 ABView 登录，完成后请关闭窗口。[账号池](docs/provider-pool.md)中每个账号必须使用独立的配置文件。同一账号的并行请求共用一个 ABHost，各自使用独立标签页。
+
 ### 使用在 Aside 登录的 Gemini Web 账号
 
 在 Aside 登录 Gemini Web 后，于 `aside host profiles --host local` 确认要使用的配置文件 ID。需要 Go 1.23 以上。若 Aside 或 Go 不在 `PATH` 中，请在 `GEMINATION_ASIDE_BIN` 或 `GEMINATION_GO_BINARY` 指定可执行文件的绝对路径。

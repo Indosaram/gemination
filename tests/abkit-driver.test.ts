@@ -79,15 +79,17 @@ test("overlapping ABKit turns own separate tabs and closing one leaves its sibli
   const options = { signal: AbortSignal.timeout(20_000), timeout: 20_000 };
   try {
     await Promise.all([first.connect(options), second.connect(options)]);
-    await first.repl('globalThis.chat = await openTab("https://gemini.google.com/app/first");', options);
-    await second.repl('globalThis.chat = await openTab("https://gemini.google.com/app/second");', options);
+    await Promise.all([
+      first.repl('globalThis.chat = await openTab("https://gemini.google.com/app/first");', options),
+      second.repl('globalThis.chat = await openTab("https://gemini.google.com/app/second");', options),
+    ]);
     await first.close();
     expect(await second.repl("console.log((await snapshot(chat)).url);", options)).toEqual(["https://gemini.google.com/app/second"]);
     await second.close();
   } finally { await batch.close(); }
   const { requests } = JSON.parse(readFileSync(report, "utf8")) as FakeHostReport;
-  const opened = requests.filter(r => r.op === "goto").map(r => r.block);
-  expect(opened).toHaveLength(2);
+  const opened = ["first", "second"].map(name => requests.find(r => r.op === "goto" && r.url === "https://gemini.google.com/app/" + name)?.block);
+  expect(opened).not.toContain(undefined);
   expect(opened[0]).not.toBe(opened[1]);
   expect(requests.filter(r => r.op === "close").map(r => r.block)).toEqual(opened);
 }, 30_000);
@@ -132,6 +134,23 @@ test.each([
   await withTab({ commit }, async (tab, refusal) => {
     expect(await failure(tab.navigate("https://gemini.google.com/app"))).toMatchObject({ message: reason, exitCode });
     expect(refusal).toEqual({ reason });
+  });
+});
+
+test("closing a tab during navigation ends its wait even if a final progress batch arrives", async () => {
+  await withTab({ holdCommit: true }, async tab => {
+    const pending = failure(tab.navigate("https://gemini.google.com/app"));
+    // The host holds this state read until goto has started, so close races
+    // only the pending commit. It answers the long poll before replying to close.
+    await tab.snapshot();
+    await tab.close();
+    expect(await pending).toMatchObject({ message: "browser_session_failed" });
+  });
+});
+
+test("a gap in the ABKit event stream cannot authorize a navigation", async () => {
+  await withTab({ dropped: true }, async tab => {
+    expect(await failure(tab.navigate("https://gemini.google.com/app"))).toMatchObject({ message: "browser_session_failed" });
   });
 });
 

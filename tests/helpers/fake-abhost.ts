@@ -14,6 +14,10 @@ export interface FakeHostPlan {
   readonly after?: readonly string[];
   /** Reports the goto's commit without its url, which ABHost's events.md always includes. */
   readonly bareCommit?: boolean;
+  /** Hold the navigation until the caller closes the tab. */
+  readonly holdCommit?: boolean;
+  /** Drop a navigation event before delivering the commit. */
+  readonly dropped?: boolean;
   /** The wrapper's answer to every eval, or an ABHost error kind and message. */
   readonly eval?: { readonly ok: unknown } | { readonly error: { readonly kind: string; readonly message: string } };
 }
@@ -47,7 +51,7 @@ export function makeFakeAbHost(dir: string, plan: FakeHostPlan = {}): { readonly
       const events = block.events.filter(event => event.seq > waiter.after);
       if (!events.length) return;
       block.waiter = undefined;
-      send({ id: waiter.id, browser: { ok: { events, next: seq + 1, dropped: 0 } } });
+      send({ id: waiter.id, browser: { ok: { events, next: seq + 1, dropped: block.dropped ?? 0 } } });
     }
     function push(block, event) {
       block.events.push({ ...event, seq: ++seq });
@@ -74,6 +78,12 @@ export function makeFakeAbHost(dir: string, plan: FakeHostPlan = {}): { readonly
         // As ABHost does, goto answers before the load: url events name the
         // target and each redirect, then the document commits.
         reply({});
+        if (plan.holdCommit) {
+          block.loading = true;
+          block.reportLoading?.({ loading: true });
+          return;
+        }
+        if (plan.dropped) block.dropped = 1;
         push(block, { type: "progress", value: 0.1 });
         for (const url of [fields.url, ...(plan.hops ?? [])]) push(block, { type: "url", url });
         block.url = plan.commit ?? fields.url;
@@ -91,8 +101,10 @@ export function makeFakeAbHost(dir: string, plan: FakeHostPlan = {}): { readonly
         if ("error" in answer) fail(answer.error.kind, answer.error.message);
         else reply(answer.ok);
       } else if (op === "state") {
-        reply({ url: block.url, title: "", loading: false, responsive: true });
+        if (plan.holdCommit && !block.loading) block.reportLoading = reply;
+        else reply({ url: block.url, title: "", loading: !!block.loading, responsive: true });
       } else if (op === "close") {
+        if (plan.holdCommit) push(block, { type: "progress", value: 0.5 });
         blocks.delete(block.id);
         if (block.waiter) send({ id: block.waiter.id, browser: { error: { kind: "not_found", message: "closed" } } });
         reply({});

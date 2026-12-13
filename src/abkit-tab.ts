@@ -7,7 +7,7 @@ import { BrowserDriverError } from "./page-driver.ts";
 const opened = z.object({ block: z.number().int().positive() });
 // Only navigation events are read; any other event, whatever its fields,
 // cannot end the follower or hide a refusal in the same batch.
-const reported = z.object({ events: z.array(z.object({ seq: z.number().int(), type: z.string(), url: z.unknown().optional() })) });
+const reported = z.object({ dropped: z.number().int().nonnegative(), events: z.array(z.object({ seq: z.number().int(), type: z.string(), url: z.unknown().optional() })) });
 const evaluation = z.object({ value: z.unknown() });
 type Reported = z.infer<typeof reported>["events"];
 
@@ -61,13 +61,24 @@ export class AbkitTab implements LocatorTab {
     return tab;
   }
 
+  private async readEvents(wait: boolean) {
+    const batch = reported.safeParse(await this.host.call("events", { block: this.block, after: this.seen, wait }));
+    // A gap can conceal a committed document. Never proceed using an old address.
+    if (!batch.success || batch.data.dropped > 0) {
+      this.gone = true;
+      throw new BrowserDriverError("browser_session_failed");
+    }
+    this.absorb(batch.data.events);
+  }
+
   private async follow() {
     try {
-      while (!this.closed) this.absorb(reported.parse(await this.host.call("events", { block: this.block, after: this.seen, wait: true })).events);
+      while (!this.closed && !this.gone) await this.readEvents(true);
     } catch {
-      // The block closed or the host ended.
-      this.gone = true;
+      // The next operation reports the failed session.
     } finally {
+      // Closing can resolve the pending poll with an ordinary last batch.
+      this.gone = true;
       for (const wake of this.waiters) wake();
     }
   }
@@ -120,7 +131,8 @@ export class AbkitTab implements LocatorTab {
 
   async navigate(url: string) {
     this.available();
-    this.absorb(reported.parse(await this.host.call("events", { block: this.block, after: this.seen })).events);
+    await this.readEvents(false);
+    this.available();
     const mark = this.seen;
     await this.host.call("goto", { block: this.block, url });
     await this.until(() => this.lastCommit > mark || this.lastFailure > mark || this.gone);
