@@ -53,7 +53,8 @@ var poolBindingKeys = map[string]bool{
 	"GEMINATION_BROWSER_HEADLESS": true, "GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION": true,
 	"GEMINATION_ASIDE_BIN": true, "GEMINATION_ASIDE_PROFILE": true, "GEMINATION_ASIDE_MODE_ID": true,
 	"GEMINATION_BROWSER_PROXY_SERVER": true, "GEMINATION_BROWSER_PROXY_USERNAME": true,
-	"GEMINATION_BROWSER_PROXY_PASSWORD": true,
+	"GEMINATION_BROWSER_PROXY_PASSWORD": true, "GEMINATION_ABKIT_BIN": true,
+	"GEMINATION_ABKIT_DATA_DIR": true, "GEMINATION_ABKIT_PROFILE": true,
 }
 
 func readPoolConfig(reader io.Reader, bunPath string) (poolConfig, error) {
@@ -110,9 +111,12 @@ func readPoolConfig(reader io.Reader, bunPath string) (poolConfig, error) {
 		if err != nil {
 			return poolConfig{}, fmt.Errorf("pool account %s: %w", entry.ID, err)
 		}
-		expected := "aside-driver.ts"
-		if entry.Binding["GEMINATION_BROWSER"] != "" {
-			expected = "chromium-driver.ts"
+		expected := "chromium-driver.ts"
+		switch entry.Binding["GEMINATION_BROWSER"] {
+		case "":
+			expected = "aside-driver.ts"
+		case "abkit":
+			expected = "abkit-driver.ts"
 		}
 		if filepath.Base(entry.DriverPath) != expected {
 			return poolConfig{}, errors.New("pool driver path must name the selected built-in browser driver")
@@ -154,8 +158,13 @@ func validPoolBootstrapFields(object map[string]any) bool {
 }
 
 func bindingProfileIdentity(get func(string) string) string {
-	if get("GEMINATION_BROWSER") == "" {
+	switch get("GEMINATION_BROWSER") {
+	case "":
 		return "aside\x00" + strings.TrimSpace(get("GEMINATION_ASIDE_PROFILE"))
+	case "abkit":
+		// A profile is a folder of its data dir, named as the file system
+		// compares names.
+		return "abkit\x00" + canonicalBindingPath(filepath.Join(canonicalBindingPath(get("GEMINATION_ABKIT_DATA_DIR")), get("GEMINATION_ABKIT_PROFILE")))
 	}
 	return "chromium\x00" + canonicalBindingPath(get("GEMINATION_BROWSER_PROFILE_DIR"))
 }
@@ -175,6 +184,12 @@ func bindingStateScope(account string, get func(string) string, egress string) s
 	values := []string{account, bindingProfileIdentity(get), get("GEMINATION_BROWSER"), canonicalBindingPath(get("GEMINATION_CHROME_BIN")),
 		canonicalBindingPath(get("GEMINATION_ASIDE_BIN")), get("GEMINATION_ASIDE_MODE_ID"),
 		egress, get("GEMINATION_BROWSER_PROXY_USERNAME"), get("GEMINATION_BROWSER_PROXY_PASSWORD")}
+	// Only an ABKit binding adds its host, so other bindings keep their scope.
+	// The path as configured, not where its link leads: an ABKit update moves
+	// the link to a new version folder and keeps the data format.
+	if get("GEMINATION_BROWSER") == "abkit" {
+		values = append(values, filepath.Clean(get("GEMINATION_ABKIT_BIN")))
+	}
 	data, _ := json.Marshal(values)
 	sum := sha256.Sum256(data)
 	return "binding:" + hex.EncodeToString(sum[:])

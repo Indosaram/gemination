@@ -1,6 +1,13 @@
 import { z } from "zod";
-import type { ChromiumTab, Role } from "./cdp-tab.ts";
+import type { Role } from "./cdp-tab.ts";
 import { BrowserDriverError } from "./page-driver.ts";
+
+// A tab that runs a shipped function source in its page's isolated world,
+// with a JSON argument and the one element a role lookup resolved.
+export interface LocatorTab {
+  readonly account: { readonly email: string };
+  call(source: string, arg: unknown, role?: Role): Promise<unknown>;
+}
 
 type Step = string | number;
 type Timing = { readonly timeout?: number };
@@ -24,10 +31,10 @@ function visible(node: Element) {
   return node.isConnected && getComputedStyle(node).visibility === "visible" && box.width > 0 && box.height > 0;
 }
 
-export class ChromiumLocator {
-  constructor(private readonly tab: ChromiumTab, private readonly steps: readonly Step[], private readonly role?: Role) {}
-  nth(index: number) { return new ChromiumLocator(this.tab, [...this.steps, index], this.role); }
-  locator(selector: string) { return new ChromiumLocator(this.tab, [...this.steps, selector], this.role); }
+export class PageLocator {
+  constructor(private readonly tab: LocatorTab, private readonly steps: readonly Step[], private readonly role?: Role) {}
+  nth(index: number) { return new PageLocator(this.tab, [...this.steps, index], this.role); }
+  locator(selector: string) { return new PageLocator(this.tab, [...this.steps, selector], this.role); }
   private async read<A, R>(fn: (node: HTMLElement, arg: A) => R, arg?: A) {
     // Only shipped function sources enter code. Selector strings, prompt and
     // other arguments travel separately as CDP values, never as source.

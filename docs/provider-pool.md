@@ -49,6 +49,20 @@ close its windows. An account may be disabled while you prepare its login.
 Aside members use an already signed-in Aside profile and are served by the same
 pool, but their login remains in Aside.
 
+ABKit members (`"browser": "abkit"`) run [ABKit](https://github.com/stencil-hq/abkit),
+the WebKit host that omp and Tern install at `~/.o2/lib/abkit` (protocol
+revision 2 or later; install it with `curl -fsSL https://stencil.so/abkit.sh | sh`).
+All ABKit members of a pool share one data dir, by default
+`<config-dir>/provider/pools/<pool-id>/abkit-data`, each in its own named
+profile: the account ID unless `profile` names another. On macOS,
+`provider login --pool <file> --account <id>` shows that profile in ABKit's
+ABView window at Google's sign-in page with the address filled in; sign in
+there, then close the window. Passkeys are unavailable in ABKit, so sign in
+with a password or phone confirmation. Stop a pool that serves the same data
+dir before signing in, as with a Chromium profile. Concurrent turns for the
+same account share one ABHost. Each turn has its own tabs. Canceling one
+turn leaves the other tabs open until their replies finish.
+
 `validate` checks strict JSON, identifiers, duplicate accounts, proxy references,
 resolved secret variables, installed executables and profile isolation without
 creating directories, changing permissions, claiming profiles or contacting
@@ -65,7 +79,7 @@ still applies. Pool aliases are labels, not user authentication.
 
 A pool configuration replaces single-account binding flags and environment
 variables. Remove `GEMINATION_BROWSER*`, `GEMINATION_CHROME_BIN`,
-`GEMINATION_GOOGLE_ACCOUNT` and `GEMINATION_ASIDE_*` binding settings before
+`GEMINATION_GOOGLE_ACCOUNT`, `GEMINATION_ASIDE_*` and `GEMINATION_ABKIT_*` binding settings before
 starting a pool. Shared traffic/token settings still apply to all members.
 `GEMINATION_PROVIDER_POOL` may provide the file path instead of `--pool`.
 `--profile` / `--config-dir` continue to select Gemination's configuration
@@ -94,6 +108,10 @@ resolved startup payloads are limited to 1 MiB.
 | Chromium `proxy` | Alias from `proxies`; omit for the default network route |
 | Aside `asideProfile` | Existing Aside profile ID; cannot be combined with Chromium/proxy fields |
 | Aside `asideBin` | Optional installed Aside executable path/name |
+| ABKit `browser` | `abkit`; no proxy, headless, Chromium or Aside field |
+| ABKit `profile` | Optional profile name in the data dir (identifier grammar); defaults to the account `id`; distinct per data dir, compared as the file system compares folder names |
+| ABKit `dataDir` | Optional absolute, dedicated data dir; members may share one, but it may not overlap a Chromium profile or another data dir |
+| ABKit `executable` | Optional `ABHost` path; defaults to `~/.o2/lib/abkit/ABHost` |
 
 Disabled members are schema-checked but do not need installed executables or
 resolved secrets until explicitly selected for login or enabled. Unknown proxy

@@ -252,6 +252,56 @@ test("an explicit Chromium selection starts the CDP gateway with the CLI-selecte
   expect(env).not.toHaveProperty("GEMINATION_PROVIDER_ADMIN_TOKEN");
 }, 30_000);
 
+test("an explicit ABKit selection starts the gateway with the ABKit driver, its claimed data dir and named profile", () => {
+  const directory = cacheDamagedStockRelease();
+  const report = join(root, "abkit.json");
+  const dataDir = join(root, "abkit-data");
+  makeMockCli(directory, browserFilename, `
+    require('node:fs').writeFileSync(${JSON.stringify(report)}, JSON.stringify(process.env));
+  `);
+  const result = run(["serve", "--port", "8196", "--browser", "abkit", "--browser-bin", process.execPath, "--browser-profile-dir", dataDir], providerKey, {
+    GEMINATION_GOOGLE_ACCOUNT: "Fixture@example.test", GEMINATION_ABKIT_PROFILE: "work", GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "1",
+    // A bare GEMINATION_CHROME_BIN names the Studio window's browser, not the gateway's.
+    GEMINATION_CHROME_BIN: join(root, "missing"),
+  });
+  expect({ code: result.exitCode, stderr: result.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+  const env = JSON.parse(readFileSync(report, "utf8"));
+  expect(env).toMatchObject({ GEMINATION_BROWSER: "abkit", GEMINATION_ABKIT_BIN: process.execPath, GEMINATION_ABKIT_DATA_DIR: dataDir,
+    GEMINATION_ABKIT_PROFILE: "work", GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "1", GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test", GEMINATION_DRIVER_PATH: join(repo, "src", "abkit-driver.ts") });
+  for (const name of ["GEMINATION_CHROME_BIN", "GEMINATION_BROWSER_PROFILE_DIR", "GEMINATION_BROWSER_HEADLESS", "GEMINATION_ASIDE_PROFILE"]) expect(env).not.toHaveProperty(name);
+  expect(readFileSync(join(dataDir, profileMarker), "utf8")).toBe(dataDir + "\nabkit\n");
+}, 30_000);
+
+test("an ABKit gateway names a default profile and data dir and refuses settings it cannot honour", () => {
+  const directory = cacheDamagedStockRelease();
+  const report = join(root, "abkit.json");
+  makeMockCli(directory, browserFilename, `
+    require('node:fs').writeFileSync(${JSON.stringify(report)}, JSON.stringify(process.env));
+  `);
+  const flags = ["serve", "--browser", "abkit", "--browser-bin", process.execPath];
+  const account = { GEMINATION_GOOGLE_ACCOUNT: "fixture@example.test" };
+  expect(run(flags, providerKey, account).exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(report, "utf8"))).toMatchObject({ GEMINATION_ABKIT_DATA_DIR: join(root, "abkit-data"), GEMINATION_ABKIT_PROFILE: "gemination" });
+  for (const [args, env] of [
+    [[...flags, "--headless"], account],
+    [[...flags, "--proxy-server", "http://proxy.invalid:8080"], account],
+    [flags, { ...account, GEMINATION_ASIDE_PROFILE: "fixture-profile" }],
+    [flags, { ...account, GEMINATION_ABKIT_PROFILE: "../escape" }],
+    [flags, { ...account, GEMINATION_BROWSER_PROFILE_DIR: join(root, "chromium-profile") }],
+    [flags, { ...account, GEMINATION_BROWSER_HEADLESS: "1" }],
+    [flags, {}],
+  ] as const) {
+    rmSync(report, { force: true });
+    const refused = run(args, providerKey, env);
+    expect(refused.exitCode).toBe(1);
+    expect(existsSync(report)).toBe(false);
+  }
+  // Without --browser-bin the host is the one omp and Tern keep in ~/.o2/lib/abkit.
+  const missing = run(["serve", "--browser", "abkit"], providerKey, account);
+  expect(missing.exitCode).toBe(1);
+  expect(missing.stderr.toString()).toContain("ABKit");
+}, 30_000);
+
 // These checks spawn the CLI too. On a busy Windows runner process startup
 // alone can exceed Bun's five-second default. Keep every exit and file check.
 test("provider login never opens an automatic or default browser without choosing a gateway browser", () => {

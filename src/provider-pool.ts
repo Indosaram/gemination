@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { z } from "zod";
+import { abkitDataDirectory, abkitProfileName, findAbkitHost, type AbkitTarget } from "./abkit-settings.ts";
 import { asideBinding } from "./aside-environment.ts";
 import { browserProxyConfigSchema, browserProxyEnvironment, resolveBrowserProxy } from "./browser-proxy.ts";
 import { canonicalizePath, foldForComparison, normalizeWin32ComparisonPath } from "./canonical-path.ts";
@@ -26,18 +27,26 @@ const asideAccount = z.object({
   ...common, asideProfile: asideBinding.shape.GEMINATION_ASIDE_PROFILE,
   asideBin: executable.optional(),
 }).strict();
+// The members of one data dir share one ABKit store, each in its own profile
+// (the account ID unless named).
+const abkitAccount = z.object({
+  ...common, browser: z.literal("abkit"), executable: executable.optional(), dataDir: path.optional(), profile: abkitProfileName.optional(),
+}).strict();
 const configSchema = z.object({
   version: z.literal(1), id: identifier,
   maxConcurrentPerEgress: z.number().int().min(1).max(32).default(1),
   proxies: z.record(identifier, browserProxyConfigSchema).default({}),
-  accounts: z.array(z.union([chromiumAccount, asideAccount])).min(1).max(32),
+  accounts: z.array(z.union([chromiumAccount, abkitAccount, asideAccount])).min(1).max(32),
 }).strict();
+const distinctAbkitProfiles = "Provider pool accounts must use distinct ABKit profiles.";
+const distinctDirectories = "Provider pool browser profiles must be distinct, non-nested directories.";
 export type ProviderPoolConfig = z.infer<typeof configSchema>;
 export interface ProviderPoolMember {
   readonly id: string;
   readonly driverPath: string;
   readonly binding: Readonly<Record<string, string>>;
   readonly launch?: ChromiumLaunch;
+  readonly abkit?: AbkitTarget;
 }
 export interface ProviderPoolBootstrap {
   readonly version: 1;
@@ -111,12 +120,17 @@ export async function parseProviderPool(source: string): Promise<ProviderPoolCon
   if (!parsed.success) throw new ProviderError("Invalid provider pool configuration. Check version, IDs, account fields and proxy environment references; unknown fields are not accepted.");
   const config = parsed.data;
   if (Object.keys(config.proxies).length > 32) throw new ProviderError("A provider pool supports at most 32 proxy definitions.");
-  const ids = new Set<string>(), emails = new Set<string>(), asides = new Set<string>();
+  const ids = new Set<string>(), emails = new Set<string>(), asides = new Set<string>(), abkits = new Set<string>();
   for (const account of config.accounts) {
     if (ids.has(account.id)) throw new ProviderError("Provider pool account IDs must be unique.");
     if (emails.has(account.email)) throw new ProviderError("Provider pool Google account email addresses must be unique.");
     ids.add(account.id); emails.add(account.email);
-    if ("browser" in account) {
+    if ("browser" in account && account.browser === "abkit") {
+      // As written here; serving compares the resolved folders too.
+      const profile = JSON.stringify([account.dataDir ?? null, account.profile ?? account.id]);
+      if (abkits.has(profile)) throw new ProviderError(distinctAbkitProfiles);
+      abkits.add(profile);
+    } else if ("browser" in account) {
       if (account.proxy && !Object.hasOwn(config.proxies, account.proxy)) throw new ProviderError(`Pool account ${account.id} references an undefined proxy.`);
     } else {
       if (asides.has(account.asideProfile)) throw new ProviderError("Provider pool accounts must use distinct Aside profiles.");
@@ -167,12 +181,48 @@ export function prepareProviderPool(
     ? config.accounts.filter(account => account.enabled !== false)
     : config.accounts.filter(account => account.id === options.accountId);
   if (!selected.length) throw new ProviderError("The selected provider pool account does not exist.");
-  const profiles: string[] = [];
+  // Resolved directories: Chromium profiles and ABKit data dirs never overlap,
+  // and ABKit members share a data dir only as equals.
+  const directories: { readonly identity: string; readonly abkit: boolean }[] = [];
+  // Every ABKit member owns its profile, enabled or not: a login selects only
+  // its own member and must not open another member's folder. A profile is a
+  // folder of its data dir, so names compare as the file system compares them.
+  const defaultDataDir = join(configDir, "provider", "pools", config.id, "abkit-data");
+  const abkitProfiles = new Set<string>();
+  for (const account of config.accounts) {
+    if (!("browser" in account) || account.browser !== "abkit") continue;
+    let profile: string;
+    try { profile = profileIdentity(join(profileIdentity(resolve(account.dataDir ?? defaultDataDir)), account.profile ?? account.id)); }
+    catch { throw new ProviderError(`Pool account ${account.id}: cannot resolve the dedicated profile directory.`); }
+    if (abkitProfiles.has(profile)) throw new ProviderError(distinctAbkitProfiles);
+    abkitProfiles.add(profile);
+  }
+  const claimDirectory = (id: string, path: string, abkit: boolean) => {
+    let identity: string;
+    try { identity = profileIdentity(path); }
+    catch { throw new ProviderError(`Pool account ${id}: cannot resolve the dedicated profile directory.`); }
+    if (directories.some(other => (identity === other.identity && !(abkit && other.abkit)) ||
+        identity.startsWith(other.identity + sep) || other.identity.startsWith(identity + sep))) {
+      throw new ProviderError(distinctDirectories);
+    }
+    directories.push({ identity, abkit });
+    return identity;
+  };
   let members: ProviderPoolMember[] = selected.map(account => {
     const base = {
       GEMINATION_GOOGLE_ACCOUNT: account.email,
       ...(account.modeId === undefined ? {} : { GEMINATION_ASIDE_MODE_ID: account.modeId }),
     };
+    if ("browser" in account && account.browser === "abkit") {
+      const binary = findAbkitHost(account.executable, environment);
+      if (!binary) throw new ProviderError(`Pool account ${account.id}: install ABKit (https://stencil.so/abkit.sh) or set executable to its ABHost.`);
+      const abkit: AbkitTarget = { executable: resolve(binary), dataDir: resolve(account.dataDir ?? defaultDataDir), profile: account.profile ?? account.id };
+      claimDirectory(account.id, abkit.dataDir, true);
+      return { id: account.id, driverPath: join(import.meta.dir, "abkit-driver.ts"), abkit, binding: {
+        ...base, GEMINATION_BROWSER: "abkit", GEMINATION_ABKIT_BIN: abkit.executable, GEMINATION_ABKIT_DATA_DIR: abkit.dataDir,
+        GEMINATION_ABKIT_PROFILE: abkit.profile, ...(unsafeProfileLocation() ? { GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: "1" } : {}),
+      } };
+    }
     if (!("browser" in account)) {
       const binary = Bun.which(account.asideBin ?? "aside", { PATH: environment.PATH });
       if (!binary) throw new ProviderError(`Pool account ${account.id}: install Aside or set asideBin to its executable.`);
@@ -186,13 +236,7 @@ export function prepareProviderPool(
     const binary = findChromium({ kind: account.browser, override: account.executable }, environment);
     if (!binary) throw new ProviderError(`Pool account ${account.id}: install the selected browser or set executable.`);
     const profileDir = account.profileDir ?? join(configDir, "provider", "pools", config.id, account.id, "browser-profile");
-    let identity: string;
-    try { identity = profileIdentity(profileDir); }
-    catch { throw new ProviderError(`Pool account ${account.id}: cannot resolve the dedicated profile directory.`); }
-    if (profiles.some(other => identity === other || identity.startsWith(other + sep) || other.startsWith(identity + sep))) {
-      throw new ProviderError("Provider pool browser profiles must be distinct, non-nested directories.");
-    }
-    profiles.push(identity);
+    claimDirectory(account.id, profileDir, false);
     const proxy = account.proxy === undefined ? undefined : resolveBrowserProxy(config.proxies[account.proxy]!, environment);
     const launch: ChromiumLaunch = { executable: resolve(binary), profileDir: resolve(profileDir), headless: account.headless ?? false, ...(proxy ? { proxy } : {}) };
     return { id: account.id, driverPath: join(import.meta.dir, "chromium-driver.ts"), launch, binding: {
@@ -204,7 +248,10 @@ export function prepareProviderPool(
   });
   // Read-only checks cover daily profiles and ownership as well as aliases.
   // Resolve every selected member and secret before making any profile changes.
+  const withDataDir = (member: ProviderPoolMember, abkit: AbkitTarget, dataDir: string): ProviderPoolMember =>
+    ({ ...member, abkit: { ...abkit, dataDir }, binding: { ...member.binding, GEMINATION_ABKIT_DATA_DIR: dataDir } });
   members = members.map(member => {
+    if (member.abkit) return withDataDir(member, member.abkit, abkitDataDirectory(member.abkit.dataDir, { checkOnly: true }));
     if (!member.launch) return member;
     const profileDir = dedicatedDirectory(member.launch.profileDir, member.launch.executable, {
       checkOnly: true, requireOwned: member.binding.GEMINATION_BROWSER === "ego-lite" && options.accountId === undefined,
@@ -212,6 +259,8 @@ export function prepareProviderPool(
     return { ...member, launch: { ...member.launch, profileDir }, binding: { ...member.binding, GEMINATION_BROWSER_PROFILE_DIR: profileDir } };
   });
   if (options.claimProfiles) members = members.map(member => {
+    // Members that share a data dir claim it once; the next finds the claim.
+    if (member.abkit) return withDataDir(member, member.abkit, abkitDataDirectory(member.abkit.dataDir));
     if (!member.launch) return member;
     const profileDir = dedicatedDirectory(member.launch.profileDir, member.launch.executable, {
       requireOwned: member.binding.GEMINATION_BROWSER === "ego-lite",
