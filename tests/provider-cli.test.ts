@@ -249,12 +249,14 @@ test("an explicit Chromium selection starts the CDP gateway with the CLI-selecte
   expect(env).not.toHaveProperty("GEMINATION_PROVIDER_ADMIN_TOKEN");
 }, 30_000);
 
+// These checks spawn the CLI too. On a busy Windows runner process startup
+// alone can exceed Bun's five-second default. Keep every exit and file check.
 test("provider login never opens an automatic or default browser without choosing a gateway browser", () => {
   const result = run(["login"], "", { GEMINATION_CHROME_BIN: process.execPath });
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).toContain("--browser");
   expect(existsSync(join(root, "browser-profile"))).toBe(false);
-});
+}, 30_000);
 
 test("a Chromium gateway refuses an existing unowned profile without changing it", () => {
   const profileDir = join(root, "daily");
@@ -264,7 +266,7 @@ test("a Chromium gateway refuses an existing unowned profile without changing it
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).toContain("existing browser profile");
   expect(readdirSync(profileDir)).toEqual(["Local State"]);
-});
+}, 30_000);
 
 test("a Chromium gateway keeps a new or empty dedicated directory private and refuses it once other users can open it again", () => {
   const profile = join(root, "shared");
