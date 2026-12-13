@@ -1200,6 +1200,112 @@ console.log("written");`;
     }
   });
 
+  test("wait_process handles early exit, untilPattern match, and timeout", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      // 1. Happy path: early exit
+      const exitProc = parseToolJson(
+        await client.callTool({
+          name: "start_process",
+          arguments: { command: "bun -e 'console.log(\"done-early\")'" },
+        }),
+      );
+      const exitWaitRaw = await client.callTool({
+        name: "wait_process",
+        arguments: { id: String(exitProc.id), timeoutMs: 5_000 },
+      });
+      expect(exitWaitRaw.isError).not.toBe(true);
+      const exitWait = parseToolJson(exitWaitRaw);
+      expect(exitWait.waitReason).toBe("exited");
+      expect((exitWait.info as { status: string; exitCode: number }).status).toBe("exited");
+      expect((exitWait.info as { status: string; exitCode: number }).exitCode).toBe(0);
+      expect(String(exitWait.stdoutChunk)).toContain("done-early");
+
+      // 2. untilPattern match path
+      const patternProc = parseToolJson(
+        await client.callTool({
+          name: "start_process",
+          arguments: {
+            command: "bun -e 'setTimeout(() => console.log(\"SERVER_READY:3000\"), 80); setTimeout(() => {}, 10000);'",
+          },
+        }),
+      );
+      const patternId = String(patternProc.id);
+      try {
+        const patternWaitRaw = await client.callTool({
+          name: "wait_process",
+          arguments: { id: patternId, timeoutMs: 5_000, untilPattern: "SERVER_READY:\\d+" },
+        });
+        expect(patternWaitRaw.isError).not.toBe(true);
+        const patternWait = parseToolJson(patternWaitRaw);
+        expect(patternWait.waitReason).toBe("pattern_matched");
+        expect(patternWait.matchedPattern).toBe("SERVER_READY:\\d+");
+        expect(String(patternWait.stdoutChunk)).toContain("SERVER_READY:3000");
+      } finally {
+        await client.callTool({ name: "stop_process", arguments: { id: patternId, force: true } });
+      }
+
+      // 3. timeout path
+      const slowProc = parseToolJson(
+        await client.callTool({
+          name: "start_process",
+          arguments: { command: "bun -e 'setTimeout(() => {}, 10000)'" },
+        }),
+      );
+      const slowId = String(slowProc.id);
+      try {
+        const timeoutWaitRaw = await client.callTool({
+          name: "wait_process",
+          arguments: { id: slowId, timeoutMs: 500 },
+        });
+        expect(timeoutWaitRaw.isError).not.toBe(true);
+        const timeoutWait = parseToolJson(timeoutWaitRaw);
+        expect(timeoutWait.waitReason).toBe("timeout");
+        expect((timeoutWait.info as { status: string }).status).toBe("running");
+      } finally {
+        await client.callTool({ name: "stop_process", arguments: { id: slowId, force: true } });
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("run_command blocks standalone sleep >= 10s but allows short sleep and compound sleep commands", async () => {
+    const { client, close } = await connectTestClient();
+    try {
+      const started = Date.now();
+      const blockedRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "sleep 45" },
+      });
+      const elapsedMs = Date.now() - started;
+      expect(blockedRaw.isError).toBe(true);
+      expect(elapsedMs).toBeLessThan(50);
+      const blockedBody = parseToolJson(blockedRaw);
+      expect(String(blockedBody.error)).toContain("wait_process");
+
+      const shortRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "sleep 2" },
+      });
+      expect(shortRaw.isError).not.toBe(true);
+      const shortBody = parseToolJson(shortRaw);
+      expect(shortBody.exitCode).toBe(0);
+
+      const compoundRaw = await client.callTool({
+        name: "run_command",
+        arguments: { command: "echo a && sleep 1 && echo b" },
+      });
+      expect(compoundRaw.isError).not.toBe(true);
+      const compoundBody = parseToolJson(compoundRaw);
+      expect(compoundBody.exitCode).toBe(0);
+      expect(String(compoundBody.stdout)).toContain("a");
+      expect(String(compoundBody.stdout)).toContain("b");
+    } finally {
+      await close();
+    }
+  });
+
   test("a running MCP client keeps folder approvals pinned after a directory is replaced", async () => {
     const base = realpathSync(workspaceDir);
     const pinned = join(base, "approved");
