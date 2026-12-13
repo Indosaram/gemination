@@ -347,6 +347,11 @@ export function resolveSafePath(
   return canonicalTarget;
 }
 
+// A command run by this server is its child: stopping the Gemination service kills the shell
+// before any follow-up `bootstrap`/`start` runs, leaving the service unloaded for good.
+const SELF_SERVICE_STOP_REASON =
+  "Stopping or unloading the Gemination service from inside Gemination kills this server before it can come back. Restart it in place instead: `launchctl kickstart -k gui/$(id -u)/com.gemination.agent` (macOS) or `systemctl --user restart gemination` (Linux).";
+
 const CATASTROPHIC_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
     pattern: /(^|[;&|\s])(?:[^\s;&|]*\/)?rm\s+[^\n]*(?:-[a-zA-Z]*[rR][a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*[rR]|-[a-zA-Z]*[rR][a-zA-Z]*\s+-[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*[rR]|--recursive\b[^\n]*--force\b|--force\b[^\n]*--recursive\b)[^\n]*(\s+\/+(\*|\s|$)|["']?~\/?["']?(\s|$)|["']?\$\{?HOME\}?\/?["']?(\s|$))/,
@@ -387,6 +392,14 @@ const CATASTROPHIC_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> 
   {
     pattern: /(^|[;&|\s])(format\s+[a-zA-Z]:|diskpart\b|Stop-Computer\b|Restart-Computer\b)/i,
     reason: "Destructive Windows disk or power command is blocked",
+  },
+  {
+    pattern: /(^|[;&|\s])launchctl\s+(bootout|unload|remove|stop)\b[^\n;&|]*\bcom\.gemination\.agent\b/,
+    reason: SELF_SERVICE_STOP_REASON,
+  },
+  {
+    pattern: /(^|[;&|\s])systemctl\s+[^\n;&|]*\b(stop|kill|disable\s+--now)\b[^\n;&|]*\bgemination\b/,
+    reason: SELF_SERVICE_STOP_REASON,
   },
 ];
 
