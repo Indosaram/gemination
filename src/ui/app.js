@@ -50,6 +50,36 @@
   const composerRootSelect = document.getElementById("composerRootSelect");
   const studioChatInput = document.getElementById("studioChatUrl");
   const composerCopiedPrompt = document.getElementById("composerCopiedPrompt");
+  const starPopupEl = document.getElementById("starPromptPopup");
+  const STAR_STORAGE_KEY = "gemination-star-prompt-v1";
+  let starPromptScheduled = false;
+
+  function isStarDismissed() {
+    try {
+      return localStorage.getItem(STAR_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function dismissStarPopup() {
+    try {
+      localStorage.setItem(STAR_STORAGE_KEY, "1");
+    } catch {
+      /* private mode */
+    }
+    if (starPopupEl) starPopupEl.hidden = true;
+  }
+
+  function maybeShowStarPopup() {
+    if (!starPopupEl || starPromptScheduled || isStarDismissed()) return;
+    starPromptScheduled = true;
+    setTimeout(() => {
+      if (!isStarDismissed()) {
+        starPopupEl.hidden = false;
+      }
+    }, 1200);
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -1280,6 +1310,7 @@
       if (request < lastAppliedStatusRequest) return;
       lastAppliedStatusRequest = request;
       renderStatus(data);
+      maybeShowStarPopup();
     } catch {
       if (request < lastAppliedStatusRequest) return;
       lastAppliedStatusRequest = request;
@@ -1727,6 +1758,9 @@
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeMobileDrawer(true);
+      if (starPopupEl && !starPopupEl.hidden) {
+        dismissStarPopup();
+      }
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
       e.preventDefault();
@@ -1740,6 +1774,11 @@
         switchView(views[idx]);
       }
     }
+  });
+
+  ["starPopupCta", "starPopupDismiss", "starPopupClose", "topbarStarLink"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("click", dismissStarPopup);
   });
 
   // Language switcher

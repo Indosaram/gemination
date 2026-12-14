@@ -1439,3 +1439,83 @@ td {
   color: var(--faint);
   word-break: break-all;
 }
+
+.ico-star {
+  color: var(--amber);
+}
+
+.topbar-star {
+  text-decoration: none;
+}
+
+.btn-primary .ico-star {
+  color: currentColor;
+}
+
+.star-popup {
+  position: fixed;
+  inset-inline-end: 18px;
+  bottom: 18px;
+  z-index: 35;
+  width: min(340px, calc(100vw - 32px));
+  padding: 14px 15px;
+  border-radius: var(--r-md);
+  background: var(--card);
+  border: 1px solid var(--edge);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.star-popup[hidden] {
+  display: none !important;
+}
+
+.star-popup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.star-popup-head strong {
+  flex: 1 1 auto;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.star-popup-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--r-sm);
+  background: var(--amber-wash);
+  border: 1px solid var(--amber-edge);
+  flex: 0 0 auto;
+}
+
+.star-popup-close {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+}
+
+.star-popup-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--soft);
+}
+
+.star-popup-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.star-popup-actions a {
+  text-decoration: none;
+}

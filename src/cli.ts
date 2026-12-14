@@ -79,6 +79,8 @@ import {
 import { normalizeCustomPublicUrl, promptTunnelSelection } from "./tunnel-selector.ts";
 import type { GeminationConfig, TailscaleFunnelPort } from "./types.ts";
 
+const GEMINATION_REPO_URL = "https://github.com/remorser58/gemination";
+
 export interface ParsedArgs {
   command: string;
   subArgs: string[];
@@ -1269,7 +1271,10 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
   console.log("   * 참고: 한국 리전 등 웹 맞춤 앱 미지원 시 -> bun run connect gemini-cli (터널 불필요)");
   console.log("============================================================");
   if (Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY)) {
-    console.log(" 단축키: [c] URL 복사 | [p] 새 PIN 발급 | [d] Studio UI 열기 | [g] Gemini 열기 | [r] 토큰 즉시 폐기 | [q/Ctrl+C] 종료");
+    if (!hasConfig && !isServiceMode) {
+      console.log(` ★ Gemination이 도움이 되셨다면 Star로 응원해 주세요: ${GEMINATION_REPO_URL} ([s] 키로 열기)`);
+    }
+    console.log(" 단축키: [c] URL 복사 | [p] 새 PIN 발급 | [d] Studio UI 열기 | [g] Gemini 열기 | [s] GitHub Star | [r] 토큰 즉시 폐기 | [q/Ctrl+C] 종료");
   }
   console.log(" Press Ctrl+C to stop.");
 
@@ -1295,6 +1300,10 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
     onOpenGemini: () => {
       const opened = openInBrowser(GEMINI_WEB_URL);
       console.log(opened ? `[Gemini Web 열기] ${GEMINI_WEB_URL}` : GEMINI_WEB_URL);
+    },
+    onOpenStar: () => {
+      const opened = openInBrowser(GEMINATION_REPO_URL);
+      console.log(opened ? `[GitHub Star 열기] ${GEMINATION_REPO_URL}` : GEMINATION_REPO_URL);
     },
     onRevokeAll: () => {
       const revoked = oauth.revokeAllTokens();
