@@ -399,9 +399,25 @@ Because Gemini Web strips the language label of code blocks, the gateway creates
 
 Running `bun run provider serve` without a browser binding (`GEMINATION_BROWSER`, `GEMINATION_ASIDE_PROFILE`, `GEMINATION_GOOGLE_ACCOUNT`) starts the default `gemini-web2api-go` v4.33.0 gateway. On the first run it downloads the binary for your OS and CPU and verifies its SHA-256 before every run. Accounts and the database are kept in the Gemination config folder's `provider/`. To use the account registration screen at `http://127.0.0.1:8083/admin`, set `GEMINATION_PROVIDER_ADMIN_TOKEN` to a value different from the API key before starting; if omitted, a random admin token is generated on each run. Once registration is done, select an ID from the model list. [Upstream release](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT notice](providers/gemini-web2api-go/LICENSE)
 
-### Client connection
+### Client connection (Tri-Protocol + 1-Command `connect` / `launch` / `relay`)
 
-In an OpenAI-compatible client, enter Base URL `http://127.0.0.1:8083/v1` and the value you set in `GEMINATION_PROVIDER_API_KEY`. The model listing and chat paths are `/v1/models` and `/v1/chat/completions` respectively.
+The browser gateway (`gemination provider build-browser && gemination provider serve`) serves **OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), and Gemini/Vertex (`/v1beta/models*`, `/v1beta1/projects/.../models/*`)** without touching personal browser Keychains/Cookies, without allowing `?key=` URL query authentication, and without writing plaintext API keys to client configs.
+
+```sh
+# Preview or write managed client entries (no plaintext API keys written)
+bun run provider connect
+bun run provider connect codex --write
+bun run provider connect opencode --write
+
+# Launch clients cleanly without mutating global credentials
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude --model gemini-web
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+
+# Install quota-saving async Gemini Web MCP + subagent relay (Antigravity & Claude Code)
+bun run provider relay install --target all
+```
 
 ```sh
 curl --fail --silent --show-error \

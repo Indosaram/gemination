@@ -61,9 +61,9 @@ func TestCapabilitiesRequireAuthenticationWithoutStartingBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	if caps.Object != "gemination.capabilities" || caps.Backend != "browser" || caps.Version != 1 ||
-		!caps.Protocols["chat_completions"].Supported || caps.Protocols["responses"].Supported ||
-		caps.Protocols["anthropic_messages"].Supported || caps.Protocols["gemini_generate_content"].Supported {
-		t.Fatalf("capabilities confuse the browser and stock gateways: %s", body)
+		!caps.Protocols["chat_completions"].Supported || !caps.Protocols["responses"].Supported ||
+		!caps.Protocols["anthropic_messages"].Supported || !caps.Protocols["gemini_generate_content"].Supported {
+		t.Fatalf("capabilities report incorrect protocol support: %s", body)
 	}
 	if caps.ToolCalling.Implementation != "prompt_emulation" || caps.ToolCalling.ExecutionOwner != "client" ||
 		caps.ToolCalling.NativeSchema || caps.Streaming.Delivery != "buffered" || caps.Streaming.TokenStreaming ||

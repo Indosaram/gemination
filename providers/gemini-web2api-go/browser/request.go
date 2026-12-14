@@ -57,37 +57,103 @@ type streamOptions struct {
 }
 
 type submission struct {
-	model             string
-	prompt            string
-	stream            bool
-	includeUsage      bool
-	trackConversation bool
-	tools             toolPolicy
-	responseFormat    *responseFormat
-	effort            string
-	history           []requestMessage
-	formatted         []map[string]any
-	scope             continuationKey
-	results           []map[string]any
-	preserveContext   bool
+	model               string
+	prompt              string
+	stream              bool
+	includeUsage        bool
+	trackConversation   bool
+	tools               toolPolicy
+	responseFormat      *responseFormat
+	effort              string
+	allowEffortFallback bool
+	modelFamilyFallback string
+	responder           protocolResponder
+	history             []requestMessage
+	formatted           []map[string]any
+	scope               continuationKey
+	results             []map[string]any
+	preserveContext     bool
 }
 
-func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiError) {
+func (s submission) protocol() protocolResponder {
+	if s.responder != nil {
+		return s.responder
+	}
+	return openAIChatResponder{}
+}
+
+func readBoundedRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, *apiError) {
 	body := http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	defer body.Close()
 	data, err := io.ReadAll(body)
 	if err != nil {
 		var sizeError *http.MaxBytesError
 		if errors.As(err, &sizeError) {
-			return submission{}, &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds the byte limit."}
+			return nil, &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds the byte limit."}
 		}
-		return submission{}, invalidRequest("Unable to read request body.")
+		return nil, invalidRequest("Unable to read request body.")
+	}
+	return data, nil
+}
+
+func readSubmission(w http.ResponseWriter, r *http.Request) (submission, *apiError) {
+	data, problem := readBoundedRequestBody(w, r)
+	if problem != nil {
+		return submission{}, problem
 	}
 	s, problem := parseSubmission(data)
 	if enabled, _ := r.Context().Value(managedContextKey{}).(bool); enabled {
 		s.preserveContext = true
 	}
 	return s, problem
+}
+
+func buildSubmissionFromMessages(
+	model string,
+	effort string,
+	allowEffortFallback bool,
+	modelFamilyFallback string,
+	responder protocolResponder,
+	stream bool,
+	includeUsage bool,
+	scope continuationKey,
+	scopeOK bool,
+	tools toolPolicy,
+	rf *responseFormat,
+	history []requestMessage,
+) (submission, *apiError) {
+	messages, problem := formatMessages(history)
+	if problem != nil {
+		return submission{}, problem
+	}
+	if len(tools.allowed) != 0 {
+		tools.nonce = app.NewToolNonce()
+	}
+	results := orderToolResults(history, messages)
+	prompt := appendResponseFormatPrompt(
+		app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce, tools.allowParallel),
+		rf,
+	)
+	if strings.TrimSpace(prompt) == "" {
+		return submission{}, invalidRequest("Messages must contain text or tool calls.")
+	}
+	return submission{
+		model:               model,
+		prompt:              prompt,
+		stream:              stream,
+		includeUsage:        includeUsage,
+		trackConversation:   scopeOK && len(history) > 0,
+		tools:               tools,
+		responseFormat:      rf,
+		effort:              effort,
+		allowEffortFallback: allowEffortFallback,
+		modelFamilyFallback: modelFamilyFallback,
+		responder:           responder,
+		history:             history,
+		formatted:           messages,
+		scope:               scope,
+		results:             results,
+	}, nil
 }
 
 func parseSubmission(data []byte) (submission, *apiError) {
@@ -102,41 +168,25 @@ func parseSubmission(data []byte) (submission, *apiError) {
 	if strictJSON(request.Messages, &history) != nil {
 		return submission{}, invalidRequest("Messages must be a non-empty array of chat messages.")
 	}
-	messages, problem := formatMessages(history)
-	if problem != nil {
-		return submission{}, problem
-	}
 	tools, problem := parseTools(request)
 	if problem != nil {
 		return submission{}, problem
 	}
-	if len(tools.allowed) != 0 {
-		tools.nonce = app.NewToolNonce()
-	}
-	results := orderToolResults(history, messages)
-	prompt := appendResponseFormatPrompt(
-		app.FormatPrompt(messages, tools.definitions, tools.choice, tools.nonce, tools.allowParallel),
-		request.ResponseFormat,
-	)
-	if strings.TrimSpace(prompt) == "" {
-		return submission{}, invalidRequest("Messages must contain text or tool calls.")
-	}
 	scope, scopeOK := continuationScope(data)
-	s := submission{
-		model:             request.Model,
-		prompt:            prompt,
-		stream:            request.Stream,
-		includeUsage:      request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
-		trackConversation: scopeOK && len(history) > 0,
-		tools:             tools,
-		responseFormat:    request.ResponseFormat,
-		effort:            request.ReasoningEffort,
-		history:           history,
-		formatted:         messages,
-		scope:             scope,
-		results:           results,
-	}
-	return s, nil
+	return buildSubmissionFromMessages(
+		request.Model,
+		request.ReasoningEffort,
+		false,
+		"",
+		openAIChatResponder{},
+		request.Stream,
+		request.StreamOptions != nil && request.StreamOptions.IncludeUsage,
+		scope,
+		scopeOK,
+		tools,
+		request.ResponseFormat,
+		history,
+	)
 }
 
 func (r chatRequest) checkOptions() *apiError {

@@ -97,6 +97,17 @@ func (g *gateway) handler() http.Handler {
 	mux.HandleFunc("GET /v1/models/{id}", g.authenticated(g.getModel))
 	mux.HandleFunc("GET /v1/capabilities", g.authenticated(g.capabilities))
 	mux.HandleFunc("POST /v1/chat/completions", g.authenticated(g.idempotentCompletion))
+	mux.HandleFunc("POST /v1/responses", g.authenticated(g.idempotentResponses))
+	mux.HandleFunc("POST /v1/messages", g.authenticatedAnthropic(g.idempotentAnthropic))
+	mux.HandleFunc("POST /v1/messages/count_tokens", g.authenticatedAnthropic(g.anthropicCountTokens))
+	mux.HandleFunc("GET /v1beta/models", g.authenticatedGemini(g.listGeminiModels))
+	mux.HandleFunc("GET /v1beta/models/{id}", g.authenticatedGemini(g.getGeminiModel))
+	mux.HandleFunc("POST /v1beta/models/{tail...}", g.authenticatedGemini(g.handleGeminiTail))
+	mux.HandleFunc("GET /v1beta1/models", g.authenticatedGemini(g.listGeminiModels))
+	mux.HandleFunc("GET /v1beta1/models/{id}", g.authenticatedGemini(g.getGeminiModel))
+	mux.HandleFunc("POST /v1beta1/models/{tail...}", g.authenticatedGemini(g.handleGeminiTail))
+	mux.HandleFunc("POST /v1beta1/projects/{project}/locations/{location}/publishers/google/models/{tail...}", g.authenticatedGemini(g.handleGeminiTail))
+	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/publishers/google/models/{tail...}", g.authenticatedGemini(g.handleGeminiTail))
 	g.registerMemoryRoutes(mux)
 	mux.HandleFunc("POST /v1/sessions/{session}/chat/completions", g.authenticated(func(w http.ResponseWriter, r *http.Request) { g.managedCompletion(w, r, g.complete, "") }))
 	g.registerSessionReads(mux, g.listModels, g.getModel, g.capabilities)
@@ -132,23 +143,53 @@ func (g *gateway) fitPrompt(request submission, rawPrompt string, receipt *conti
 	return "", nil, compactionResult{}, promptTooLongError(g.maxPromptBytes)
 }
 
+func (g *gateway) idempotentResponses(w http.ResponseWriter, r *http.Request) {
+	g.withProtocolIdempotency(w, r, responsesResponder{}, func(w http.ResponseWriter, r *http.Request) {
+		g.completeWithParser(w, r, responsesResponder{}, readResponsesSubmission)
+	}, "")
+}
+
+func (g *gateway) idempotentAnthropic(w http.ResponseWriter, r *http.Request) {
+	g.withProtocolIdempotency(w, r, anthropicResponder{}, func(w http.ResponseWriter, r *http.Request) {
+		g.completeWithParser(w, r, anthropicResponder{}, readAnthropicSubmission)
+	}, "")
+}
+
 func (g *gateway) complete(w http.ResponseWriter, r *http.Request) {
-	request, problem := readSubmission(w, r)
+	g.completeWithParser(w, r, openAIChatResponder{}, readSubmission)
+}
+
+func (g *gateway) completeWithParser(
+	w http.ResponseWriter,
+	r *http.Request,
+	responder protocolResponder,
+	parse func(http.ResponseWriter, *http.Request) (submission, *apiError),
+) {
+	if responder == nil {
+		responder = openAIChatResponder{}
+	}
+	target := w
+	if !isJournalResponse(w) {
+		if existing, ok := w.(*protocolResponseWriter); !ok || existing.responder == nil {
+			target = &protocolResponseWriter{ResponseWriter: w, responder: responder}
+		}
+	}
+	request, problem := parse(target, r)
 	if problem != nil {
-		writeAPIError(w, problem)
+		writeAPIError(target, problem)
 		return
 	}
-	g.completeRequest(w, r, request, false)
+	g.completeRequest(target, r, request, false)
 }
 
 // reserved is used only by the pool after it owns this gateway's active slot.
 func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, request submission, reserved bool) {
-	webModel, listed := g.webModel(request.model)
+	webModel, _, listed := g.webModelForSubmission(request)
 	if !listed {
 		writeAPIError(w, modelNotFound)
 		return
 	}
-	choice, problem := chooseWebModel(webModel, request.effort)
+	choice, problem := chooseWebModelForSubmission(webModel, request)
 	if problem != nil {
 		writeAPIError(w, problem)
 		return
@@ -239,7 +280,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 			writeAPIError(w, poolCooling)
 			return
 		}
-		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The dispatch marker could not be persisted. Nothing was sent.")
+		writeProtocolIdempotencyError(w, request.protocol(), http.StatusServiceUnavailable, "idempotency_store_unavailable", "The dispatch marker could not be persisted. Nothing was sent.")
 		return
 	}
 	// Journal I/O can take time. A sibling may have recorded a cooldown
@@ -267,7 +308,7 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		CooldownPath:      g.sorryPath,
 		WebModel:          choice,
 		ListModels:        listModels,
-	}, group.lease)
+	}, group.lease, request.protocol())
 	if err == nil {
 		observeJournalReply(w)
 	} else {
@@ -331,13 +372,14 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 			effectivePromptBytes = max(len(request.prompt), len(prompt))
 		}
 	}
-	msg := completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
+	responder := request.protocol()
+	msg := responder.prepareMessage(completionMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls})
 	usage, completionBytes := estimateCompletionUsage(effectivePromptBytes, msg)
 	// Rejection notes, argument normalization and suppressed parallel calls alter
 	// the public transcript. Replay it on the next request so the native web turn
 	// cannot retain calls or arguments that the client never received.
 	if !parsed.hasRejectionNote && !parsed.transcriptChanged {
-		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: parsed.calls}
+		issued := requestMessage{Role: "assistant", Content: parsed.text, ToolCalls: msg.ToolCalls}
 		replyHash := sha256.Sum256([]byte(reply.text))
 		g.stateMu.Lock()
 		before := len(g.receipts)
@@ -348,5 +390,5 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		g.stateMu.Unlock()
 	}
 	setGatewayResponseHeaders(w, sse, continuation != nil, compacted.compactedTurns)
-	writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)
+	responder.writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)
 }

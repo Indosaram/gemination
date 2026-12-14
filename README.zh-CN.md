@@ -396,9 +396,19 @@ Gemini Web 会清除代码块的语言标记，因此网关会为每次请求创
 
 在没有浏览器绑定（`GEMINATION_BROWSER`、`GEMINATION_ASIDE_PROFILE`、`GEMINATION_GOOGLE_ACCOUNT`）的情况下运行 `bun run provider serve`，会启动默认的 `gemini-web2api-go` v4.33.0 网关。首次运行会下载符合 OS 与 CPU 的二进制文件，并在每次运行前验证 SHA-256。账号与数据库保存在 Gemination 配置文件夹的 `provider/`。若要使用账号注册界面 `http://127.0.0.1:8083/admin`，请在启动前将 `GEMINATION_PROVIDER_ADMIN_TOKEN` 设为与 API 密钥不同的值；省略时，每次运行会生成随机管理令牌。完成注册后，请从模型列表选择 ID。[上游发行](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 声明](providers/gemini-web2api-go/LICENSE)
 
-### 客户端连接
+### 客户端连接（三协议 + 一键 `connect` / `launch` / `relay`）
 
-在 OpenAI 兼容客户端输入 Base URL `http://127.0.0.1:8083/v1` 与 `GEMINATION_PROVIDER_API_KEY` 中设置的值。模型查询与对话路径分别为 `/v1/models` 与 `/v1/chat/completions`。
+浏览器网关（`gemination provider build-browser && gemination provider serve`）在单个端点上同时提供 **OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）与 Gemini/Vertex（`/v1beta/models*`、`/v1beta1/projects/.../models/*`）**，不读取个人浏览器 Keychain/Cookies，拒绝 URL `?key=` 参数鉴权，也不向配置文件写入明文密钥。
+
+```sh
+bun run provider connect codex --write
+bun run provider connect opencode --write
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+bun run provider relay install --target all
+```
 
 ```sh
 curl --fail --silent --show-error \

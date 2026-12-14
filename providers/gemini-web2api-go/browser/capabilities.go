@@ -19,10 +19,18 @@ func (g *gateway) capabilityData() map[string]any {
 			"extra_model_calls": false, "api": "/v1/memory/sessions/{session}", "managed_completions": "/v1/sessions/{session}/chat/completions",
 			"session_is_authentication": false, "physical_context_expansion": false},
 		"protocols": map[string]any{
-			"chat_completions":        map[string]any{"supported": true, "path": "/v1/chat/completions"},
-			"responses":               map[string]any{"supported": false},
-			"anthropic_messages":      map[string]any{"supported": false},
-			"gemini_generate_content": map[string]any{"supported": false},
+			"chat_completions": map[string]any{"supported": true, "path": "/v1/chat/completions"},
+			"responses":        map[string]any{"supported": true, "path": "/v1/responses"},
+			"anthropic_messages": map[string]any{
+				"supported":         true,
+				"path":              "/v1/messages",
+				"count_tokens_path": "/v1/messages/count_tokens",
+			},
+			"gemini_generate_content": map[string]any{
+				"supported":   true,
+				"path":        "/v1beta/models",
+				"vertex_path": "/v1beta1/projects/{project}/locations/{location}/publishers/google/models",
+			},
 		},
 		"input_modalities":  []string{"text"},
 		"output_modalities": []string{"text"},

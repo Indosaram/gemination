@@ -9,10 +9,12 @@ import { openBoundBrowserLogin, openGeminiLoginWindow } from "./browser-launcher
 import { browserProxyEnvironment } from "./browser-proxy.ts";
 import { parseProviderPoolStatus, prepareProviderPool, readProviderPool } from "./provider-pool.ts";
 import { ensureDirSecure, resolveConfigDir } from "./config.ts";
+import { apiRoot, defaultPort, runProviderConnect, runProviderLaunch } from "./provider-clients.ts";
+import { runProviderMcpStdio, runProviderRelayWorker } from "./provider-mcp.ts";
 import { ensureGatewayBinary, ProviderError } from "./provider-release.ts";
+import { runProviderRelayCommand } from "./provider-relay.ts";
 
-const defaultPort = 8083;
-const usage = "Usage: gemination provider serve [--pool <file> | --browser <kind>] [--port <port>] | validate --pool <file> | login [--pool <file> --account <id> | --browser <kind>] | pool-status [<base-url>] | build-browser | omp [<base-url>]";
+const usage = "Usage: gemination provider serve [--pool <file> | --browser <kind>] [--port <port>] | validate --pool <file> | login [--pool <file> --account <id> | --browser <kind>] | pool-status [<base-url>] | build-browser | omp [<base-url>] | connect [<target>] [--write|--remove] | launch <claude|codex|opencode|agy> [--model <id>] [--dry-run] [-- ...args] | mcp-stdio [<base-url>] | relay [status|install|uninstall|build]";
 const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-go");
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
@@ -41,20 +43,15 @@ interface ProviderOptions extends BrowserOptions {
   readonly profile?: string;
   readonly pool?: string;
   readonly account?: string;
-}
-
-function apiRoot(value: string): string {
-  const url = URL.parse(value);
-  if (!url || url.username || url.password || url.search || url.hash) {
-    throw new ProviderError("Expected a provider URL without credentials, query, or fragment.");
-  }
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
-    throw new ProviderError("Use HTTPS or a loopback HTTP address for the provider API key.");
-  }
-  const prefix = url.pathname.replace(/\/+$/, "");
-  if (prefix && !prefix.endsWith("/v1")) throw new ProviderError("Expected an OpenAI API base URL ending in /v1.");
-  return url.origin + (prefix || "/v1");
+  readonly write?: boolean;
+  readonly remove?: boolean;
+  readonly dryRun?: boolean;
+  readonly model?: string;
+  readonly target?: string;
+  readonly output?: string;
+  readonly noMcpMerge?: boolean;
+  readonly taskFile?: string;
+  readonly passthroughArgs?: readonly string[];
 }
 
 // ABKit takes its host as --browser-bin and its data dir as
@@ -312,12 +309,129 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
   const [action, address, ...extra] = options.subArgs;
   const port = options.port ?? defaultPort;
   if (port < 1) throw new ProviderError("The provider requires a port between 1 and 65535.");
-  if (extra.length) throw new ProviderError(usage);
   const pool = options.pool ?? process.env.GEMINATION_PROVIDER_POOL;
   if (options.account !== undefined && (action !== "login" || pool === undefined)) throw new ProviderError("--account is supported only with provider login --pool.");
   if (options.pool !== undefined && !["serve", "login", "validate"].includes(action ?? "")) throw new ProviderError("--pool is supported with provider serve, login or validate.");
   if (hasProxySettings(options) && !["serve", "login"].includes(action ?? "") && (options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined)) {
     throw new ProviderError("Proxy flags are supported with provider serve or login.");
+  }
+
+  if (action === "connect") {
+    const cleanRest = options.subArgs.slice(1).filter((token) => token !== "--remove");
+    if (
+      cleanRest.length > 2 ||
+      options.dryRun ||
+      options.model !== undefined ||
+      options.output !== undefined ||
+      options.noMcpMerge ||
+      options.taskFile !== undefined ||
+      (options.passthroughArgs?.length ?? 0) > 0
+    ) {
+      throw new ProviderError(usage);
+    }
+    const [arg1, arg2] = cleanRest;
+    const arg1IsUrl = typeof arg1 === "string" && /^https?:\/\//i.test(arg1);
+    const target = options.target ?? (arg1IsUrl ? "all" : arg1);
+    const baseUrlArg = arg1IsUrl ? arg1 : arg2;
+    if (arg1IsUrl && arg2 !== undefined) throw new ProviderError(usage);
+    await runProviderConnect({
+      target,
+      baseUrlArg,
+      port: options.port,
+      write: options.write,
+      remove: options.remove || options.subArgs.includes("--remove"),
+      configDir: options.configDir,
+    });
+    return;
+  }
+
+  if (action === "launch" || action === "wrap") {
+    if (
+      extra.length > 0 ||
+      options.write ||
+      options.remove ||
+      options.output !== undefined ||
+      options.noMcpMerge ||
+      options.taskFile !== undefined
+    ) {
+      throw new ProviderError(usage);
+    }
+    await runProviderLaunch({
+      target: options.target ?? address,
+      model: options.model,
+      dryRun: options.dryRun,
+      port: options.port,
+      configDir: options.configDir,
+      passthroughArgs: options.passthroughArgs,
+    });
+    return;
+  }
+
+  if (action === "mcp-stdio") {
+    if (
+      extra.length > 0 ||
+      options.write ||
+      options.remove ||
+      options.dryRun ||
+      options.model !== undefined ||
+      options.target !== undefined ||
+      options.output !== undefined ||
+      options.noMcpMerge ||
+      options.taskFile !== undefined ||
+      (options.passthroughArgs?.length ?? 0) > 0
+    ) {
+      throw new ProviderError(usage);
+    }
+    await runProviderMcpStdio({
+      baseUrlArg: address,
+      port: options.port,
+      configDir: options.configDir,
+    });
+    return;
+  }
+
+  if (action === "_relay-worker") {
+    if (address || extra.length > 0) throw new ProviderError(usage);
+    await runProviderRelayWorker({ taskFile: options.taskFile });
+    return;
+  }
+
+  if (action === "relay") {
+    if (
+      extra.length > 0 ||
+      options.write ||
+      options.remove ||
+      options.dryRun ||
+      options.model !== undefined ||
+      options.taskFile !== undefined ||
+      (options.passthroughArgs?.length ?? 0) > 0
+    ) {
+      throw new ProviderError(usage);
+    }
+    await runProviderRelayCommand({
+      action: address,
+      target: options.target,
+      output: options.output,
+      port: options.port,
+      configDir: options.configDir,
+      noMcpMerge: options.noMcpMerge,
+    });
+    return;
+  }
+
+  if (
+    extra.length ||
+    options.write ||
+    options.remove ||
+    options.dryRun ||
+    options.model !== undefined ||
+    options.target !== undefined ||
+    options.output !== undefined ||
+    options.noMcpMerge ||
+    options.taskFile !== undefined ||
+    (options.passthroughArgs?.length ?? 0) > 0
+  ) {
+    throw new ProviderError(usage);
   }
   switch (action) {
     case "serve":

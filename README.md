@@ -210,6 +210,9 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 ```sh
 bun run gui                                       # Gemination Studio GUI + 로컬 MCP 1클릭 연동 + Chrome 로그인
 bun run connect gemini-cli                        # 한국 리전용 Gemini CLI stdio MCP 자동 등록 (터널 불필요)
+bun run connect claude                            # Claude Code (~/.claude.json) stdio MCP 자동 등록
+bun run connect codex                             # Codex CLI (~/.codex/config.toml 관리 블록) stdio MCP 자동 등록
+bun run connect opencode                          # OpenCode (~/.config/opencode/opencode.json) stdio MCP 자동 등록
 bun run connect agy                               # Google Antigravity stdio MCP 자동 등록 (~/.gemini/config/mcp_config.json, 재시작 필요)
 bun run connect omp                               # Oh My Pi (omp) stdio MCP 자동 등록 (~/.omp/agent/mcp.json)
 bun run connect claude-desktop                    # Claude Desktop stdio MCP 자동 등록
@@ -406,9 +409,25 @@ Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 
 
 브라우저 바인딩(`GEMINATION_BROWSER`, `GEMINATION_ASIDE_PROFILE`, `GEMINATION_GOOGLE_ACCOUNT`) 없이 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
 
-### 클라이언트 연결
+### 클라이언트 연결 (3중 프로토콜 + 원커맨드 `connect` / `launch` / `relay`)
 
-OpenAI 호환 클라이언트에 Base URL `http://127.0.0.1:8083/v1`과 `GEMINATION_PROVIDER_API_KEY`에 설정한 값을 입력하세요. 모델 조회와 채팅 경로는 각각 `/v1/models`, `/v1/chat/completions`입니다.
+브라우저 게이트웨이(`gemination provider build-browser && gemination provider serve`)는 단일 엔드포인트에서 **OpenAI(`/v1/chat/completions`, `/v1/responses`), Anthropic(`/v1/messages`, `/v1/messages/count_tokens`), Gemini/Vertex(`/v1beta/models/*`, `/v1beta1/projects/.../models/*`)** 를 동시에 제공합니다(OS 키체인·개인 브라우저 쿠키 복호화 미사용, Gemini `?key=` 쿼리 인증 차단, 설정 파일에 평문 API 키 미기록).
+
+```sh
+# 1. 상태/설정 스니펫 확인 또는 관리 블록 기록 (평문 키 미기록)
+bun run provider connect                          # 연결 안내 및 모델 목록 확인
+bun run provider connect codex --write            # ~/.codex/config.toml 관리 블록 등록 (env_key 참조)
+bun run provider connect opencode --write         # ~/.config/opencode/opencode.json 등록 ({env:GEMINATION_PROVIDER_API_KEY})
+
+# 2. 기존 로그인 설정을 오염시키지 않는 격리 실행 (launch)
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude --model gemini-web
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+
+# 3. Antigravity / Claude Code 쿼터 절약 비동기 Gemini Web 릴레이 플러그인 설치
+bun run provider relay install --target all       # Antigravity gemination-relay + Claude haiku 릴레이 설치
+```
 
 ```sh
 curl --fail --silent --show-error \
