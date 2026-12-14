@@ -396,9 +396,19 @@ Gemini Web 會清除程式碼區塊的語言標示，因此閘道會為每次請
 
 在沒有瀏覽器繫結（`GEMINATION_BROWSER`、`GEMINATION_ASIDE_PROFILE`、`GEMINATION_GOOGLE_ACCOUNT`）的情況下執行 `bun run provider serve`，會啟動預設的 `gemini-web2api-go` v4.33.0 閘道。首次執行會下載符合 OS 與 CPU 的二進位檔，並在每次執行前驗證 SHA-256。帳號與資料庫保存在 Gemination 設定資料夾的 `provider/`。若要使用帳號註冊畫面 `http://127.0.0.1:8083/admin`，請在啟動前將 `GEMINATION_PROVIDER_ADMIN_TOKEN` 設為與 API 金鑰不同的值；省略時，每次執行會產生隨機管理權杖。完成註冊後，請從模型清單選擇 ID。[上游發行](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 聲明](providers/gemini-web2api-go/LICENSE)
 
-### 用戶端連線
+### 用戶端連線（三協定 + 一鍵 `connect` / `launch` / `relay`）
 
-在 OpenAI 相容用戶端輸入 Base URL `http://127.0.0.1:8083/v1` 與 `GEMINATION_PROVIDER_API_KEY` 中設定的值。模型查詢與對話路徑分別為 `/v1/models` 與 `/v1/chat/completions`。
+瀏覽器閘道（`gemination provider build-browser && gemination provider serve`）同時提供 **OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）與 Gemini/Vertex（`/v1beta/models*`、`/v1beta1/projects/.../models/*`）**，不讀取個人瀏覽器金鑰圈／Cookie，拒絕 `?key=` 網址查詢金鑰，也不會將明文金鑰寫入設定檔。
+
+```sh
+bun run provider connect codex --write
+bun run provider connect opencode --write
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+bun run provider relay install --target all
+```
 
 ```sh
 curl --fail --silent --show-error \

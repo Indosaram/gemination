@@ -53,6 +53,81 @@ func (g *gateway) webModel(id string) (*webMode, bool) {
 	return nil, false
 }
 
+func (g *gateway) webModelForSubmission(req submission) (*webMode, string, bool) {
+	rawID := req.model
+	if req.modelFamilyFallback == "gemini" {
+		rawID = stripGeminiModelPrefix(rawID)
+	}
+	if mode, listed := g.webModel(rawID); listed {
+		return mode, rawID, true
+	}
+	lower := strings.ToLower(rawID)
+	if req.modelFamilyFallback == "anthropic" && strings.HasPrefix(lower, "claude-") {
+		var keywords []string
+		switch {
+		case strings.Contains(lower, "opus"):
+			keywords = []string{"carbon", "ultra", "pro", "thinking"}
+		case strings.Contains(lower, "haiku"):
+			keywords = []string{"quick", "fast", "flash", "hydrogen", "lite"}
+		default:
+			keywords = []string{"neon", "pro", "thinking", "carbon"}
+		}
+		if mode, id := g.matchListedWebModel(keywords); id != "" {
+			return mode, id, true
+		}
+		return nil, modelID, true
+	}
+	if req.modelFamilyFallback == "gemini" && strings.HasPrefix(lower, "gemini-") && !strings.HasPrefix(lower, "gemini-web-") {
+		var keywords []string
+		switch {
+		case strings.Contains(lower, "flash"), strings.Contains(lower, "lite"):
+			keywords = []string{"quick", "fast", "flash", "hydrogen", "lite"}
+		case strings.Contains(lower, "ultra"), strings.Contains(lower, "deep"):
+			keywords = []string{"carbon", "ultra", "pro", "thinking"}
+		case strings.Contains(lower, "pro"), strings.Contains(lower, "thinking"):
+			keywords = []string{"neon", "pro", "thinking", "carbon"}
+		}
+		if len(keywords) > 0 {
+			if mode, id := g.matchListedWebModel(keywords); id != "" {
+				return mode, id, true
+			}
+		}
+		return nil, modelID, true
+	}
+	return nil, "", false
+}
+
+func (g *gateway) matchListedWebModel(keywords []string) (*webMode, string) {
+	g.webModelsMu.Lock()
+	defer g.webModelsMu.Unlock()
+	for _, kw := range keywords {
+		for _, model := range g.webModels {
+			haystack := strings.ToLower(model.id + " " + model.mode.Label)
+			if strings.Contains(haystack, kw) {
+				mode := model.mode
+				return &mode, model.id
+			}
+		}
+	}
+	return nil, ""
+}
+
+func stripGeminiModelPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.LastIndex(trimmed, "/models/"); idx >= 0 {
+		return trimmed[idx+len("/models/"):]
+	}
+	return strings.TrimPrefix(trimmed, "models/")
+}
+
+func chooseWebModelForSubmission(mode *webMode, req submission) (*webModeChoice, *apiError) {
+	choice, problem := chooseWebModel(mode, req.effort)
+	if problem != nil && req.allowEffortFallback {
+		return chooseWebModel(mode, "")
+	}
+	return choice, problem
+}
+
 // rememberWebModels replaces the picker listing and persists it for warm restarts.
 func (g *gateway) rememberWebModels(modes []webMode) {
 	slugs := make(map[string]int, len(modes))

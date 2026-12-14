@@ -26,17 +26,24 @@ var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,12
 // its existing behavior. Keyed responses, including SSE, are buffered until
 // the completed response has been persisted; no executable call escapes first.
 func (g *gateway) idempotentCompletion(w http.ResponseWriter, r *http.Request) {
-	g.withIdempotency(w, r, g.complete, "")
+	g.withProtocolIdempotency(w, r, openAIChatResponder{}, g.complete, "")
 }
 
 func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, complete http.HandlerFunc, pin string) {
+	g.withProtocolIdempotency(w, r, openAIChatResponder{}, complete, pin)
+}
+
+func (g *gateway) withProtocolIdempotency(w http.ResponseWriter, r *http.Request, responder protocolResponder, complete http.HandlerFunc, pin string) {
+	if responder == nil {
+		responder = openAIChatResponder{}
+	}
 	keys := r.Header.Values(idempotencyHeader)
 	if len(keys) == 0 {
 		complete(w, r)
 		return
 	}
 	if len(keys) != 1 || !idempotencyKeyPattern.MatchString(keys[0]) {
-		writeAPIError(w, invalidRequest("Idempotency-Key must be one 1–128 character value using letters, digits, '.', '_', ':', or '-', starting with a letter or digit."))
+		responder.writeError(w, invalidRequest("Idempotency-Key must be one 1–128 character value using letters, digits, '.', '_', ':', or '-', starting with a letter or digit."))
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, maxRequestBytes)
@@ -45,15 +52,15 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	if err != nil {
 		var sizeError *http.MaxBytesError
 		if errors.As(err, &sizeError) {
-			writeAPIError(w, &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds the byte limit."})
+			responder.writeError(w, &apiError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds the byte limit."})
 		} else {
-			writeAPIError(w, invalidRequest("Unable to read request body."))
+			responder.writeError(w, invalidRequest("Unable to read request body."))
 		}
 		return
 	}
 	fingerprint, err := idempotencyFingerprint(r.Method, r.URL.Path, data)
 	if err != nil {
-		writeAPIError(w, invalidRequest("Keyed requests need one JSON object without duplicate members and within the nesting/entry limit."))
+		responder.writeError(w, invalidRequest("Keyed requests need one JSON object without duplicate members and within the nesting/entry limit."))
 		return
 	}
 	// Toggling account concurrency must not invalidate existing keys.
@@ -69,7 +76,7 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 			if journal.parallel {
 				saved, loadErr := journal.load(name)
 				if loadErr != nil {
-					writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The saved request cannot be verified. Nothing was resent.")
+					writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The saved request cannot be verified. Nothing was resent.")
 					return
 				}
 				if saved == nil {
@@ -78,14 +85,14 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 					// is currently validating, before publishing a marker.
 					w.Header().Set("Retry-After", "1")
 					w.Header().Set("X-Should-Retry", "true")
-					writeAPIError(w, &apiError{http.StatusServiceUnavailable, "capacity_error", "journal_busy", "The request journal slot is busy. Retry this same key after the indicated delay; this request has not been sent."})
+					responder.writeError(w, &apiError{http.StatusServiceUnavailable, "capacity_error", "journal_busy", "The request journal slot is busy. Retry this same key after the indicated delay; this request has not been sent."})
 					return
 				}
 				if saved.Account != "" {
 					w.Header().Set(poolAccountHeader, saved.Account)
 				}
 				if saved.Fingerprint != fingerprint {
-					writeIdempotencyError(w, http.StatusConflict, "idempotency_key_conflict", "This key already identifies a different request.")
+					writeProtocolIdempotencyError(w, responder, http.StatusConflict, "idempotency_key_conflict", "This key already identifies a different request.")
 					return
 				}
 				if saved.Response != nil && g.now().Sub(time.Unix(saved.Completed, 0)) < idempotencyRetention {
@@ -94,16 +101,16 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 					return
 				}
 			}
-			writeIdempotencyError(w, http.StatusConflict, "idempotency_in_progress", "A keyed request is still using this journal slot. Retry the same key after it finishes.")
+			writeProtocolIdempotencyError(w, responder, http.StatusConflict, "idempotency_in_progress", "A keyed request is still using this journal slot. Retry the same key after it finishes.")
 		} else {
-			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The request journal is unavailable. Nothing was sent.")
+			writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The request journal is unavailable. Nothing was sent.")
 		}
 		return
 	}
 	defer lease.Close()
 	saved, err := journal.load(name)
 	if err != nil {
-		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The saved request cannot be verified. The request was not resent.")
+		writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The saved request cannot be verified. The request was not resent.")
 		return
 	}
 	now := g.now()
@@ -117,21 +124,21 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 			}
 			return journal.remove(name)
 		}); err != nil {
-			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The expired request could not be removed. Nothing was sent.")
+			writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_store_unavailable", "The expired request could not be removed. Nothing was sent.")
 			return
 		}
 		saved = nil
 	}
 	if saved != nil {
 		if saved.Fingerprint != fingerprint {
-			writeIdempotencyError(w, http.StatusConflict, "idempotency_key_conflict", "This key already identifies a different request. Use the original request body to recover its result.")
+			writeProtocolIdempotencyError(w, responder, http.StatusConflict, "idempotency_key_conflict", "This key already identifies a different request. Use the original request body to recover its result.")
 			return
 		}
 		if saved.Response == nil {
 			if saved.Account != "" {
 				w.Header().Set(poolAccountHeader, saved.Account)
 			}
-			writeIdempotencyError(w, http.StatusConflict, "idempotency_outcome_unknown", "An earlier dispatch has no committed response. It may have reached Gemini. Inspect that turn; this key will not send it again.")
+			writeProtocolIdempotencyError(w, responder, http.StatusConflict, "idempotency_outcome_unknown", "An earlier dispatch has no committed response. It may have reached Gemini. Inspect that turn; this key will not send it again.")
 			return
 		}
 		w.Header().Set("X-Gemination-Idempotency", "replayed")
@@ -140,7 +147,7 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	}
 	if !journal.parallel {
 		if err := journal.ensureCapacity(now); err != nil {
-			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_full", "The bounded request journal needs maintenance. Nothing was sent; unresolved dispatch records are never evicted.")
+			writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_store_full", "The bounded request journal needs maintenance. Nothing was sent; unresolved dispatch records are never evicted.")
 			return
 		}
 	}
@@ -149,6 +156,7 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	capture = &journalResponseWriter{
 		headers:     make(http.Header),
 		fingerprint: fingerprint,
+		responder:   responder,
 		prepare: func() error {
 			return journal.transaction(r.Context(), func() error {
 				// A proven no-send may try another account under the same key.
@@ -182,13 +190,13 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 		// Only explicit driver outcomes that prove no send may release a key.
 		// Generic errors, cancellation and lost output remain uncertain.
 		if err := journal.transaction(context.WithoutCancel(r.Context()), func() error { return journal.remove(name) }); err != nil {
-			writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_store_unavailable", "Nothing was sent, but the dispatch marker could not be cleared. Inspect the journal before trying another key.")
+			writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_store_unavailable", "Nothing was sent, but the dispatch marker could not be cleared. Inspect the journal before trying another key.")
 			return
 		}
 		capture.dispatched = false
 	}
 	if capture.overflow {
-		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_response_too_large", "The response exceeded the replay limit and was not delivered. The dispatch will not be repeated with this key.")
+		writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_response_too_large", "The response exceeded the replay limit and was not delivered. The dispatch will not be repeated with this key.")
 		return
 	}
 	if !capture.dispatched {
@@ -212,12 +220,12 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 	}
 	record.Response = capture.snapshot()
 	if err := journal.transaction(r.Context(), func() error { return journal.save(name, record) }); err != nil {
-		writeIdempotencyError(w, http.StatusServiceUnavailable, "idempotency_commit_failed", "The response could not be committed and was not delivered. Retry only with this key to recover a saved result; do not create another generation automatically.")
+		writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "idempotency_commit_failed", "The response could not be committed and was not delivered. Retry only with this key to recover a saved result; do not create another generation automatically.")
 		return
 	}
 	if capture.afterCommit != nil {
 		if err := capture.afterCommit(record.Response); err != nil {
-			writeIdempotencyError(w, http.StatusServiceUnavailable, "memory_commit_failed", "The response is saved, but session memory could not be committed. Retry the original request key to recover it; no new generation is needed.")
+			writeProtocolIdempotencyError(w, responder, http.StatusServiceUnavailable, "memory_commit_failed", "The response is saved, but session memory could not be committed. Retry the original request key to recover it; no new generation is needed.")
 			return
 		}
 	}
@@ -226,8 +234,15 @@ func (g *gateway) withIdempotency(w http.ResponseWriter, r *http.Request, comple
 }
 
 func writeIdempotencyError(w http.ResponseWriter, status int, code, message string) {
+	writeProtocolIdempotencyError(w, openAIChatResponder{}, status, code, message)
+}
+
+func writeProtocolIdempotencyError(w http.ResponseWriter, responder protocolResponder, status int, code, message string) {
 	w.Header().Set("X-Should-Retry", "false")
-	writeAPIError(w, &apiError{status, "idempotency_error", code, message})
+	if responder == nil {
+		responder = openAIChatResponder{}
+	}
+	responder.writeError(w, &apiError{status, "idempotency_error", code, message})
 }
 
 type storedHTTPResponse struct {
@@ -262,6 +277,7 @@ type journalResponseWriter struct {
 	notSent        bool
 	prepareFailed  bool
 	errorCode      string
+	responder      protocolResponder
 	prepare        func() error
 	beforeDispatch func() error
 	afterCommit    func(*storedHTTPResponse) error

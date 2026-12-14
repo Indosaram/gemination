@@ -69,6 +69,17 @@ func (p *gatewayPool) handler() http.Handler {
 	mux.HandleFunc("GET /v1/capabilities", p.control.authenticated(p.capabilities))
 	mux.HandleFunc("GET /v1/pool", p.control.authenticated(p.status))
 	mux.HandleFunc("POST /v1/chat/completions", p.control.authenticated(p.completion))
+	mux.HandleFunc("POST /v1/responses", p.control.authenticated(p.idempotentProtocolCompletion(responsesResponder{}, readResponsesSubmission)))
+	mux.HandleFunc("POST /v1/messages", p.control.authenticatedAnthropic(p.idempotentProtocolCompletion(anthropicResponder{}, readAnthropicSubmission)))
+	mux.HandleFunc("POST /v1/messages/count_tokens", p.control.authenticatedAnthropic(p.anthropicCountTokens))
+	mux.HandleFunc("GET /v1beta/models", p.control.authenticatedGemini(p.listGeminiModels))
+	mux.HandleFunc("GET /v1beta/models/{id}", p.control.authenticatedGemini(p.getGeminiModel))
+	mux.HandleFunc("POST /v1beta/models/{tail...}", p.control.authenticatedGemini(p.handleGeminiTail))
+	mux.HandleFunc("GET /v1beta1/models", p.control.authenticatedGemini(p.listGeminiModels))
+	mux.HandleFunc("GET /v1beta1/models/{id}", p.control.authenticatedGemini(p.getGeminiModel))
+	mux.HandleFunc("POST /v1beta1/models/{tail...}", p.control.authenticatedGemini(p.handleGeminiTail))
+	mux.HandleFunc("POST /v1beta1/projects/{project}/locations/{location}/publishers/google/models/{tail...}", p.control.authenticatedGemini(p.handleGeminiTail))
+	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/publishers/google/models/{tail...}", p.control.authenticatedGemini(p.handleGeminiTail))
 	p.control.registerMemoryRoutes(mux)
 	p.control.registerSessionReads(mux, p.listModels, p.getModel, p.capabilities)
 	mux.HandleFunc("POST /v1/sessions/{session}/chat/completions", p.control.authenticated(func(w http.ResponseWriter, r *http.Request) {
@@ -84,23 +95,48 @@ func (p *gatewayPool) handler() http.Handler {
 }
 
 func (p *gatewayPool) completion(w http.ResponseWriter, r *http.Request) {
-	pins := r.Header.Values(poolAccountHeader)
-	if len(pins) > 1 || (len(pins) == 1 && !poolIDPattern.MatchString(pins[0])) {
-		writeAPIError(w, invalidRequest("X-Gemination-Account must be one valid account ID."))
-		return
+	p.idempotentProtocolCompletion(openAIChatResponder{}, readSubmission)(w, r)
+}
+
+func (p *gatewayPool) idempotentProtocolCompletion(
+	responder protocolResponder,
+	parse func(http.ResponseWriter, *http.Request) (submission, *apiError),
+) http.HandlerFunc {
+	if responder == nil {
+		responder = openAIChatResponder{}
 	}
-	pin := r.Header.Get(poolAccountHeader)
-	// Existence is checked only for a new dispatch: a completed request must
-	// still replay if its selected account has since been removed.
-	p.control.withIdempotency(w, r, func(w http.ResponseWriter, r *http.Request) {
-		p.complete(w, r, pin)
-	}, pin)
+	return func(w http.ResponseWriter, r *http.Request) {
+		pins := r.Header.Values(poolAccountHeader)
+		if len(pins) > 1 || (len(pins) == 1 && !poolIDPattern.MatchString(pins[0])) {
+			responder.writeError(w, invalidRequest("X-Gemination-Account must be one valid account ID."))
+			return
+		}
+		pin := r.Header.Get(poolAccountHeader)
+		// Existence is checked only for a new dispatch: a completed request must
+		// still replay if its selected account has since been removed.
+		p.control.withProtocolIdempotency(w, r, responder, func(w http.ResponseWriter, r *http.Request) {
+			p.completeWith(w, r, pin, responder, parse)
+		}, pin)
+	}
 }
 
 func (p *gatewayPool) complete(w http.ResponseWriter, r *http.Request, pin string) {
-	request, problem := readSubmission(w, r)
+	p.completeWith(w, r, pin, openAIChatResponder{}, readSubmission)
+}
+
+func (p *gatewayPool) completeWith(
+	w http.ResponseWriter,
+	r *http.Request,
+	pin string,
+	responder protocolResponder,
+	parse func(http.ResponseWriter, *http.Request) (submission, *apiError),
+) {
+	if responder == nil {
+		responder = openAIChatResponder{}
+	}
+	request, problem := parse(w, r)
 	if problem != nil {
-		writeAPIError(w, problem)
+		responder.writeError(w, problem)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), p.control.browserTimeout+driverGracePeriod)
@@ -112,7 +148,7 @@ func (p *gatewayPool) complete(w http.ResponseWriter, r *http.Request, pin strin
 	// requests get their own buffered dispatch recorder with no journal callback.
 	capture, keyed := w.(*journalResponseWriter)
 	if !keyed {
-		capture = &journalResponseWriter{headers: make(http.Header)}
+		capture = &journalResponseWriter{headers: make(http.Header), responder: responder}
 	}
 	attempted := make(map[int]bool, len(p.accounts))
 	for len(attempted) < len(p.accounts) {
@@ -153,7 +189,7 @@ func (p *gatewayPool) complete(w http.ResponseWriter, r *http.Request, pin strin
 	if !keyed {
 		if capture.overflow {
 			refuseRetry(w, 0)
-			writeAPIError(w, &apiError{http.StatusServiceUnavailable, "upstream_error", "pool_response_too_large", "The response exceeded the delivery limit. The dispatch was not repeated."})
+			responder.writeError(w, &apiError{http.StatusServiceUnavailable, "upstream_error", "pool_response_too_large", "The response exceeded the delivery limit. The dispatch was not repeated."})
 			return
 		}
 		capture.snapshot().writeTo(w)
@@ -190,12 +226,12 @@ func (p *gatewayPool) reserve(request submission, pin string, attempted map[int]
 			continue
 		}
 		pinFound = true
-		mode, listed := account.gateway.webModel(request.model)
+		mode, _, listed := account.gateway.webModelForSubmission(request)
 		if !listed {
 			continue
 		}
 		modelFound = true
-		choice, problem := chooseWebModel(mode, request.effort)
+		choice, problem := chooseWebModelForSubmission(mode, request)
 		if problem != nil {
 			choiceProblem = problem
 			continue

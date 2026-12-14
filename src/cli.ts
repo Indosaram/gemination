@@ -123,6 +123,15 @@ export interface ParsedArgs {
   pollMaxIntervalMs?: number;
   waitMaxMs?: number;
   workKey?: string;
+  write?: boolean;
+  remove?: boolean;
+  dryRun?: boolean;
+  model?: string;
+  target?: string;
+  output?: string;
+  noMcpMerge?: boolean;
+  taskFile?: string;
+  passthroughArgs: string[];
   help: boolean;
 }
 
@@ -146,6 +155,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
     rotateStaticClient: false,
     noCopy: false,
     json: false,
+    passthroughArgs: [],
     help: false,
   };
 
@@ -227,7 +237,27 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.rotatePin = true;
     } else if (token === "--rotate-static-client") {
       parsed.rotateStaticClient = true;
+    } else if (token === "--") {
+      parsed.passthroughArgs.push(...argv.slice(i + 1));
+      break;
+    } else if (token === "--write") {
+      parsed.write = true;
+    } else if (token === "--dry-run") {
+      parsed.dryRun = true;
+    } else if (token === "--no-mcp-merge") {
+      parsed.noMcpMerge = true;
+    } else if (token === "--model" || token === "-m") {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`${token} requires a model ID`);
+      parsed.model = value;
+    } else if (token === "--target" || token === "--output" || token === "--task-file") {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`${token} requires a value`);
+      if (token === "--target") parsed.target = value;
+      else if (token === "--output") parsed.output = value;
+      else parsed.taskFile = value;
     } else if (token === "--remove") {
+      parsed.remove = true;
       parsed.subArgs.push("--remove");
     } else if (token === "--json") {
       parsed.json = true;
@@ -321,8 +351,8 @@ Commands:
   gui           Launch Gemination Studio desktop/web GUI (workbench + Chrome login + tunnel control)
   up            One-click start: interactive tunnel/workspace picker, auto-init, probe, dashboard & copy URL
   stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
-  connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | agy | omp | claude-desktop | cursor | status | snippet | remove)
-  provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp [base-url])
+  connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | claude | codex | opencode | agy | omp | claude-desktop | cursor | status | snippet | remove)
+  provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp | connect | launch | mcp-stdio | relay)
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | add-readonly-root | remove-readonly-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -1717,6 +1747,9 @@ function runConnectCommand(parsed: ParsedArgs): void {
     console.log("");
     console.log("등록 예시:");
     console.log("  bun run connect gemini-cli       # 한국 리전 Google 계정 로그인 Gemini CLI");
+    console.log("  bun run connect claude           # Claude Code (~/.claude.json)");
+    console.log("  bun run connect codex            # Codex CLI (~/.codex/config.toml 관리 블록)");
+    console.log("  bun run connect opencode         # OpenCode (~/.config/opencode/opencode.json)");
     console.log("  bun run connect agy              # Google Antigravity (설정 후 앱 재시작)");
     console.log("  bun run connect omp              # Oh My Pi (omp) — mcp__gemination__* 도구 + gemination 서브에이전트");
     console.log("  bun run connect claude-desktop   # Claude Desktop");
@@ -1823,6 +1856,19 @@ async function main(argv: string[]): Promise<void> {
 async function dispatchCommand(parsed: ParsedArgs): Promise<void> {
   if (parsed.command !== "provider" && (parsed.pool !== undefined || parsed.account !== undefined || parsed.proxyServer !== undefined || parsed.proxyUsernameEnv !== undefined || parsed.proxyPasswordEnv !== undefined)) {
     throw new Error("Pool and proxy flags apply to the provider command.");
+  }
+  if (
+    parsed.command !== "provider" &&
+    (parsed.write ||
+      parsed.dryRun ||
+      parsed.model !== undefined ||
+      parsed.target !== undefined ||
+      parsed.output !== undefined ||
+      parsed.noMcpMerge ||
+      parsed.taskFile !== undefined ||
+      parsed.passthroughArgs.length > 0)
+  ) {
+    throw new Error("Provider connect/launch/relay flags apply only to the provider command.");
   }
   switch (parsed.command) {
     case "gui":

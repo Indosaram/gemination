@@ -104,10 +104,58 @@ func browserError(err error) *apiError {
 	}
 }
 
+type protocolResponder interface {
+	writeError(w http.ResponseWriter, problem *apiError)
+	newSSE(w http.ResponseWriter, model string, now time.Time) sseStreamWriter
+	writeCompletion(w http.ResponseWriter, sse sseStreamWriter, stream, includeUsage bool, model string, message completionMessage, usage map[string]int)
+	prepareMessage(message completionMessage) completionMessage
+}
+
+type protocolResponseWriter struct {
+	http.ResponseWriter
+	responder protocolResponder
+}
+
+func (w *protocolResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+type openAIChatResponder struct{}
+
+func (openAIChatResponder) writeError(w http.ResponseWriter, problem *apiError) {
+	writeOpenAIError(w, problem)
+}
+
+func (openAIChatResponder) newSSE(w http.ResponseWriter, model string, now time.Time) sseStreamWriter {
+	return app.NewSSEWriter(w, app.NewCompletionID(), now.Unix(), model)
+}
+
+func (openAIChatResponder) writeCompletion(w http.ResponseWriter, sse sseStreamWriter, stream, includeUsage bool, model string, message completionMessage, usage map[string]int) {
+	writeCompletion(w, sse, stream, includeUsage, model, message, usage)
+}
+
+func (openAIChatResponder) prepareMessage(message completionMessage) completionMessage {
+	return message
+}
+
 func writeAPIError(w http.ResponseWriter, problem *apiError) {
 	if recorder, ok := w.(*journalResponseWriter); ok {
 		recorder.errorCode = problem.code
+		if recorder.responder != nil {
+			recorder.responder.writeError(w, problem)
+			return
+		}
 	}
+	if custom, ok := w.(*protocolResponseWriter); ok && custom.responder != nil {
+		custom.responder.writeError(custom.ResponseWriter, problem)
+		return
+	}
+	writeOpenAIError(w, problem)
+}
+
+func writeOpenAIError(w http.ResponseWriter, problem *apiError) {
 	writeJSON(w, problem.status, map[string]any{"error": map[string]string{
 		"type": problem.kind, "code": problem.code, "message": problem.message,
 	}})
