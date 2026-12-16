@@ -243,7 +243,7 @@ func (g *gateway) managedCompletion(w http.ResponseWriter, r *http.Request, comp
 		capture.afterCommit = func(response *storedHTTPResponse) error {
 			return g.finishManaged(context.WithoutCancel(r.Context()), id, j, &state, response)
 		}
-		clone := r.Clone(context.WithValue(r.Context(), managedContextKey{}, true))
+		clone := r.Clone(withCaptureSession(context.WithValue(r.Context(), managedContextKey{}, true), id))
 		clone.Body = io.NopCloser(bytes.NewReader(encoded))
 		clone.ContentLength = int64(len(encoded))
 		complete(w, clone)

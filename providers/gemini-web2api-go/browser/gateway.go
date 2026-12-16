@@ -390,5 +390,8 @@ func (g *gateway) completeRequest(w http.ResponseWriter, r *http.Request, reques
 		g.stateMu.Unlock()
 	}
 	setGatewayResponseHeaders(w, sse, continuation != nil, compacted.compactedTurns)
+	if len(parsed.calls) == 0 {
+		captureCompletedTurn(r, w, request, msg.Content)
+	}
 	responder.writeCompletion(w, sse, request.stream, request.includeUsage, request.model, msg, usage)
 }

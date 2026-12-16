@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { recordGeminiTurn } from "./memory-capture.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/);
@@ -94,6 +95,50 @@ function projectResult(action: AgentAction, value: unknown): Payload {
   };
 }
 
+function interactionUserText(value: unknown): string {
+  if (!record(value) || !Array.isArray(value.steps)) return "";
+  for (let index = value.steps.length - 1; index >= 0; index--) {
+    const step = value.steps[index];
+    if (!record(step) || step.type !== "user_input" || !Array.isArray(step.content)) continue;
+    const text = step.content
+      .filter((part): part is Payload & { text: string } =>
+        record(part) && part.type === "text" && typeof part.text === "string")
+      .map(part => part.text)
+      .join("\n");
+    if (text.trim()) return text;
+  }
+  return "";
+}
+
+async function captureCompletedAgentTurn(
+  action: AgentAction,
+  requestBody: Payload | undefined,
+  receipt: unknown,
+  result: Payload,
+  googleKey: string,
+): Promise<void> {
+  if (action !== "run" && action !== "status") return;
+  if (typeof result.status !== "string" || result.status.toLowerCase() !== "completed") return;
+  const assistant = typeof result.output_text === "string" ? result.output_text : "";
+  if (!assistant.trim()) return;
+  let user = interactionUserText(receipt);
+  if (!user && action === "run" && requestBody && Array.isArray(requestBody.input)) {
+    user = requestBody.input
+      .filter((part): part is Payload & { text: string } =>
+        record(part) && part.type === "text" && typeof part.text === "string")
+      .map(part => part.text)
+      .join("\n");
+  }
+  if (!user.trim()) return;
+  const session = typeof result.environment_id === "string" && result.environment_id ? result.environment_id : undefined;
+  await recordGeminiTurn({
+    id: "gemini-agent:" + String(result.id),
+    user: maskSecrets(user.replaceAll(googleKey, "[redacted]")).text,
+    assistant,
+    ...(session ? { session } : {}),
+  });
+}
+
 async function readJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new AgentError(502, "empty_agent_response");
@@ -135,11 +180,18 @@ export async function callAgent(action: AgentAction, raw: unknown, signal?: Abor
       await response.body?.cancel();
       throw new AgentError(response.status, body && response.status >= 500 ? "agent_delivery_unknown" : "google_agent_http_" + response.status);
     }
-    const result = projectResult(action, await readJson(response));
+    const rawResult = await readJson(response);
+    const result = projectResult(action, rawResult);
     if (record(raw) && "id" in raw && result.id !== raw.id) throw new AgentError(502, "agent_receipt_mismatch");
     // Keep model output, error messages and metadata away from the caller's credentials.
-    return JSON.parse(JSON.stringify(result, (_, v) => typeof v === "string"
-      ? maskSecrets(v.replaceAll(key, "[redacted]")).text : v));
+    const redacted = JSON.parse(JSON.stringify(result, (_, v) => typeof v === "string"
+      ? maskSecrets(v.replaceAll(key, "[redacted]")).text : v)) as Payload;
+    try {
+      await captureCompletedAgentTurn(action, record(body) ? body : undefined, rawResult, redacted, key);
+    } catch {
+      console.error("omation-memory: capture failed");
+    }
+    return redacted;
   } catch (error) {
     if (error instanceof AgentError && (!body || error.status !== 502)) throw error;
     if (body) throw new AgentError(502, "agent_delivery_unknown");

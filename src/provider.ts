@@ -28,6 +28,7 @@ const gatewaySettingsEnv = [
   "GEMINATION_MAX_PROMPT_BYTES", "GEMINATION_CONTEXT_COMPACTION",
   "GEMINATION_CONTINUATION_TTL", "GEMINATION_STREAM_KEEPALIVE",
 ] as const;
+const memoryCaptureEnv = ["OMATION_MEMORY_WRITER", "OMATION_MEMORY_CWD", "OMATION_MEMORY_AGENT_DIR"] as const;
 
 type BrowserBinding = ChromiumBinding | AbkitBinding | {
   readonly GEMINATION_ASIDE_BIN: string;
@@ -158,6 +159,8 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
       ...browserEnvironment(),
       GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2",
       ...selectEnvironment(gatewaySettingsEnv),
+      ...selectEnvironment(memoryCaptureEnv),
+      GEMINATION_PROJECT_CWD: process.cwd(),
       ...binding,
       GEMINATION_DRIVER_BUN: process.execPath,
       GEMINATION_DRIVER_PATH: driver,
@@ -207,7 +210,8 @@ async function servePool(dir: string, port: number, filename: string, key: strin
   console.log(`Starting Gemination pool ${config.id} (${pool.members.length} accounts) on http://127.0.0.1:${port}/v1`);
   const child = Bun.spawn([binary, "--port", String(port)], {
     cwd: directory,
-    env: { ...browserEnvironment(), GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2", ...selectEnvironment(gatewaySettingsEnv), API_KEY: key,
+    env: { ...browserEnvironment(), GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2", ...selectEnvironment(gatewaySettingsEnv),
+      ...selectEnvironment(memoryCaptureEnv), GEMINATION_PROJECT_CWD: process.cwd(), API_KEY: key,
       GEMINATION_POOL_BOOTSTRAP: "stdin", GEMINATION_DRIVER_BUN: process.execPath },
     stdin: "pipe", stdout: "ignore", stderr: "inherit",
   });
