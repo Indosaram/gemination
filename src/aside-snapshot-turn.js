@@ -13,7 +13,8 @@ function createSnapshotTurn() {
   // The application owns this sidebar control, not the message body. If a
   // fresh tab still reports the root after Send, only this visible selected
   // link can identify the assigned destination; never wait for an arbitrary ID.
-  const currentLink = 'conversations-list[data-test-id="all-conversations"] [role="navigation"] [data-test-id="conversation"] a[aria-current="page"][href]';
+  const conversations = 'conversations-list[data-test-id="all-conversations"] [role="navigation"]';
+  const currentLink = conversations + ' [data-test-id="conversation"] a[aria-current="page"][href]';
   async function selectedChat(chat, root, deadline) {
     const link = chat.locator(currentLink);
     if (await link.count() !== 1 || !await link.isVisible()) return undefined;
@@ -121,7 +122,13 @@ function createSnapshotTurn() {
     const beforeSnapshot = async () => {
       snapshotRequire(await composer(chat, spec, deadline) === selector);
       if (turns) await history(chat, deadline, false);
-      else priorSelection = await selectedChat(chat, identity.href, deadline);
+      else {
+        // A fresh protected turn can only be acknowledged through its newly
+        // selected conversation. Do not click if the list is still hidden.
+        const list = chat.locator(conversations);
+        snapshotRequire(await list.count() === 1 && await list.isVisible());
+        priorSelection = await selectedChat(chat, identity.href, deadline);
+      }
       const final = await snapshotDispatchPicker(spec.model, deadline);
       if (final.pickerDrift || final.pickerClosed) throw new Error("web_model_mismatch");
     };

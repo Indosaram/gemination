@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { Script } from "node:vm";
 import { readAsideProgram } from "../src/aside-program.ts";
+import { accountReaderSource } from "../src/gemini-account.ts";
 import { account, automatic, chatRoot, exchange, FixtureBrowser, longPrompt, otherMode, SnapshotChat } from "./helpers/snapshot-chat.ts";
 
 const nonce = "gm-5a50f5b153b44e289929b7a3658ae881";
@@ -367,6 +368,100 @@ test("protected cancellation stops an ordinary picker selection already waiting 
   expect(browser.choices).toEqual([]);
   expect(browser.fills).toEqual([]);
   expect(browser.sends).toEqual([]);
+});
+
+function withAccountBar(browser: FixtureBrowser, email: string, sidebar: "hidden" | "visible" | "absent") {
+  const opened = browser.open.bind(browser);
+  browser.open = url => {
+    const tab = opened(url);
+    const link = tab.document.querySelector("a.mavatar-footer-left")!;
+    link.insertAdjacentHTML("beforebegin", `<div id="gb"><a role="button"
+      href="https://accounts.google.com/SignOutOptions?hl=ko"
+      aria-label="Google 계정: Tester (${email}), Google 멤버십"></a></div>`);
+    if (sidebar === "hidden") link.setAttribute("hidden", "");
+    if (sidebar === "absent") link.remove();
+    return tab;
+  };
+}
+
+for (const sidebar of ["hidden", "absent", "visible"] as const) {
+  test(`protected Gemini verifies the Google bar with the sidebar ${sidebar}`, async () => {
+    const browser = new FixtureBrowser();
+    withAccountBar(browser, account, sidebar);
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await api.finish();
+    expect(browser.sends).toEqual([prompt]);
+    expect(replies(frames)).toHaveLength(1);
+  });
+}
+
+test("conflicting visible Google bar and sidebar accounts prevent entry", async () => {
+  const browser = new FixtureBrowser();
+  withAccountBar(browser, "other@example.org", "visible");
+  const { api } = await open(browser);
+  await expect(api.prepare()).rejects.toThrow("account_mismatch");
+  expect(browser.fills).toEqual([]);
+  expect(browser.sends).toEqual([]);
+});
+
+test("switching the Google bar after entry prevents Send even with a matching hidden sidebar", async () => {
+  const browser = new FixtureBrowser();
+  withAccountBar(browser, account, "hidden");
+  const { api } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  browser.opened[0]!.document.querySelector("#gb a")!.setAttribute("aria-label", "Other (other@example.org)");
+  await expect(api.submit(false)).rejects.toThrow("account_mismatch");
+  expect(browser.sends).toEqual([]);
+});
+
+test.each(["", ", Google Membership"])("protected account labels must agree before entry with suffix '%s'", async suffix => {
+  const browser = new FixtureBrowser();
+  withAccountBar(browser, account, "absent");
+  const opened = browser.open.bind(browser);
+  browser.open = url => {
+    const tab = opened(url);
+    const link = tab.document.querySelector("#gb a")!;
+    link.setAttribute("aria-labelledby", "active-user");
+    link.insertAdjacentHTML("afterend", `<span id="active-user">Other (other@example.org)${suffix}</span>`);
+    return tab;
+  };
+  const { api } = await open(browser);
+  await expect(api.prepare()).rejects.toThrow("account_mismatch");
+  expect(browser.fills).toEqual([]);
+  expect(browser.sends).toEqual([]);
+});
+
+test("protected fresh chats do not send without a visible conversation list", async () => {
+  const browser = new FixtureBrowser();
+  withAccountBar(browser, account, "hidden");
+  const { api } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  browser.opened[0]!.document.querySelector("conversations-list")!.setAttribute("hidden", "");
+  expect(await api.submit(false)).toBe(false);
+  await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+  expect(browser.sends).toEqual([]);
+  expect(browser.closed).toEqual(browser.opened);
+});
+
+test("a hidden duplicate cannot mask a different visible account in the serialized document reader", () => {
+  const browser = new FixtureBrowser();
+  withAccountBar(browser, account, "hidden");
+  const { document } = browser.open(chatRoot);
+  const sidebar = document.querySelector("a.mavatar-footer-left")!;
+  const duplicate = sidebar.cloneNode(true) as HTMLElement;
+  duplicate.removeAttribute("hidden");
+  sidebar.after(duplicate);
+  for (const link of document.querySelectorAll("a")) {
+    Object.defineProperty(link, "getClientRects", { value: () => link.hasAttribute("hidden") ? [] : [{ width: 40, height: 40 }] });
+  }
+  const reader = new Script(`(${accountReaderSource})(document)`);
+  duplicate.setAttribute("aria-label", "Other (other@example.org)");
+  expect(reader.runInNewContext({ document })).toBeNull();
+  duplicate.setAttribute("aria-label", `Account (${account})`);
+  sidebar.before(duplicate);
+  expect(reader.runInNewContext({ document })).toContain(account);
 });
 
 test("protected path resolves aria-labelledby on a localized 'Google 계정' link", async () => {

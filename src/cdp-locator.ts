@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Role } from "./cdp-tab.ts";
 import { BrowserDriverError } from "./page-driver.ts";
+import { accountReaderSource } from "./gemini-account.ts";
 
 // A tab that runs a shipped function source in its page's isolated world,
 // with a JSON argument and the one element a role lookup resolved.
@@ -9,19 +10,21 @@ export interface LocatorTab {
   call(source: string, arg: unknown, role?: Role): Promise<unknown>;
 }
 
-type Step = string | number;
+type Step = string | number | { visible: boolean };
 type Timing = { readonly timeout?: number };
 const waiting = "not_ready";
 const observation = z.object({ count: z.number(), value: z.unknown().optional() });
 
 // This function runs in the tab's isolated document. Scope each CSS step to
 // the previous matches, as in model-response.nth(i).locator(toolbar).
-function resolveElements(steps: readonly Step[], roleRoot: Element | null, byRole: boolean) {
+function resolveElements(steps: readonly Step[], roleRoot: Element | null, byRole: boolean, shown: typeof visible) {
   let roots: (Document | Element)[] = byRole ? (roleRoot?.isConnected ? [roleRoot] : []) : [document];
   for (const step of steps) {
     if (typeof step === "number") {
       const selected = roots.at(step);
       roots = selected ? [selected] : [];
+    } else if (typeof step === "object") {
+      roots = roots.filter((root): root is Element => root instanceof Element && shown(root) === step.visible);
     } else roots = [...new Set(roots.flatMap(root => Array.from(root.querySelectorAll(step))))];
   }
   return roots;
@@ -35,13 +38,14 @@ export class PageLocator {
   constructor(private readonly tab: LocatorTab, private readonly steps: readonly Step[], private readonly role?: Role) {}
   nth(index: number) { return new PageLocator(this.tab, [...this.steps, index], this.role); }
   locator(selector: string) { return new PageLocator(this.tab, [...this.steps, selector], this.role); }
-  private async read<A, R>(fn: (node: HTMLElement, arg: A) => R, arg?: A) {
+  filter(options: { visible: boolean }) { return new PageLocator(this.tab, [...this.steps, options], this.role); }
+  private async read<A, R>(fn: (node: HTMLElement, arg: A, label?: string | null) => R, arg?: A, checkAccount = false) {
     // Only shipped function sources enter code. Selector strings, prompt and
     // other arguments travel separately as CDP values, never as source.
     const source = `async function(spec, roleRoot) {
-      const roots = (${resolveElements})(spec.steps, roleRoot, spec.byRole);
+      const roots = (${resolveElements})(spec.steps, roleRoot, spec.byRole, ${visible});
       if (roots.length !== 1) return {count: roots.length};
-      return {count: 1, value: await (${fn})(roots[0], spec.arg)};
+      return {count: 1, value: await (${fn})(roots[0], spec.arg${checkAccount ? ", (" + accountReaderSource + ")(document)" : ""})};
     }`;
     return observation.parse(await this.tab.call(source, { steps: this.steps, arg, byRole: Boolean(this.role) }, this.role));
   }
@@ -70,9 +74,9 @@ export class PageLocator {
     };
     await this.until(async () => await reached() ? { done: true, value: undefined } : { done: false }, timeout);
   }
-  private perform<A, R>(fn: (node: HTMLElement, arg: A) => R, arg: A, timeout: number | undefined, action = false) {
+  private perform<A, R>(fn: (node: HTMLElement, arg: A, label?: string | null) => R, arg: A, timeout: number | undefined, action?: "click" | "fill") {
     return this.until(async () => {
-      const result = await this.read(fn, arg);
+      const result = await this.read(fn, arg, action === "fill");
       if (result.count > 1) throw new BrowserDriverError("ambiguous_browser_control");
       return result.count === 0 || (action && result.value === waiting) ? { done: false } : { done: true, value: result.value };
     }, timeout);
@@ -87,7 +91,7 @@ export class PageLocator {
       const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
       if (!node.contains(hit) || node.matches(':disabled,[aria-disabled="true"]')) return "not_ready";
       node.click();
-    }, undefined, timeout, true);
+    }, undefined, timeout, "click");
   }
   press(key: string, { timeout }: Timing) {
     if (key !== "Escape") throw new BrowserDriverError("unsupported_browser_key");
@@ -99,18 +103,8 @@ export class PageLocator {
     }, undefined, timeout);
   }
   fill(text: string, { timeout }: Timing) {
-    return this.perform((node, expected) => {
-      const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-      const direct = link?.getAttribute("aria-label") ?? null;
-      const rawIds = link?.getAttribute("aria-labelledby") ?? null;
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => document.getElementById(id))
-        .filter((el): el is HTMLElement => Boolean(el && !el.closest('user-query, model-response, message-content, rich-textarea, [role="textbox"]')))
-        .map(el => (el.textContent ?? "").replace(/\s+/g, " ").trim())
-        .filter(Boolean);
-      const emailOf = (s: string | null | undefined) => s?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const emails = [...new Set([...parts, parts.join(" "), direct].map(emailOf).filter((e): e is string => Boolean(e)))];
-      const address = emails.length === 1 ? emails[0] : undefined;
+    return this.perform((node, expected, label) => {
+      const address = label?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
       const turn = Reflect.get(document, Symbol.for("gemination.verifiedTurn"));
       if (address !== expected.email || !turn || turn.sent || turn.editor !== node || turn.href !== location.href) throw new Error("unverified_editor");
       const rect = node.getBoundingClientRect();
@@ -128,6 +122,6 @@ export class PageLocator {
       // Native editing preserves the editor's input events, undo and paragraphs;
       // assigning textContent would bypass Quill. Never synthesize an Enter/Send.
       if (!document.execCommand("insertText", false, expected.text)) throw new Error("editor_unavailable");
-    }, { text, email: this.tab.account.email }, timeout, true);
+    }, { text, email: this.tab.account.email }, timeout, "fill");
   }
 }

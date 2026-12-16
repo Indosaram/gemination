@@ -253,7 +253,59 @@ async function chatStarted(chat, deadline) {
   return false;
 }
 
-const accountSelector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]';
+const accountSelector = sidebarAccount + ", " + headerAccount;
+
+// Limit each control read so a disappearing label cannot use up the whole turn.
+const accountObservationMs = 750;
+
+// A narrow window can keep a hidden sidebar in the document. Wait for the
+// first visible control, then check every visible account before continuing.
+function visibleAccounts(chat, selector) {
+  const links = chat.locator(selector);
+  return links.filter ? links.filter({ visible: true }) : links;
+}
+
+function firstVisibleAccount(chat, selector = accountSelector) {
+  const links = chat.locator(selector);
+  return links.filter ? links.filter({ visible: true }).nth(0) : links;
+}
+
+async function accountLabelAt(chat, deadline, settleUntil) {
+  const sidebar = visibleAccounts(chat, sidebarAccount);
+  const header = visibleAccounts(chat, headerAccount);
+  // Older locator adapters can only wait on the original sidebar link.
+  if (!header.filter) return readAccountLocatorLabel(sidebar, deadline, chat, settleUntil);
+  const nested = chat.locator('user-query #gb, model-response #gb, message-content #gb, rich-textarea #gb, [role="textbox"] #gb');
+  const counts = () => withinDeadline(() => Promise.all([sidebar.count(), header.count()]), deadline);
+  // The visible control can change between count and getAttribute. Bound each
+  // observation and retry only when the layout actually changed.
+  for (;;) {
+    const [sideCount, topCount] = await counts();
+    if (sideCount > 1 || topCount > 1) throw new Error("account_mismatch");
+    if (!sideCount && !topCount) {
+      await beforeDeadline(timeout => firstVisibleAccount(chat).waitFor({ state: "visible", timeout }), deadline, chat);
+      continue;
+    }
+    if (topCount && await withinDeadline(() => nested.count(), deadline)) throw new Error("account_mismatch");
+    let label;
+    try {
+      for (const [control, count] of [[sidebar, sideCount], [header, topCount]]) {
+        if (!count) continue;
+        const settling = sideCount && topCount ? undefined : settleUntil;
+        label = await readAccountLocatorLabel(control, deadline, chat, settling, control === header);
+        checkLabel(label);
+      }
+    } catch (error) {
+      if (error?.message !== "browser_timeout") throw error;
+      remainingTime(deadline);
+      const [side, top] = await counts();
+      if (sideCount === side && topCount === top) throw error;
+      continue;
+    }
+    const [side, top] = await counts();
+    if (sideCount === side && topCount === top) return label;
+  }
+}
 
 // Throws account_mismatch unless the account link's label names this account.
 function checkLabel(label) {
@@ -270,7 +322,9 @@ function checkLabel(label) {
 // never names this account still ends the request with account_mismatch.
 async function settleAccountLink(until, deadline) {
   const address = ("(" + request.email + ")").replace(/["\\]/g, "\\$&");
-  const named = tab.locator(`a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]`);
+  const sidebar = `a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]`;
+  const top = headerAccount.split(", ").map(selector => selector + `[aria-label*="${address}"]`);
+  const named = firstVisibleAccount(tab, [sidebar, ...top].join(", "));
   const wait = Math.min(until - Date.now(), remainingTime(deadline));
   if (wait <= 0) return false;
   try {
@@ -287,14 +341,25 @@ async function settleAccountLink(until, deadline) {
 // Resolves the account link's accessible label from aria-label and WAI-ARIA
 // aria-labelledby, ignoring any labelledby targets inside user/assistant turns
 // or the composer, and rejecting conflicting email addresses.
-async function readAccountLocatorLabel(account, deadline = actionDeadline, chat = tab, settleUntil = undefined) {
-  let direct = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline, chat);
-  if (direct && /\(([^()\s]+@[^()\s]+)\)\s*$/.test(direct)) return direct;
-  if (typeof account.getAttribute !== "function") return direct;
+async function readAccountLocatorLabel(account, deadline, chat, settleUntil, header = false) {
+  // Re-resolve a moved control rather than waiting out the entire request on
+  // its old locator. Hydrating a label still has the full account window.
+  const attribute = name => beforeDeadline(timeout => account.getAttribute(name, {
+    timeout: account.filter ? Math.min(accountObservationMs, timeout) : timeout,
+  }), deadline, chat);
+  const addressLabel = async () => {
+    const raw = await attribute("aria-label");
+    if (!header) return raw;
+    const label = headerLabel(raw);
+    if (!label) throw new Error("account_mismatch");
+    return label;
+  };
+  let direct = await addressLabel();
+  if (!account.filter && direct && /\(([^()\s]+@[^()\s]+)\)\s*$/.test(direct)) return direct;
   const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
   const unsafeScope = id => 'user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
   const resolveOnce = async () => {
-    const rawIds = await beforeDeadline(timeout => account.getAttribute("aria-labelledby", { timeout }), deadline, chat);
+    const rawIds = await attribute("aria-labelledby");
     const ids = typeof rawIds === "string" && rawIds !== direct
       ? rawIds.trim().split(/\s+/).filter(id => /^[\w:-]+$/.test(id))
       : [];
@@ -304,10 +369,11 @@ async function readAccountLocatorLabel(account, deadline = actionDeadline, chat 
       if (typeof item.textContent !== "function") continue;
       if (await withinDeadline(() => item.count(), deadline) !== 1) continue;
       if (await withinDeadline(() => chat.locator(unsafeScope(id)).count(), deadline) !== 0) continue;
-      const text = ((await beforeDeadline(timeout => item.textContent({ timeout }), deadline, chat)) ?? "").replace(/\s+/g, " ").trim();
+      const text = ((await beforeDeadline(timeout => item.textContent({ timeout: Math.min(accountObservationMs, timeout) }), deadline, chat)) ?? "").replace(/\s+/g, " ").trim();
       if (text) parts.push(text);
     }
-    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
+    const references = [...parts, parts.join(" ")];
+    const candidates = [...(header ? references.map(headerLabel) : references), direct].filter(Boolean);
     const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
     if (emails.length > 1) return { label: null, conflict: true };
     return {
@@ -323,7 +389,7 @@ async function readAccountLocatorLabel(account, deadline = actionDeadline, chat 
     await new Promise(resolve => setTimeout(resolve, wait));
     checkGooglePage(chat.url());
     remainingTime(deadline);
-    direct = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline, chat);
+    direct = await addressLabel();
     observed = await resolveOnce();
   }
   return observed.label;
@@ -334,14 +400,17 @@ async function readAccountLocatorLabel(account, deadline = actionDeadline, chat 
 async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline, settle = false) {
   const until = Date.now() + 12_000;
   checkAddress(tab.url(), freshChat, expectedHref);
-  const account = tab.locator(accountSelector);
+  const account = firstVisibleAccount(tab);
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat || settle ? Math.min(12_000, timeout) : timeout }), deadline);
   let settled = false;
   if (settle) {
     settled = await settleAccountLink(until, deadline);
     checkAddress(tab.url(), freshChat, expectedHref);
   }
-  const label = await readAccountLocatorLabel(account, deadline, tab, settle && settled ? until : undefined);
+  // A named-link wait can consume the window. Still classify an already
+  // loaded wrong account without giving a vanished control the reply budget.
+  const readBy = settle ? until + accountObservationMs : until;
+  const label = await accountLabelAt(tab, freshChat || settle ? Math.min(readBy, deadline) : deadline, settle && settled ? until : undefined);
   checkLabel(label);
 }
 
@@ -358,21 +427,7 @@ const isolatedWorld = { world: "isolated" };
 async function readDocument(chat, deadline) {
   if (usingSnapshots) return withinDeadline(() => snapshotIdentity(chat, deadline), deadline);
   const current = await beforeDeadline(() => evaluateBeforeDeadline(() => chat.evaluate(selector => {
-    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const label = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => document.getElementById?.(id))
-        .filter(node => node && !node.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(node => (node.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const label = readDocumentAccount(document);
     const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
       !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
       Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
@@ -482,21 +537,7 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   const state = await evaluateBeforeDeadline(() => locator.evaluate((node, expected) => {
     const page = node.ownerDocument;
     const view = page.defaultView;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const label = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => page.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const label = readDocumentAccount(page);
     const state = { href: page.location.href, account: label };
     if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
         !item.closest('[aria-hidden="true"], [inert]') && view?.getComputedStyle(item).visibility === "visible" &&
@@ -570,21 +611,7 @@ async function openLevels(deadline, location, forRestore) {
   // Bind all levels, the owning mode and the account to the same DOM read.
   const observed = usingSnapshots ? await withinDeadline(() => snapshotLevels(menu, deadline), deadline) : await evaluateBeforeDeadline(() => first.evaluate((node, menuId) => {
     const page = node.ownerDocument;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const resolvedAccountLabel = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => page.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const resolvedAccountLabel = readDocumentAccount(page);
     const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
     const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
     const menu = page.getElementById(menuId);
@@ -611,21 +638,7 @@ function readMode(node, includeDocument) {
   };
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
-  const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-  const accountLabel = (() => {
-    if (!account) return undefined;
-    const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-    const direct = account.getAttribute("aria-label");
-    const rawIds = account.getAttribute("aria-labelledby");
-    const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-    const parts = ids.map(id => page.getElementById?.(id))
-      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-      .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-    if (emails.length > 1) return null;
-    return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-  })();
+  const accountLabel = readDocumentAccount(page);
   // The token of a cleanup tab's bound root document, until it navigates.
   const bound = page[Symbol.for("gemination.rootRestoration")];
   return { ...mode, href: page.location.href, account: accountLabel, rootToken: bound && !bound.moved ? bound.token : undefined };
@@ -754,21 +767,7 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     label: restoring ? undefined : wanted.label, level: restoring?.level?.selected };
   const current = usingSnapshots ? await withinDeadline(() => snapshotPickerOption(target, expected, clickDeadline, Boolean(restoring)), clickDeadline) : await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
     const page = node.ownerDocument;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const resolvedAccountLabel = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => page.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const resolvedAccountLabel = readDocumentAccount(page);
     const state = { href: page.location.href, account: resolvedAccountLabel, clicked: false };
     const view = page.defaultView;
     if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
@@ -1081,26 +1080,12 @@ async function openRootTab() {
   checkGooglePage(tab.url());
   // The account link shows once Gemini has loaded. This wait only paces the
   // read below, which checks the document it binds.
-  const account = tab.locator(accountSelector);
+  const account = firstVisibleAccount(tab);
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
   if (usingSnapshots) return withinDeadline(() => watchSnapshotRoot(tab, actionDeadline));
   const roots = accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
   const bound = await evaluateBeforeDeadline(() => tab.evaluate(({ email, roots, selector }) => {
-    const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const label = (() => {
-      if (!link) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = link.getAttribute("aria-label");
-      const rawIds = link.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => document.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const label = readDocumentAccount(document);
     const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
       !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
       Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
@@ -1235,21 +1220,7 @@ function inspectTurn(root, spec) {
     return draftText(editor)?.replace(/\r\n/g, "\n") === spec.prompt.replace(/\r\n/g, "\n");
   }
 
-  const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-  const resolvedAccount = (() => {
-    if (!account) return undefined;
-    const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-    const direct = account.getAttribute("aria-label");
-    const rawIds = account.getAttribute("aria-labelledby");
-    const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-    const parts = ids.map(id => document.getElementById?.(id))
-      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-      .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-    if (emails.length > 1) return null;
-    return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-  })();
+  const resolvedAccount = readDocumentAccount(document);
   const identity = { href: location.href, label: resolvedAccount };
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
@@ -1642,7 +1613,22 @@ async function openOwnedTab(url) {
   const opening = openTab(url);
   openings.add(opening);
   try {
-    return await opening;
+    const chat = await opening;
+    // Gemini hides both account controls once a narrow tab leaves the chat
+    // root. Size only our own Aside tabs like the dedicated browser drivers.
+    if (chat.setViewportSize) {
+      try {
+        await withinDeadline(() => chat.setViewportSize({ width: 1280, height: 900 }));
+      } catch (error) {
+        try {
+          await checkForRefusal(chat, Math.min(restorationDeadline, Date.now() + finalReadBudget));
+        } finally {
+          await closeAll([chat]);
+        }
+        throw error;
+      }
+    }
+    return chat;
   } finally {
     openings.delete(opening);
   }
