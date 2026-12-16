@@ -352,6 +352,8 @@ bun run provider serve
 
 계정 값은 본인의 것으로 바꾸고, API 키는 서버와 클라이언트 실행 환경에 같은 값을 설정하세요. PowerShell에서는 `$env:변수명 = '값'`으로 설정합니다. `--config-dir` 또는 Gemination의 `--profile`을 사용한다면 빌드와 실행에 같은 옵션을 주세요.
 
+Gemination은 요청용 탭을 1280×900으로 열고 사이드바나 상단 Google 계정 버튼의 이메일을 확인합니다. 두 곳에 서로 다른 계정이 보이면 전송을 중단합니다. 보호 모드에서 새 대화의 대화 목록이 보이지 않아 전송을 확인할 수 없을 때도 보내지 않습니다.
+
 서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. 별도 설정이 없으면 `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요. Gemini 응답이 시간 안에 끝나지 않으면 504 `browser_timeout`을 반환합니다. 브라우저 세션이 실패한 응답(`browser_failed`, `browser_timeout`, `browser_canceled`, `invalid_browser_tool_reply`, 처리 중일 때의 429 `browser_busy`)에는 `X-Should-Retry: false`를 붙입니다. 프롬프트가 이미 전송됐을 수 있으므로 클라이언트가 자동으로 다시 보내지 않게 하려는 것입니다.
 
 `response_format`은 `text`, `json_object`, `json_schema`를 받으며 완료된 JSON 답과 함수 인자를 검증합니다. 잘못된 스키마와 지원하지 않는 키워드는 전송 전에 400으로 거절합니다. 기본 타입·범위·객체·배열 제약에 더해 `anyOf`, `oneOf`, `allOf`, `not`, 제한된 로컬 `$ref`, Go RE2 `pattern`, `uniqueItems`를 지원합니다. `format`, 외부/재귀 참조 등은 지원하지 않습니다. `strict: true`는 객체 루트와 모든 객체의 `additionalProperties: false`, 전체 속성을 포함하는 `required`를 요구합니다. 선택적인 값은 nullable로 표현하세요. 검증에 실패한 완료 출력은 502로 끝나며, strict 함수 묶음은 일부만 전달하지 않습니다. 세부 규칙과 마이그레이션은 [Provider 계약](docs/provider-contract.md)을 확인하세요.

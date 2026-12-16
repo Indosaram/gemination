@@ -335,6 +335,8 @@ bun run provider serve
 
 請將帳號值改為你自己的，並在伺服器與用戶端環境設定相同的 API 金鑰。PowerShell 請以 `$env:變數名 = '值'` 設定。若使用 `--config-dir` 或 Gemination 的 `--profile`，請在建置與執行時給予相同選項。
 
+Gemination 將請求專用分頁設為 1280×900，並透過側邊欄或頂端的 Google 帳戶按鈕核對電子郵件。若兩處顯示的帳戶不同，就不會傳送。在保護模式下，新對話還需顯示對話清單，以確認訊息的去向。
+
 伺服器啟動後，可用 `omp models gemination` 確認模型並以 `omp --model gemination/gemini-web` 選擇。若無額外設定，`gemini-web` 會使用 Aside 的 Gemini Web 中所選模型。支援文字與函式呼叫，`stream: true` 會於網頁回應完成後送出 SSE。若回傳 `browser_failed`，請在 Aside 確認設定檔與登入帳號。若 Gemini 回應未在時限內完成，會回傳 504 `browser_timeout`。瀏覽器工作階段失敗的回應（`browser_failed`、`browser_timeout`、`browser_canceled`、`invalid_browser_tool_reply`，以及處理中的 429 `browser_busy`）會附上 `X-Should-Retry: false`，避免用戶端自動重送，因為提示可能已送出。
 
 `response_format` 支援 `text`、`json_object` 與 `json_schema`，在生成完成後驗證 JSON 回覆與函式參數。格式錯誤或不支援的 schema 關鍵字會在傳送前回傳 400。除基本型別、範圍、物件與陣列限制外，亦支援 `anyOf`、`oneOf`、`allOf`、`not`、有限的本地 `$ref`、Go RE2 `pattern` 與 `uniqueItems`；不支援 `format`、遠端或遞迴參照。`strict: true` 要求物件根節點、每個物件的 `additionalProperties: false`，並將所有屬性列入 `required`；選擇性資料請用 nullable。完成輸出不符規則時回傳 502，strict 工具批次不會只交付有效部分。完整規則與遷移請見 [Provider 契約](docs/provider-contract.md)。

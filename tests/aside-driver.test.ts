@@ -171,6 +171,7 @@ function evaluateInPage<T>(read: (input: never) => T, href: string, {
     },
     querySelector: (candidate: string) => candidate.startsWith("a.mavatar-footer-left") ? account : null,
     querySelectorAll: (candidate: string): object[] => {
+      if (candidate.startsWith("a.mavatar-footer-left")) return account ? [account] : [];
       const turns = chat.select(candidate, page);
       if (turns) return turns;
       if (!candidate.includes("send-button-container") || !send || ready?.() === false) return [];
@@ -418,6 +419,19 @@ test("waits within the account window when aria-labelledby hydrates from placeho
   expect(seen).toEqual({ fills: 1, clicks: 0, closed: 0 });
 });
 
+test("a labelled sidebar that keeps showing another account ends with account_mismatch", async () => {
+  const { state, seen } = labelledByState({ frames: [{ name: { text: "Other (other@example.org)" } }] });
+  let now = 0;
+  state.Date = { now: () => now };
+  state.setTimeout = (run: () => void, ms: number) => {
+    if (ms <= 100) queueMicrotask(() => { now += ms; run(); });
+  };
+  await pageScript.runInNewContext(state);
+  await expect(state.gemination!.prepare()).rejects.toThrow("account_mismatch");
+  expect(now).toBe(12_000);
+  expect(seen).toEqual({ fills: 0, clicks: 0, closed: 1 });
+});
+
 test.each<{ readonly scenario: string; readonly directLabel: string | null; readonly frame: LabelledByMap }>([
   { scenario: "points inside user-query", directLabel: "Google 계정", frame: { "ogb-spoof": { text: `Spoof (${email})`, inChat: true } } },
   { scenario: "conflicts with another address in aria-label", directLabel: "Google Account (other@example.org)", frame: { "ogb-name": { text: `Real (${email})` } } },
@@ -560,6 +574,22 @@ test.each([
   if (error) await expect(dispatchPrepared(state)).rejects.toThrow(error);
   else await expect(dispatchPrepared(state)).resolves.toBe(true);
   expect({ navigations: page.navigations, sends, closed }).toEqual({ navigations: 1, sends: error ? 0 : 1, closed: error ? 1 : 0 });
+});
+
+test("an owned tab that reaches Google's refusal while resizing reports it before closing", async () => {
+  const closed: string[] = [];
+  let address = savedRoot;
+  await expect(runPage({
+    URL, request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    openTab: () => ({
+      url: () => address,
+      setViewportSize() { address = sorryPage; throw new Error("tab navigated"); },
+      evaluate() { throw new Error("execution context destroyed"); },
+    }),
+    closeTab: () => { closed.push(address); },
+  })).rejects.toThrow("google_sorry");
+  expect(closed).toEqual([sorryPage]);
 });
 
 test.each(["account", "editor"])("preserves google_sorry when the $scenario wait redirects before send", async stage => {
@@ -2373,6 +2403,7 @@ function pickerPage({
           return rendered().find(node => node.matches(selector)) ?? null;
         },
         querySelectorAll(selector: string): object[] {
+          if (selector.startsWith("a.mavatar-footer-left")) return [{ getAttribute: accountLabel }];
           // Gemini shows its response after the user turn it sent.
           if ((selector === "model-response" || selector === "user-query, model-response") &&
               responseCount() && !chat.select("model-response", pickerDocument)!.length) {
@@ -2831,6 +2862,7 @@ function historyPage(options: HistoryFixture = {}) {
       location,
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector) ?? tab.pickerDocument.querySelector(selector),
       querySelectorAll(selector: string): object[] {
+        if (selector.startsWith("a.mavatar-footer-left")) return [new FakeElement("a", { "aria-label": "Account (" + view.email + ")" }, [])];
         if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
           return [{ closest: () => null, getClientRects: () => [{ width: 12, height: 12 }] }];
         }

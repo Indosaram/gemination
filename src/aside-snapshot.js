@@ -1,7 +1,6 @@
 // Runs in the driver's local REPL, not in the page. Protected tabs expose the
 // visible UI through Aside's snapshots and locators; never inject page code or
 // read form values, hidden content, clipboard data or the tab's full markup.
-const snapshotAccount = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]';
 const snapshotEditor = 'rich-textarea .ql-editor[role="textbox"][contenteditable="true"]';
 
 function snapshotRequire(ok) {
@@ -35,9 +34,7 @@ async function snapshotIdentity(chat, deadline, expected) {
     snapshotUnsafe = true;
     throw new Error("account_mismatch");
   }
-  const account = chat.locator(snapshotAccount);
-  snapshotRequire(await account.count() === 1 && await account.isVisible());
-  const label = await readAccountLocatorLabel(account, deadline, chat);
+  const label = await accountLabelAt(chat, deadline);
   checkLabel(label);
   snapshotRequire(snapshotAddress(chat, expected) === href);
   return { href, label };
@@ -86,7 +83,7 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
     else await ref.click({ timeout });
     // A changed address cannot authorize another action. Even a fresh Send
     // must first be acknowledged in the screen from which we issued it.
-    await snapshotAt(chat, before.href, snapshotAccount, deadline);
+    await snapshotAt(chat, before.href, accountSelector, deadline);
     await snapshotIdentity(chat, deadline, expected);
   } catch (error) {
     snapshotUnsafe = true;
@@ -105,7 +102,7 @@ async function watchSnapshotRoot(chat, deadline) {
   const moved = () => { watch.changed = true; };
   chat.waitForEvent("framenavigated", { timeout: remainingTime(deadline) }).then(moved, moved);
   const location = { root, watch };
-  await snapshotAt(chat, location, snapshotAccount, deadline);
+  await snapshotAt(chat, location, accountSelector, deadline);
   await snapshotIdentity(chat, deadline, location);
   return location;
 }
