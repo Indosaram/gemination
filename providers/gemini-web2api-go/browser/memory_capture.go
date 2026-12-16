@@ -200,7 +200,7 @@ func memoryWriterEnvironment() []string {
 		"HOME", "USERPROFILE", "PATH", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
 		"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 		"APPDATA", "LOCALAPPDATA", "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
-		memoryCwdEnv, "OMATION_MEMORY_AGENT_DIR",
+		memoryCwdEnv, "OMATION_MEMORY_AGENT_DIR", "CODEX_HOME", "OMO_AGENT_DIR",
 	}
 	env := make([]string, 0, len(names))
 	for _, name := range names {

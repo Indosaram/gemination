@@ -28,7 +28,7 @@ const gatewaySettingsEnv = [
   "GEMINATION_MAX_PROMPT_BYTES", "GEMINATION_CONTEXT_COMPACTION",
   "GEMINATION_CONTINUATION_TTL", "GEMINATION_STREAM_KEEPALIVE",
 ] as const;
-const memoryCaptureEnv = ["OMATION_MEMORY_WRITER", "OMATION_MEMORY_CWD", "OMATION_MEMORY_AGENT_DIR"] as const;
+const memoryCaptureEnv = ["OMATION_MEMORY_WRITER", "OMATION_MEMORY_CWD", "OMATION_MEMORY_AGENT_DIR", "CODEX_HOME", "OMO_AGENT_DIR"] as const;
 
 type BrowserBinding = ChromiumBinding | AbkitBinding | {
   readonly GEMINATION_ASIDE_BIN: string;
