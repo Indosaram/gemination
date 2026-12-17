@@ -406,7 +406,7 @@ describe("MCP stdio transport end-to-end", () => {
     }
   }, 30_000);
 
-  test("serves the 12 local tools plus account rotation over stdio without OAuth or tunnel", async () => {
+  test("serves the local tools plus account rotation over stdio without OAuth or tunnel", async () => {
     const ws = realpathSync(makeTempDir("gemination-stdio-ws-"));
     const outside = realpathSync(makeTempDir("gemination-stdio-out-"));
     const cfgDir = makeTempDir("gemination-stdio-cfg-");
@@ -433,6 +433,7 @@ describe("MCP stdio transport end-to-end", () => {
       for (const required of [
         "local_info",
         "read_file",
+        "read_image",
         "write_file",
         "edit_file",
         "undo_file",
@@ -455,7 +456,7 @@ describe("MCP stdio transport end-to-end", () => {
         expect(names).toContain(required);
       }
       // The original local tools keep their contracts; rotation adds tools, it does not replace any.
-      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(17);
+      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(18);
 
       const info = await client.callTool({ name: "local_info", arguments: {} });
       expect(info.isError).not.toBe(true);

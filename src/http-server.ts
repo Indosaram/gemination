@@ -66,6 +66,7 @@ import {
   updateStudioState,
 } from "./studio-state.ts";
 import { createGeminationMcpServer, openWorkspaceGit } from "./tools.ts";
+import { ImageTicketStore } from "./image-tickets.ts";
 import type { TunnelController } from "./tunnel-controller.ts";
 import {
   findCloudflaredBinary,
@@ -238,6 +239,7 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   let explicitPublicBaseUrl = options.initialPublicBaseUrl?.replace(/\/+$/, "");
   const localCsrfToken = randomBytes(24).toString("hex");
+  const imageTickets = new ImageTicketStore();
   const startedAt = new Date().toISOString();
   let runtimeMeta: ServerRuntimeMeta = { ...(options.runtimeMeta ?? {}) };
   let latestSessionPin: string | undefined = options.runtimeMeta?.initialPin;
@@ -323,6 +325,27 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
         );
       }
 
+      if (req.method === "GET" && pathname.startsWith("/_media/")) {
+        const token = pathname.slice("/_media/".length);
+        const ticket = imageTickets.consume(token);
+        if (!ticket) {
+          return jsonResponse(
+            { error: "not_found", message: "Image ticket expired or invalid" },
+            404,
+            { "Cache-Control": "no-store" },
+          );
+        }
+        return new Response(new Uint8Array(ticket.data), {
+          status: 200,
+          headers: {
+            "Content-Type": ticket.mimeType,
+            "Content-Length": String(ticket.data.byteLength),
+            "Cache-Control": "no-store, max-age=0",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+
       if (
         req.method === "GET"
         && (pathname === "/.well-known/oauth-protected-resource"
@@ -406,6 +429,13 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
           audit: options.audit,
           processManager: options.processManager,
           authInfo: authResult.authInfo,
+          issueImageTicket: (data, mimeType) => {
+            const { token, expiresAt } = imageTickets.issue(data, mimeType);
+            return {
+              url: `${publicBaseUrl}/_media/${token}`,
+              expiresAt: new Date(expiresAt).toISOString(),
+            };
+          },
         });
         const transport = new WebStandardStreamableHTTPServerTransport({
           sessionIdGenerator: undefined,

@@ -132,4 +132,5 @@ export interface ToolContext {
     list(): ManagedProcessInfo[];
   };
   authInfo?: AuthInfo;
+  issueImageTicket?: (data: Buffer, mimeType: string) => { url: string; expiresAt: string } | null;
 }
