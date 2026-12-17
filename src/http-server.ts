@@ -259,6 +259,9 @@ export function startGeminationHttpServer(options: HttpServerOptions): Geminatio
   options.oauth.setOnPinConsumed(() => {
     latestSessionPin = undefined;
   });
+  options.oauth.setAuditLogger((entry) => {
+    options.audit.log(entry);
+  });
 
   const persistConfig = (): void => {
     saveConfig(

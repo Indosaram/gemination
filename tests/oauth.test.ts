@@ -780,4 +780,52 @@ describe("OAuthServer shared state and DCR active session protection", () => {
       expect(remainingIds.has(id)).toBe(true);
     }
   });
+
+  test("replays rotated refresh token pair within grace window and emits sanitized audit events", async () => {
+    const auditEvents: Array<{ tool: string; ok: boolean; clientId?: string; summary: string; error?: string }> = [];
+    oauth.setAuditLogger((entry) => auditEvents.push(entry));
+
+    const clientId = await registerClient(oauth, "Grace Gemini");
+    const tokens = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+
+    const first = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(first.status).toBe(200);
+    const rotated = (await first.json()) as { access_token: string; refresh_token: string };
+
+    // Old access token is still immediately revoked.
+    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(false);
+
+    // Retry with the same old refresh token within the grace window returns the identical rotated pair.
+    const retry = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(retry.status).toBe(200);
+    const retried = (await retry.json()) as { access_token: string; refresh_token: string };
+    expect(retried).toEqual(rotated);
+
+    // Revoking the rotated access token invalidates the grace entry too.
+    const revokeRes = await oauth.handleRevoke(
+      new Request(`${BASE_URL}/oauth/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: rotated.access_token }).toString(),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    const afterRevoke = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(afterRevoke.status).toBe(400);
+    expect(await afterRevoke.json()).toMatchObject({ error: "invalid_grant" });
+
+    // Audit trail captures lifecycle + rejection events without leaking raw tokens.
+    const tools = auditEvents.map((e) => e.tool);
+    expect(tools).toContain("oauth:token_issued");
+    expect(tools).toContain("oauth:token_refreshed");
+    expect(tools).toContain("oauth:token_refresh_grace");
+    expect(tools).toContain("oauth:bearer_rejected");
+    expect(tools).toContain("oauth:token_error");
+    expect(tools).toContain("oauth:revoked");
+    const serialized = JSON.stringify(auditEvents);
+    expect(serialized).not.toContain(tokens.access_token);
+    expect(serialized).not.toContain(tokens.refresh_token);
+    expect(serialized).not.toContain(rotated.access_token);
+    expect(serialized).not.toContain(rotated.refresh_token);
+  });
 });
