@@ -118,7 +118,18 @@ describe("Gemini Agent local MCP bridge", () => {
       params: { name: "read_file", arguments: { path: "hello.txt" } },
     });
     expect(read.status).toBe(200);
-    expect((await read.json() as { result: { content: Array<{ text: string }> } }).result.content[0]?.text)
-      .toContain("hello from local MCP");
+    const readText = (await read.json() as { result: { content: Array<{ text: string }> } }).result.content[0]?.text ?? "";
+    const wrapped = /^\[UNTRUSTED_TOOL_OUTPUT:([0-9a-f]{12}) tool=read_file [^\]]+\]\n([\s\S]*)\n\[\/UNTRUSTED_TOOL_OUTPUT:\1\]$/.exec(readText);
+    expect(wrapped).not.toBeNull();
+    expect(wrapped![2]).toContain("hello from local MCP");
+
+    const missing = await mcpPost({
+      jsonrpc: "2.0", id: 4, method: "tools/call",
+      params: { name: "read_file", arguments: { path: "missing.txt" } },
+    });
+    expect(missing.status).toBe(200);
+    const missingBody = await missing.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(missingBody.result.isError).toBe(true);
+    expect(missingBody.result.content[0]?.text).toMatch(/^\[UNTRUSTED_TOOL_OUTPUT:([0-9a-f]{12}) tool=read_file /);
   });
 });

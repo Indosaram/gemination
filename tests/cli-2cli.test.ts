@@ -344,7 +344,9 @@ describe("gemination 2cli frontend", () => {
       expect(existsSync(filePath)).toBe(true);
       const body = readFileSync(filePath, "utf8");
       expect(body).toContain("cli.ts");
-      expect(statSync(filePath).mode & 0o111).toBeGreaterThan(0);
+      if (process.platform !== "win32") {
+        expect(statSync(filePath).mode & 0o111).toBeGreaterThan(0);
+      }
     }
 
     const capUninstall = makeIo();

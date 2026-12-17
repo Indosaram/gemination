@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,10 +28,18 @@ const LEGACY_AGENT_MODEL = "gemini-agent";
 const DEFAULT_PORT = 8083;
 const DEFAULT_AGENT_PORT = 8084;
 const DEFAULT_TIMEOUT_SEC = 120;
+const DEFAULT_AGENT_TIMEOUT_SEC = 620;
 const STATUS_TIMEOUT_SEC = 10;
 const MAX_FILE_BYTES = 512 * 1024;
 const MAX_PROMPT_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const SHIM_MARKER = "# managed-by: gemination install-cli";
+
+function expandUserPath(rawPath: string, home: string): string {
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) return join(home, rawPath.slice(2));
+  return rawPath;
+}
 
 export interface TwoCliIo {
   readonly readAllStdin?: () => Promise<string>;
@@ -170,10 +178,8 @@ function normalizeFileFlags(raw: unknown): string[] {
   return [];
 }
 
-function readUtf8Attachment(pathArg: string, cwd: string): string {
-  const candidate = pathArg.startsWith("~/") || pathArg === "~"
-    ? join(homedir(), pathArg.slice(1))
-    : pathArg;
+function readUtf8Attachment(pathArg: string, cwd: string, home: string): string {
+  const candidate = expandUserPath(pathArg, home);
   const target = resolve(cwd, candidate);
   let stats;
   try {
@@ -202,10 +208,11 @@ export async function composePromptInput(options: {
 }): Promise<string> {
   const io = options.io ?? {};
   const cwd = io.cwd ?? process.cwd();
+  const home = io.homeDir ?? homedir();
   const isTTY = io.isStdinTTY ?? Boolean(process.stdin.isTTY);
   const readStdin = io.readAllStdin ?? readProcessStdin;
 
-  const blocks = options.files.map((filePath) => readUtf8Attachment(filePath, cwd));
+  const blocks = options.files.map((filePath) => readUtf8Attachment(filePath, cwd, home));
   const useExplicitDash = options.positionals.length === 1 && options.positionals[0] === "-";
   const positionalText = useExplicitDash ? "" : options.positionals.join(" ").trim();
 
@@ -269,10 +276,17 @@ function resolveConnectionSettings(
   const configDirArg = typeof values["config-dir"] === "string" ? values["config-dir"] : undefined;
   const profileArg = typeof values.profile === "string" ? values.profile : undefined;
   const prevConfigEnv = process.env.GEMINATION_CONFIG_DIR;
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
   let configDir: string;
   try {
-    if (env.GEMINATION_CONFIG_DIR !== undefined && !configDirArg && !profileArg) {
-      process.env.GEMINATION_CONFIG_DIR = env.GEMINATION_CONFIG_DIR;
+    if (io.env !== undefined && !configDirArg && !profileArg) {
+      if (env.GEMINATION_CONFIG_DIR === undefined) delete process.env.GEMINATION_CONFIG_DIR;
+      else process.env.GEMINATION_CONFIG_DIR = env.GEMINATION_CONFIG_DIR;
+    }
+    if (io.homeDir !== undefined && !configDirArg && !profileArg && !env.GEMINATION_CONFIG_DIR) {
+      process.env.HOME = io.homeDir;
+      process.env.USERPROFILE = io.homeDir;
     }
     configDir = resolveConfigDir({ configDir: configDirArg, profile: profileArg });
   } catch (err) {
@@ -280,6 +294,10 @@ function resolveConnectionSettings(
   } finally {
     if (prevConfigEnv === undefined) delete process.env.GEMINATION_CONFIG_DIR;
     else process.env.GEMINATION_CONFIG_DIR = prevConfigEnv;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
   }
 
   const baseUrlArg = typeof values["base-url"] === "string" ? values["base-url"].trim() : "";
@@ -309,7 +327,8 @@ function resolveProviderApiKey(
 
   const keyFileArg = typeof values["key-file"] === "string" ? values["key-file"].trim() : "";
   if (keyFileArg) {
-    const resolvedKeyFile = resolve(io.cwd ?? process.cwd(), keyFileArg);
+    const home = io.homeDir ?? homedir();
+    const resolvedKeyFile = resolve(io.cwd ?? process.cwd(), expandUserPath(keyFileArg, home));
     if (!existsSync(resolvedKeyFile)) {
       throw new Cli2UsageError(`Key file not found: ${keyFileArg}`);
     }
@@ -344,17 +363,32 @@ function classifyHttpFailure(status: number, rawBody: string, parsedData: unknow
   readonly errorMessage: string;
 } {
   const errObj = isPlainRecord(parsedData) && isPlainRecord(parsedData.error) ? parsedData.error : undefined;
+  const plainError = isPlainRecord(parsedData) && typeof parsedData.error === "string" && parsedData.error.trim()
+    ? parsedData.error.trim()
+    : "";
   const bodyMessage =
     typeof errObj?.message === "string" && errObj.message.trim()
       ? errObj.message.trim()
-      : rawBody.trim().slice(0, 400) || `HTTP ${status}`;
-  const bodyCode = typeof errObj?.code === "string" && errObj.code.trim() ? errObj.code.trim() : "";
+      : plainError || rawBody.trim().slice(0, 400) || `HTTP ${status}`;
+  const bodyCode =
+    typeof errObj?.code === "string" && errObj.code.trim()
+      ? errObj.code.trim()
+      : plainError;
 
   if (status === 401 || status === 403 || bodyCode === "unauthorized" || bodyCode === "login_required") {
     return { exitCode: EXIT_CODE.AUTH, errorCode: bodyCode || "unauthorized", errorMessage: bodyMessage };
   }
   if (status === 429 || bodyCode === "quota_exhausted" || bodyCode === "rate_limited") {
     return { exitCode: EXIT_CODE.QUOTA, errorCode: bodyCode || "rate_limited", errorMessage: bodyMessage };
+  }
+  if (
+    status === 504 ||
+    status === 408 ||
+    bodyCode === "agent_run_timeout" ||
+    bodyCode === "still_running" ||
+    bodyCode === "timeout"
+  ) {
+    return { exitCode: EXIT_CODE.TIMEOUT, errorCode: bodyCode || "timeout", errorMessage: bodyMessage };
   }
   if (status === 400 || status === 404 || status === 422) {
     return { exitCode: EXIT_CODE.USAGE, errorCode: bodyCode || `http_${status}`, errorMessage: bodyMessage };
@@ -593,12 +627,12 @@ Options:
       --system <text>         System prompt
       --key <id>              Explicit Idempotency-Key header
       --api-key <token>       Override GEMINATION_PROVIDER_API_KEY
-      --key-file <path>       Read Bearer key from file (default: <configDir>/provider.key)
+      --key-file <path>       Read Bearer key from file (default: <configDir>/provider.key or agents.key)
       --base-url <url>        Gateway base URL (default: http://127.0.0.1:8083/v1)
       --port <n>              Gateway port (1-65535; mutually exclusive with --base-url)
       --config-dir <dir>      Gemination config directory
       --profile <name>        Gemination named profile
-      --timeout <sec>         Request timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC})
+      --timeout <sec>         Request timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC} web, ${DEFAULT_AGENT_TIMEOUT_SEC} agent)
   -o, --output <path>         Save response to file
       --json                  Emit structured JSON output
   -h, --help                  Show this help
@@ -627,7 +661,9 @@ Options:
       --key-file <path>       Read Bearer key from file
       --base-url <url>        Gateway base URL (default: http://127.0.0.1:8083/v1)
       --port <n>              Gateway port
-      --timeout <sec>         Request timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC})
+      --config-dir <dir>      Gemination config directory
+      --profile <name>        Gemination named profile
+      --timeout <sec>         Request timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC} web, ${DEFAULT_AGENT_TIMEOUT_SEC} agent)
       --json                  Emit JSON per turn
   -h, --help                  Show this help
 `,
@@ -701,8 +737,18 @@ async function runAsk(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCliE
   }
 
   const agent = resolveTrack(parsed.values);
+  if (agent && (parsed.values.account !== undefined || parsed.values.session !== undefined)) {
+    throw new Cli2UsageError("--account and --session are only supported on the Gemini Web track.");
+  }
+  const explicitModel = typeof parsed.values.model === "string" ? parsed.values.model.trim() : "";
+  if (explicitModel && agent && !isAgentModel(explicitModel)) {
+    throw new Cli2UsageError(`Model "${explicitModel}" belongs to the Gemini Web track; omit --agent or use ${DEFAULT_AGENT_MODEL}[:<id>].`);
+  }
+  if (explicitModel && !agent && parsed.values.track !== undefined && isAgentModel(explicitModel)) {
+    throw new Cli2UsageError(`Model "${explicitModel}" belongs to the Gemini Agent track; remove --track web or use ${DEFAULT_MODEL}.`);
+  }
   const { baseUrl, configDir } = resolveConnectionSettings(parsed.values, io, agent);
-  const timeoutMs = parseTimeoutMs(parsed.values.timeout, DEFAULT_TIMEOUT_SEC);
+  const timeoutMs = parseTimeoutMs(parsed.values.timeout, agent ? DEFAULT_AGENT_TIMEOUT_SEC : DEFAULT_TIMEOUT_SEC);
   const prompt = await composePromptInput({
     positionals: parsed.positionals,
     files: normalizeFileFlags(parsed.values.file),
@@ -710,7 +756,7 @@ async function runAsk(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCliE
   });
   const apiKey = resolveProviderApiKey(parsed.values, configDir, io, true, agent);
 
-  const model = (typeof parsed.values.model === "string" ? parsed.values.model.trim() : "") || (agent ? DEFAULT_AGENT_MODEL : DEFAULT_MODEL);
+  const model = explicitModel || (agent ? DEFAULT_AGENT_MODEL : DEFAULT_MODEL);
   const account = !agent && typeof parsed.values.account === "string" ? parsed.values.account : undefined;
   const sessionId = !agent && typeof parsed.values.session === "string" ? parsed.values.session : undefined;
   const idemKey =
@@ -735,14 +781,26 @@ async function runAsk(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCliE
   });
 
   if (!result.ok) {
+    const errData = isPlainRecord(result.data) && isPlainRecord(result.data.error) ? result.data.error : undefined;
+    const interactionId =
+      result.headers.get("x-gemination-interaction-id")?.trim() ||
+      (typeof errData?.interaction_id === "string" ? errData.interaction_id : undefined);
+    const idempotency = result.headers.get("x-gemination-idempotency")?.trim() || undefined;
+    const dispatch = result.headers.get("x-gemination-dispatch")?.trim() || undefined;
     emitJsonErr(io, result.errorCode, result.errorMessage, {
       status: result.status,
       endpoint: endpointUsed,
+      idempotencyKey,
+      ...(interactionId ? { interactionId } : {}),
+      ...(idempotency ? { idempotency } : {}),
+      ...(dispatch ? { dispatch } : {}),
     });
     return result.exitCode;
   }
 
   const extracted = extractChatReply(result.data);
+  const interactionId = result.headers.get("x-gemination-interaction-id")?.trim() || undefined;
+  const idempotency = result.headers.get("x-gemination-idempotency")?.trim() || undefined;
   const payload = {
     ok: true,
     service: agent ? "gemination-agent" : "gemination",
@@ -750,6 +808,8 @@ async function runAsk(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCliE
     model: extracted.model ?? model,
     endpoint: endpointUsed,
     idempotencyKey,
+    ...(interactionId ? { interactionId } : {}),
+    ...(idempotency ? { idempotency } : {}),
     ...(sessionId ? { session: sessionId } : {}),
     ...(account ? { account } : {}),
     output: extracted.text,
@@ -772,7 +832,7 @@ async function fetchStatusPayload(options: {
   readonly timeoutMs: number;
   readonly agent?: boolean;
 }): Promise<{ readonly ok: true; readonly payload: Record<string, unknown> } | { readonly ok: false; readonly failed: HttpJsonResult }> {
-  const [capsRes, modelsRes] = await Promise.all([
+  const [capsRes, modelsRes, poolRes] = await Promise.all([
     requestGatewayJson({
       url: `${options.baseUrl}/capabilities`,
       method: "GET",
@@ -785,13 +845,15 @@ async function fetchStatusPayload(options: {
       apiKey: options.apiKey,
       timeoutMs: options.timeoutMs,
     }),
+    options.agent
+      ? Promise.resolve(undefined)
+      : requestGatewayJson({
+          url: `${options.baseUrl}/pool`,
+          method: "GET",
+          apiKey: options.apiKey,
+          timeoutMs: options.timeoutMs,
+        }),
   ]);
-  const poolRes = options.agent ? undefined : await requestGatewayJson({
-    url: `${options.baseUrl}/pool`,
-    method: "GET",
-    apiKey: options.apiKey,
-    timeoutMs: options.timeoutMs,
-  });
 
   if (!capsRes.ok && !modelsRes.ok) {
     const primary = capsRes.exitCode === EXIT_CODE.AUTH ? capsRes : modelsRes.exitCode === EXIT_CODE.AUTH ? modelsRes : capsRes;
@@ -930,11 +992,21 @@ async function runRepl(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCli
   }
 
   const agent = resolveTrack(parsed.values);
+  if (agent && (parsed.values.account !== undefined || parsed.values.session !== undefined)) {
+    throw new Cli2UsageError("--account and --session are only supported on the Gemini Web track.");
+  }
+  const explicitModel = typeof parsed.values.model === "string" ? parsed.values.model.trim() : "";
+  if (explicitModel && agent && !isAgentModel(explicitModel)) {
+    throw new Cli2UsageError(`Model "${explicitModel}" belongs to the Gemini Web track; omit --agent or use ${DEFAULT_AGENT_MODEL}[:<id>].`);
+  }
+  if (explicitModel && !agent && parsed.values.track !== undefined && isAgentModel(explicitModel)) {
+    throw new Cli2UsageError(`Model "${explicitModel}" belongs to the Gemini Agent track; remove --track web or use ${DEFAULT_MODEL}.`);
+  }
   const { baseUrl, configDir } = resolveConnectionSettings(parsed.values, io, agent);
-  const timeoutMs = parseTimeoutMs(parsed.values.timeout, DEFAULT_TIMEOUT_SEC);
+  const timeoutMs = parseTimeoutMs(parsed.values.timeout, agent ? DEFAULT_AGENT_TIMEOUT_SEC : DEFAULT_TIMEOUT_SEC);
   const apiKey = resolveProviderApiKey(parsed.values, configDir, io, true, agent);
 
-  let model = (typeof parsed.values.model === "string" ? parsed.values.model.trim() : "") || (agent ? DEFAULT_AGENT_MODEL : DEFAULT_MODEL);
+  let model = explicitModel || (agent ? DEFAULT_AGENT_MODEL : DEFAULT_MODEL);
   let account = !agent && typeof parsed.values.account === "string" ? parsed.values.account.trim() || undefined : undefined;
   let sessionId = !agent && typeof parsed.values.session === "string" ? parsed.values.session.trim() || undefined : undefined;
   const systemText = typeof parsed.values.system === "string" ? parsed.values.system.trim() : "";
@@ -958,13 +1030,19 @@ async function runRepl(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCli
       out("Commands: /help, /model [id], /account [alias|off], /session [id|off], /new, /status, /pool, /exit\n");
       continue;
     }
-    if (line.startsWith("/model")) {
+    if (line === "/model" || /^\/model\s/.test(line)) {
       const nextModel = line.slice(6).trim();
-      if (nextModel) model = nextModel;
+      if (nextModel) {
+        if (agent !== isAgentModel(nextModel)) {
+          out("model switch rejected: restart REPL with --agent or --track web to change tracks.\n");
+          continue;
+        }
+        model = nextModel;
+      }
       out(`model=${model}\n`);
       continue;
     }
-    if (line.startsWith("/account")) {
+    if (line === "/account" || /^\/account\s/.test(line)) {
       if (agent) {
         out("account=(agent track has no account pool)\n");
         continue;
@@ -975,7 +1053,7 @@ async function runRepl(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCli
       out(`account=${account ?? "(auto)"}\n`);
       continue;
     }
-    if (line.startsWith("/session")) {
+    if (line === "/session" || /^\/session\s/.test(line)) {
       if (agent) {
         out("session=(agent history is kept in this REPL)\n");
         continue;
@@ -1031,6 +1109,8 @@ async function runRepl(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCli
     }
 
     const extracted = extractChatReply(result.data);
+    const interactionId = result.headers.get("x-gemination-interaction-id")?.trim() || undefined;
+    const idempotency = result.headers.get("x-gemination-idempotency")?.trim() || undefined;
     history.push({ role: "user", content: line }, { role: "assistant", content: extracted.text });
     const payload = {
       ok: true,
@@ -1038,6 +1118,8 @@ async function runRepl(subArgs: readonly string[], io: TwoCliIo): Promise<TwoCli
       ...(agent ? { track: "agent" } : {}),
       model: extracted.model ?? model,
       idempotencyKey,
+      ...(interactionId ? { interactionId } : {}),
+      ...(idempotency ? { idempotency } : {}),
       ...(sessionId ? { session: sessionId } : {}),
       ...(account ? { account } : {}),
       output: extracted.text,
@@ -1073,15 +1155,37 @@ function runInstallCli(subArgs: readonly string[], io: TwoCliIo): TwoCliExitCode
 
   const home = io.homeDir ?? homedir();
   const binDirArg = typeof parsed.values["bin-dir"] === "string" ? parsed.values["bin-dir"].trim() : "";
-  const binDir = binDirArg ? resolve(io.cwd ?? process.cwd(), binDirArg) : join(home, ".local", "bin");
+  const expandedBinDir = binDirArg ? expandUserPath(binDirArg, home) : "";
+  const binDir = expandedBinDir ? resolve(io.cwd ?? process.cwd(), expandedBinDir) : join(home, ".local", "bin");
   const shimNames = ["gemi", "gemination"] as const;
   const jsonMode = parsed.values.json === true;
 
+  const assertOwnedOrAbsent = (target: string): boolean => {
+    const st = lstatSync(target, { throwIfNoEntry: false });
+    if (!st) return false;
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Cli2UsageError(`Refusing to modify non-regular or symlinked file: ${target}`);
+    }
+    let content: string;
+    try {
+      content = readFileSync(target, "utf8");
+    } catch {
+      throw new Cli2UsageError(`Refusing to modify unreadable file: ${target}`);
+    }
+    if (!content.includes(SHIM_MARKER)) {
+      throw new Cli2UsageError(`Refusing to modify existing file not managed by gemination install-cli: ${target}`);
+    }
+    return true;
+  };
+
   if (parsed.values.uninstall) {
-    const removed: string[] = [];
-    for (const name of shimNames) {
+    const owned = shimNames.map((name) => {
       const target = join(binDir, name);
-      if (existsSync(target)) {
+      return { target, exists: assertOwnedOrAbsent(target) };
+    });
+    const removed: string[] = [];
+    for (const { target, exists } of owned) {
+      if (exists) {
         unlinkSync(target);
         removed.push(target);
       }
@@ -1097,19 +1201,24 @@ function runInstallCli(subArgs: readonly string[], io: TwoCliIo): TwoCliExitCode
   }
 
   mkdirSync(binDir, { recursive: true });
+  for (const name of shimNames) {
+    assertOwnedOrAbsent(join(binDir, name));
+  }
   const cliEntry = resolve(dirname(fileURLToPath(import.meta.url)), "cli.ts");
   const bunBin = process.execPath;
-  const script = `#!/bin/sh\nexec '${shellSingleQuote(bunBin)}' run '${shellSingleQuote(cliEntry)}' "$@"\n`;
+  const script = `#!/bin/sh\n${SHIM_MARKER}\nexec '${shellSingleQuote(bunBin)}' run '${shellSingleQuote(cliEntry)}' "$@"\n`;
 
   const written: string[] = [];
   for (const name of shimNames) {
     const target = join(binDir, name);
-    writeFileSync(target, script, { encoding: "utf8", mode: 0o755 });
+    const tmpPath = join(binDir, `.${name}.tmp-${process.pid}-${randomUUID()}`);
+    writeFileSync(tmpPath, script, { encoding: "utf8", mode: 0o755 });
     try {
-      chmodSync(target, 0o755);
+      chmodSync(tmpPath, 0o755);
     } catch {
       // Ignore chmod failures on non-POSIX filesystems.
     }
+    renameSync(tmpPath, target);
     written.push(target);
   }
 

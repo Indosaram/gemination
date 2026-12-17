@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_CODE, run2CliCommand } from "../src/cli-2cli.ts";
+
+let nextStatusOverride: { status: number; body: unknown; headers?: Record<string, string> } | undefined;
+let nextWaitForAbort = false;
 
 interface AgentRecord {
   pathname: string;
@@ -42,12 +45,34 @@ beforeAll(() => {
         return Response.json({ object: "list", data: [{ id: "gemini-agents" }] });
       }
       if (url.pathname === "/v1/chat/completions") {
+        if (nextWaitForAbort) {
+          nextWaitForAbort = false;
+          return new Promise<Response>((resolve) => {
+            const cleanup = () => {
+              clearTimeout(fallback);
+              resolve(Response.json({ error: { code: "aborted" } }, { status: 499 }));
+            };
+            const fallback = setTimeout(cleanup, 2000);
+            if (req.signal.aborted) cleanup();
+            else req.signal.addEventListener("abort", cleanup, { once: true });
+          });
+        }
+        if (nextStatusOverride) {
+          const override = nextStatusOverride;
+          nextStatusOverride = undefined;
+          return Response.json(override.body, { status: override.status, headers: override.headers });
+        }
         const messages = Array.isArray(body?.messages) ? body.messages as Array<{ role?: string; content?: string }> : [];
         const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
         return Response.json({
           id: "chatcmpl-agent-1",
           model: body?.model ?? "gemini-agents",
           choices: [{ index: 0, message: { role: "assistant", content: `AGENT[${url.pathname}]: ${lastUser}` } }],
+        }, {
+          headers: {
+            "X-Gemination-Interaction-Id": "i_2cli_1",
+            "X-Gemination-Idempotency": "recorded",
+          },
         });
       }
       return Response.json({ error: { code: "not_found", message: "Unknown route" } }, { status: 404 });
@@ -94,7 +119,10 @@ describe("gemination 2cli agent track", () => {
     const askCode = await run2CliCommand("ask", ["--agent", "--json", "hello agent"], capAsk.io);
     expect(askCode).toBe(EXIT_CODE.OK);
     const askJson = JSON.parse(capAsk.getStdout()) as { ok: boolean; track: string; model: string; output: string; service: string };
-    expect(askJson).toMatchObject({ ok: true, track: "agent", model: "gemini-agents", service: "gemination-agent" });
+    expect(askJson).toMatchObject({
+      ok: true, track: "agent", model: "gemini-agents", service: "gemination-agent",
+      interactionId: "i_2cli_1", idempotency: "recorded",
+    });
     expect(askJson.output).toContain("AGENT[/v1/chat/completions]: hello agent");
     expect(agentRecords[0]).toMatchObject({ pathname: "/v1/chat/completions", auth: "Bearer agent-secret-key" });
     expect(agentRecords[0]!.idemKey).toBeTruthy();
@@ -143,5 +171,74 @@ describe("gemination 2cli agent track", () => {
     });
     expect(await run2CliCommand("ask", ["--agent", "hi"], cap.io)).toBe(EXIT_CODE.AUTH);
     expect(cap.getStderr()).toContain("GEMINATION_AGENTS_API_KEY");
+  });
+
+  test("maps 504 timeout, rejects cross-track flags/models, isolates env/tilde, and protects foreign shims", async () => {
+    nextStatusOverride = {
+      status: 504,
+      body: { error: { code: "agent_run_timeout", message: "Timed out waiting", interaction_id: "i_to" } },
+      headers: { "X-Gemination-Interaction-Id": "i_to", "X-Gemination-Idempotency": "recorded" },
+    };
+    const cap504 = makeAgentIo();
+    expect(await run2CliCommand("ask", ["--agent", "--json", "slow"], cap504.io)).toBe(EXIT_CODE.TIMEOUT);
+    const err504 = JSON.parse(cap504.getStderr()) as { error: { code: string; idempotencyKey: string; interactionId: string } };
+    expect(err504.error).toMatchObject({ code: "agent_run_timeout", interactionId: "i_to" });
+    expect(err504.error.idempotencyKey).toBeTruthy();
+
+    nextStatusOverride = { status: 401, body: { error: "unauthorized" } };
+    const cap401 = makeAgentIo();
+    expect(await run2CliCommand("ask", ["--agent", "--json", "hi"], cap401.io)).toBe(EXIT_CODE.AUTH);
+    expect(JSON.parse(cap401.getStderr()).error).toMatchObject({ code: "unauthorized", message: "unauthorized" });
+
+    expect(await run2CliCommand("ask", ["--agent", "-a", "work", "hi"], makeAgentIo().io)).toBe(EXIT_CODE.USAGE);
+    expect(await run2CliCommand("ask", ["--agent", "-s", "s1", "hi"], makeAgentIo().io)).toBe(EXIT_CODE.USAGE);
+    expect(await run2CliCommand("ask", ["--agent", "-m", "gemini-web", "hi"], makeAgentIo().io)).toBe(EXIT_CODE.USAGE);
+    expect(await run2CliCommand("ask", ["--track", "web", "-m", "gemini-agents", "hi"], makeAgentIo().io)).toBe(EXIT_CODE.USAGE);
+
+    const replIo = makeAgentIo(["/models", "/model gemini-web", "/exit"]);
+    expect(await run2CliCommand("repl", ["--agent"], replIo.io)).toBe(EXIT_CODE.OK);
+    expect(replIo.getStdout()).not.toContain("model=s");
+    expect(replIo.getStdout()).toContain("model switch rejected");
+
+    // Tilde expansion for --key-file and --bin-dir uses io.homeDir.
+    const tildeKeyDir = join(tempRoot, "keys");
+    mkdirSync(tildeKeyDir, { recursive: true });
+    writeFileSync(join(tildeKeyDir, "agent.key"), "agent-secret-key\n");
+    const capTilde = makeAgentIo([], { GEMINATION_AGENTS_API_KEY: undefined });
+    expect(await run2CliCommand("status", ["--agent", "--key-file", "~/keys/agent.key", "--json"], capTilde.io)).toBe(EXIT_CODE.OK);
+
+    // Host GEMINATION_CONFIG_DIR does not leak when io.env omits it.
+    const prevHostCfg = process.env.GEMINATION_CONFIG_DIR;
+    const leakedDir = join(tempRoot, "leaked-cfg");
+    mkdirSync(leakedDir, { recursive: true });
+    writeFileSync(join(leakedDir, "agents.key"), "agent-secret-key\n");
+    process.env.GEMINATION_CONFIG_DIR = leakedDir;
+    try {
+      const isolated = makeAgentIo([], { GEMINATION_AGENTS_API_KEY: undefined });
+      expect(await run2CliCommand("status", ["--agent"], isolated.io)).toBe(EXIT_CODE.AUTH);
+    } finally {
+      if (prevHostCfg === undefined) delete process.env.GEMINATION_CONFIG_DIR;
+      else process.env.GEMINATION_CONFIG_DIR = prevHostCfg;
+    }
+
+    nextWaitForAbort = true;
+    const capClientTo = makeAgentIo();
+    expect(await run2CliCommand("ask", ["--agent", "--timeout", "0.05", "--json", "wait"], capClientTo.io)).toBe(EXIT_CODE.TIMEOUT);
+
+    const askHelp = makeAgentIo();
+    expect(await run2CliCommand("ask", ["--help"], askHelp.io)).toBe(EXIT_CODE.OK);
+    expect(askHelp.getStdout()).toContain("620 agent");
+    const replHelp = makeAgentIo();
+    expect(await run2CliCommand("repl", ["--help"], replHelp.io)).toBe(EXIT_CODE.OK);
+    expect(replHelp.getStdout()).toContain("620 agent");
+
+    // install-cli refuses to overwrite or uninstall a foreign file.
+    const foreignBin = join(tempRoot, "foreign-bin");
+    mkdirSync(foreignBin, { recursive: true });
+    writeFileSync(join(foreignBin, "gemi"), "#!/bin/sh\necho foreign\n");
+    expect(await run2CliCommand("install-cli", ["--bin-dir", foreignBin], makeAgentIo().io)).toBe(EXIT_CODE.USAGE);
+    expect(readFileSync(join(foreignBin, "gemi"), "utf8")).toContain("echo foreign");
+    expect(await run2CliCommand("install-cli", ["--uninstall", "--bin-dir", foreignBin], makeAgentIo().io)).toBe(EXIT_CODE.USAGE);
+    expect(readFileSync(join(foreignBin, "gemi"), "utf8")).toContain("echo foreign");
   });
 });

@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveAgentApi } from "../src/agents-api.ts";
 import { runAgents } from "../src/agents-cli.ts";
-import { defaultConfig } from "../src/config.ts";
+import { AgentRequestJournal } from "../src/agents-journal.ts";
+import { completeAgentChat, INJECTION_GUARDRAIL } from "../src/agents-track.ts";
+import { defaultConfig, saveConfig } from "../src/config.ts";
 import { OAuthServer } from "../src/oauth.ts";
 
 const google = "https://generativelanguage.googleapis.com/v1beta";
@@ -13,7 +15,8 @@ const localKey = crypto.randomUUID();
 const envNames = [
   "GEMINI_API_KEY", "GEMINATION_AGENTS_API_KEY", "GEMINATION_AGENTS_ALLOW_PAID",
   "GEMINATION_AGENTS_STATE_DIR", "GEMINATION_AGENT_ID", "GEMINATION_AGENT_WAIT_MS",
-  "GEMINATION_AGENT_POLL_MS", "GEMINATION_AGENT_TOOLS_FILE", "GEMINATION_BOTHUB_MCP_URL",
+  "GEMINATION_AGENT_POLL_MS", "GEMINATION_AGENT_KEEPALIVE_MS", "GEMINATION_MAX_PROMPT_BYTES",
+  "GEMINATION_AGENT_TOOLS_FILE", "GEMINATION_BOTHUB_MCP_URL",
   "GEMINATION_BOTHUB_PEER_KEY_FILE", "GEMINATION_CONFIG_DIR", "GEMINATION_AGENTS_LOCAL_MCP",
   "GEMINATION_AGENTS_LOCAL_MCP_URL", "OMATION_MEMORY_WRITER",
 ];
@@ -116,10 +119,13 @@ describe("Gemini Agent track", () => {
     expect(upstream).toHaveBeenCalledTimes(2);
     const [url, init] = upstream.mock.calls[0]!;
     expect(url).toBe(google + "/interactions");
-    expect(JSON.parse(String(init?.body))).toEqual({
+    const sent = JSON.parse(String(init?.body)) as { system_instruction?: string; [key: string]: unknown };
+    expect(sent).toMatchObject({
       agent: "my-agent", background: true, input: [{ type: "text", text: "질문" }],
-      environment: { type: "remote" }, system_instruction: "지침", tools: [{ type: "google_search" }],
+      environment: { type: "remote" }, tools: [{ type: "google_search" }],
     });
+    expect(sent.system_instruction).toContain(INJECTION_GUARDRAIL);
+    expect(sent.system_instruction).toContain("지침");
     expect(upstream.mock.calls[1]![0]).toBe(google + "/interactions/i_01");
 
     const replay = await request("/v1/chat/completions", {
@@ -250,7 +256,8 @@ describe("Gemini Agent track", () => {
     });
     const sent = JSON.parse(String(upstream.mock.calls[0]![1]?.body));
     expect(sent.input).toEqual([{ type: "text", text: "안녕" }]);
-    expect(sent.system_instruction).toBe("짧게");
+    expect(sent.system_instruction).toContain(INJECTION_GUARDRAIL);
+    expect(sent.system_instruction).toContain("짧게");
 
     upstream.mockResolvedValueOnce(Response.json({ id: "i_resp2", status: "in_progress" }))
       .mockResolvedValueOnce(completed("i_resp2", "스트림 응답"));
@@ -389,5 +396,359 @@ describe("Gemini Agent track", () => {
     expect(disabled.status).toBe(403);
     expect((await disabled.json()).error.code).toBe("agent_billing_disabled");
     expect(upstream.mock.calls.length).toBe(callsAfterAction);
+  });
+
+  test("resolves local MCP URL from live gemination.lock for tailscale and rejects invalid flags or dead locks", async () => {
+    const configDir = join(directory, "config-lock");
+    mkdirSync(configDir, { recursive: true });
+    const config = defaultConfig();
+    config.roots = [directory];
+    config.tunnelMode = "tailscale";
+    config.publicUrl = undefined;
+    saveConfig(config, configDir);
+    new OAuthServer(configDir, config);
+    writeFileSync(join(configDir, "gemination.lock"), JSON.stringify({
+      pid: process.pid,
+      instanceId: "test-inst",
+      port: 3847,
+      publicBaseUrl: "https://ts.example.ts.net",
+      tunnelMode: "tailscale",
+      startedAt: new Date().toISOString(),
+    }));
+    process.env.GEMINATION_CONFIG_DIR = configDir;
+    process.env.GEMINATION_AGENTS_LOCAL_MCP = "1";
+
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_ts", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_ts", "ts ok"));
+    const res = await request("/v1/chat/completions", chat, { "Idempotency-Key": "ts-live" });
+    expect(res.status).toBe(200);
+    const body = JSON.parse(String(upstream.mock.calls[0]![1]?.body));
+    expect(body.tools[0]).toMatchObject({ type: "mcp_server", name: "gemination_local", url: "https://ts.example.ts.net/mcp" });
+
+    // Local http:// lock URL (tunnelMode: none) is not exposed to remote agent.
+    writeFileSync(join(configDir, "gemination.lock"), JSON.stringify({
+      pid: process.pid, instanceId: "test-inst", port: 3847,
+      publicBaseUrl: "http://127.0.0.1:3847", tunnelMode: "none", startedAt: new Date().toISOString(),
+    }));
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "ts-http" })).status).toBe(503);
+
+    // Dead PID lock is ignored.
+    writeFileSync(join(configDir, "gemination.lock"), JSON.stringify({
+      pid: 999999, instanceId: "dead-inst", port: 3847,
+      publicBaseUrl: "https://ts.example.ts.net", tunnelMode: "tailscale", startedAt: new Date().toISOString(),
+    }));
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "ts-dead" })).status).toBe(503);
+
+    // Invalid flag value fails explicitly.
+    process.env.GEMINATION_AGENTS_LOCAL_MCP = "maybe";
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "ts-maybe" })).status).toBe(503);
+  });
+
+  test("reuses cached local MCP tokens, skips minting on replays/conflicts/403, and rotates after revoke", async () => {
+    const configDir = join(directory, "config-cache");
+    mkdirSync(configDir, { recursive: true });
+    const config = defaultConfig();
+    config.roots = [directory];
+    const oauth = new OAuthServer(configDir, config);
+    process.env.GEMINATION_CONFIG_DIR = configDir;
+    process.env.GEMINATION_AGENTS_LOCAL_MCP = "1";
+    process.env.GEMINATION_AGENTS_LOCAL_MCP_URL = "https://cache.example.test/mcp";
+    const tokenCount = () => Object.keys(JSON.parse(readFileSync(join(configDir, "state.json"), "utf8")).tokens).length;
+
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_c1", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_c1", "first ok"))
+      .mockResolvedValueOnce(Response.json({ id: "i_c2", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_c2", "second ok"))
+      .mockResolvedValueOnce(Response.json({ id: "i_c3", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_c3", "third ok"));
+
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "c1" })).status).toBe(200);
+    expect(tokenCount()).toBe(1);
+    const firstToken = JSON.parse(String(upstream.mock.calls[0]![1]?.body)).tools[0].headers.Authorization;
+
+    // Replay, conflict, and unpaid 403 do not mint any token.
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "c1" })).status).toBe(200);
+    expect((await request("/v1/chat/completions", { ...chat, messages: [{ role: "user", content: "diff" }] }, { "Idempotency-Key": "c1" })).status).toBe(409);
+    process.env.GEMINATION_AGENTS_ALLOW_PAID = "0";
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "c-unpaid" })).status).toBe(403);
+    process.env.GEMINATION_AGENTS_ALLOW_PAID = "1";
+    expect(tokenCount()).toBe(1);
+
+    // Second new run reuses cached token.
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "c2" })).status).toBe(200);
+    expect(tokenCount()).toBe(1);
+    const secondToken = JSON.parse(String(upstream.mock.calls[2]![1]?.body)).tools[0].headers.Authorization;
+    expect(secondToken).toBe(firstToken);
+
+    // Revoking tokens invalidates cached token immediately and forces a fresh mint.
+    oauth.revokeAllTokens();
+    expect(tokenCount()).toBe(0);
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "c3" })).status).toBe(200);
+    expect(tokenCount()).toBe(1);
+    const thirdToken = JSON.parse(String(upstream.mock.calls[4]![1]?.body)).tools[0].headers.Authorization;
+    expect(thirdToken).not.toBe(firstToken);
+  });
+
+  test("handles prototype-named keys/fields, prompt limits, NUL/blank validation, and status edges", async () => {
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_proto", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_proto", "proto ok"));
+    const protoRes = await request("/v1/chat/completions", chat, { "Idempotency-Key": "constructor" });
+    expect(protoRes.status).toBe(200);
+    const protoReplay = await request("/v1/chat/completions", chat, { "Idempotency-Key": "constructor" });
+    expect(protoReplay.status).toBe(200);
+    expect(protoReplay.headers.get("X-Gemination-Idempotency")).toBe("replayed");
+
+    expect((await request("/v1/chat/completions", { ...chat, toString: "bad" })).status).toBe(400);
+    expect((await request("/v1/chat/completions", { ...chat, messages: [{ role: "user", content: "hi\0" }] })).status).toBe(400);
+    expect((await request("/v1/chat/completions", {
+      ...chat,
+      messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }, { role: "user", content: "   " }],
+    })).status).toBe(400);
+
+    process.env.GEMINATION_MAX_PROMPT_BYTES = "100000";
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_big", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_big", "big ok"));
+    const bigRes = await request("/v1/chat/completions", {
+      model: "gemini-agents",
+      messages: [{ role: "user", content: "a".repeat(70_000) }],
+    });
+    expect(bigRes.status).toBe(200);
+    delete process.env.GEMINATION_MAX_PROMPT_BYTES;
+
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_inc", status: "incomplete" }));
+    const incRes = await request("/v1/chat/completions", chat);
+    expect(incRes.status).toBe(502);
+    expect((await incRes.json()).error.code).toBe("agent_run_incomplete");
+
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_cont", status: "requires_continuation", continuation_token: "tok_1" }));
+    const contRes = await request("/v1/chat/completions", chat);
+    expect(contRes.status).toBe(409);
+    expect((await contRes.json()).error).toMatchObject({ code: "agent_requires_continuation", continuation_token: "tok_1" });
+  });
+
+  test("returns structured 401/403 responses, honors options.env, validates official MCP schema, and redacts peer secrets", async () => {
+    const unauth = await localFetch(server.url.origin + "/v1/models", { headers: { authorization: "Bearer wrong" } });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("WWW-Authenticate")).toBe("Bearer");
+    expect(await unauth.json()).toMatchObject({ error: { code: "unauthorized", type: "authentication_error" } });
+
+    const crossOrigin = await localFetch(server.url.origin + "/v1/models", {
+      headers: { authorization: "Bearer " + localKey, origin: "https://evil.example" },
+    });
+    expect(crossOrigin.status).toBe(403);
+    expect(await crossOrigin.json()).toMatchObject({ error: { code: "direct_loopback_only", type: "permission_error" } });
+
+    // options.env is honored without mutating process.env.
+    delete process.env.GEMINATION_AGENTS_ALLOW_PAID;
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_env", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_env", "env ok"));
+    const envRes = await completeAgentChat(JSON.stringify(chat), undefined, {
+      env: {
+        GEMINI_API_KEY: googleKey,
+        GEMINATION_AGENTS_ALLOW_PAID: "1",
+        GEMINATION_AGENT_POLL_MS: "1",
+        GEMINATION_AGENT_WAIT_MS: "5000",
+        OMATION_MEMORY_WRITER: "off",
+      },
+    });
+    expect(envRes.body.choices[0].message.content).toBe("env ok");
+    process.env.GEMINATION_AGENTS_ALLOW_PAID = "1";
+
+    // Official allowed_tools, defer_loading, credential pass; legacy string[] and CRLF headers fail.
+    const toolsFile = join(directory, "official-tools.json");
+    writeFileSync(toolsFile, JSON.stringify({
+      tools: [{
+        type: "mcp_server", name: "official_srv", url: "https://mcp.example.com/mcp",
+        allowed_tools: [{ mode: "validated", tools: ["read_file"] }],
+        defer_loading: true, credential: "cred-1",
+      }],
+    }));
+    process.env.GEMINATION_AGENT_TOOLS_FILE = toolsFile;
+    const keyFile = join(directory, "raw-peer.key");
+    const rawHexPeer = "deadbeef00112233445566778899aabbccddeeff";
+    writeFileSync(keyFile, rawHexPeer + "\n");
+    process.env.GEMINATION_BOTHUB_MCP_URL = "https://peer.example.com/mcp";
+    process.env.GEMINATION_BOTHUB_PEER_KEY_FILE = keyFile;
+
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_redact", status: "in_progress" }))
+      .mockResolvedValueOnce(Response.json({
+        id: "i_redact",
+        status: "completed",
+        environment_id: "env_r",
+        steps: [
+          { type: "model_output", content: [{ type: "text", text: "intermediate tool thought" }] },
+          { type: "mcp_server_tool_call", name: "read_file" },
+          { type: "model_output", content: [{ type: "text", text: `final answer ${rawHexPeer}` }] },
+        ],
+      }));
+    const redactRes = await request("/v1/chat/completions", chat);
+    expect(redactRes.status).toBe(200);
+    expect((await redactRes.json()).choices[0].message.content).toBe("final answer [redacted]");
+    delete process.env.GEMINATION_BOTHUB_MCP_URL;
+    delete process.env.GEMINATION_BOTHUB_PEER_KEY_FILE;
+
+    writeFileSync(toolsFile, JSON.stringify([{
+      type: "mcp_server", name: "bad_legacy", url: "https://mcp.example.com/mcp", allowed_tools: ["read_file"],
+    }]));
+    expect((await request("/v1/chat/completions", chat)).status).toBe(503);
+
+    writeFileSync(toolsFile, JSON.stringify([{
+      type: "mcp_server", name: "bad_crlf", url: "https://mcp.example.com/mcp", headers: { "X-Bad": "val\r\nInjected: 1" },
+    }]));
+    expect((await request("/v1/chat/completions", chat)).status).toBe(503);
+  });
+
+  test("enforces Responses API contract, metadata isolation, GET/cancel routes, and SSE keepalive", async () => {
+    expect((await request("/v1/responses", { model: "gemini-agents", input: "hi", store: false })).status).toBe(400);
+    expect((await request("/v1/responses", { model: "gemini-agents", input: "hi", text: { format: { type: "json_object" } } })).status).toBe(400);
+    expect((await request("/v1/responses", { model: "gemini-agents", input: "hi", include: ["reasoning"] })).status).toBe(400);
+    expect((await request("/v1/responses", { model: "gemini-agents", input: "hi", truncation: "auto" })).status).toBe(400);
+    expect((await request("/v1/responses", { model: "gemini-agents", input: "hi", background: "true" })).status).toBe(400);
+    const tooManyMeta = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"]));
+    expect((await request("/v1/responses", { model: "gemini-agents", input: "hi", metadata: tooManyMeta })).status).toBe(400);
+
+    // Null optional fields are tolerated.
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_nulls", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_nulls", "nulls ok"));
+    const nullResp = await request("/v1/responses", {
+      model: "gemini-agents", input: "hi", instructions: null, previous_response_id: null, conversation: null, metadata: null,
+    }, { "Idempotency-Key": "shared-scope-key" });
+    expect(nullResp.status).toBe(200);
+    const nullBody = await nullResp.json() as { completed_at: number | null; id: string };
+    expect(typeof nullBody.completed_at).toBe("number");
+
+    // Different metadata on same Responses key conflicts (409).
+    const metaConflict = await request("/v1/responses", {
+      model: "gemini-agents", input: "hi", metadata: { a: "1" },
+    }, { "Idempotency-Key": "shared-scope-key" });
+    expect(metaConflict.status).toBe(409);
+
+    // Same Idempotency-Key on /v1/chat/completions is scoped separately and does not collide with /v1/responses.
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_chat_scope", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_chat_scope", "chat scope ok"));
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "shared-scope-key" })).status).toBe(200);
+
+    // GET /v1/responses/:id returns stored completed response; unknown/wrong method return 404/405.
+    const fetched = await request("/v1/responses/resp_i_nulls");
+    expect(fetched.status).toBe(200);
+    expect((await fetched.json()).output_text).toBe("nulls ok");
+    expect((await request("/v1/responses/resp_missing")).status).toBe(404);
+    const wrongMethod = await localFetch(server.url.origin + "/v1/responses/resp_i_nulls", {
+      method: "DELETE", headers: { authorization: "Bearer " + localKey },
+    });
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("Allow")).toBe("GET");
+
+    // POST /v1/responses/:id/cancel cancels an in-progress response.
+    process.env.GEMINATION_AGENT_WAIT_MS = "5";
+    upstream.mockImplementation((() => Promise.resolve(Response.json({ id: "i_cancelme", status: "in_progress" }))) as unknown as typeof fetch);
+    const timedOutResp = await request("/v1/responses", { model: "gemini-agents", input: "wait" });
+    expect(timedOutResp.status).toBe(504);
+    upstream.mockRejectedValue(new Error("Unexpected upstream request"));
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_cancelme", status: "cancelled" }));
+    const cancelled = await request("/v1/responses/resp_i_cancelme/cancel", {});
+    expect(cancelled.status).toBe(200);
+    expect((await cancelled.json()).status).toBe("cancelled");
+
+    // SSE keepalive emits ': waiting' while polling and completes cleanly.
+    process.env.GEMINATION_AGENT_WAIT_MS = "5000";
+    process.env.GEMINATION_AGENT_KEEPALIVE_MS = "10";
+    const pollGate = Promise.withResolvers<Response>();
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_sse", status: "in_progress" }))
+      .mockImplementationOnce((() => pollGate.promise) as unknown as typeof fetch);
+    const sseRes = await request("/v1/chat/completions", { ...chat, stream: true }, { "Idempotency-Key": "sse-ka" });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseText = "";
+    while (!sseText.includes(": waiting\n\n")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+    }
+    expect(sseText).toContain(": waiting\n\n");
+    pollGate.resolve(completed("i_sse", "after keepalive"));
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+    }
+    sseText += decoder.decode();
+    expect(sseText).toContain("after keepalive");
+    expect(sseText.endsWith("data: [DONE]\n\n")).toBe(true);
+
+    // Mid-poll SSE failure emits error frame without [DONE] and releases activeKeys.
+    const failEntered = Promise.withResolvers<void>();
+    const failGate = Promise.withResolvers<Response>();
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_sse_fail", status: "in_progress" }))
+      .mockImplementationOnce((() => { failEntered.resolve(); return failGate.promise; }) as unknown as typeof fetch);
+    const failRes = await request("/v1/chat/completions", { ...chat, stream: true }, { "Idempotency-Key": "sse-err" });
+    await failEntered.promise;
+    failGate.resolve(Response.json({ id: "i_sse_fail", status: "failed", error: { code: "ERR", message: "boom" } }));
+    const failText = await failRes.text();
+    expect(failText).toContain("agent_run_failed");
+    expect(failText).not.toContain("[DONE]");
+  });
+
+  test("shares journal state across instances and supports --key-file, agents.key, and agents run -h", async () => {
+    const journalPath = join(directory, "shared-journal.json");
+    const j1 = new AgentRequestJournal(journalPath);
+    const j2 = new AgentRequestJournal(journalPath);
+    expect(j1.reserve("chat:k1", "fp1", 100)).toEqual({ kind: "new" });
+    j1.setInteraction("chat:k1", "i_shared", 101);
+    expect(j2.get("chat:k1")).toMatchObject({ state: "in_progress", interactionId: "i_shared" });
+    j2.complete("chat:k1", "i_shared", { ok: true }, 102);
+    expect(j1.get("chat:k1")).toMatchObject({ state: "completed", response: { ok: true } });
+
+    const helpLog = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await runAgents(["run", "-h"]);
+      expect(helpLog.mock.calls[0]?.[0]).toContain("Usage: gemination agents");
+    } finally {
+      helpLog.mockRestore();
+    }
+
+    // Subprocess smoke test for `agents serve --port 0 --key-file ...` and `<configDir>/agents.key`.
+    const cfgDir = join(directory, "srv-cfg");
+    mkdirSync(cfgDir, { recursive: true });
+    const explicitKeyFile = join(directory, "explicit.key");
+    const explicitKey = "cli-serve-key-1234567890abcdef123456";
+    writeFileSync(explicitKeyFile, explicitKey + "\n", { mode: 0o600 });
+    chmodSync(explicitKeyFile, 0o600);
+    const repoRoot = join(import.meta.dir, "..");
+    const verifyServeWithKey = async (args: string[], expectedKey: string) => {
+      const child = Bun.spawn([process.execPath, "run", "src/cli.ts", "agents", "serve", "--port", "0", ...args], {
+        cwd: repoRoot,
+        env: { ...process.env, GEMINATION_AGENTS_API_KEY: "", GEMINATION_AGENTS_STATE_DIR: directory },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const reader = child.stderr.getReader();
+      try {
+        const decoder = new TextDecoder();
+        let stderr = "";
+        while (!stderr.includes("\n")) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          stderr += decoder.decode(value, { stream: true });
+        }
+        const match = /Gemini Agents API: (http:\/\/127\.0\.0\.1:\d+)\/v1/.exec(stderr);
+        expect(match).not.toBeNull();
+        const modelsRes = await localFetch(match![1] + "/v1/models", {
+          headers: { Authorization: "Bearer " + expectedKey },
+        });
+        expect(modelsRes.status).toBe(200);
+      } finally {
+        await reader.cancel().catch(() => {});
+        child.kill();
+        await child.exited;
+      }
+    };
+
+    await verifyServeWithKey(["--key-file", explicitKeyFile], explicitKey);
+
+    const dirKey = "cfg-dir-agents-key-1234567890abcdef";
+    writeFileSync(join(cfgDir, "agents.key"), dirKey + "\n", { mode: 0o600 });
+    await verifyServeWithKey(["--config-dir", cfgDir], dirKey);
   });
 });
