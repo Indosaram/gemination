@@ -510,6 +510,7 @@ async function withinDeadline(run, deadline = actionDeadline) {
 const modeMenu = '[data-test-id="bard-mode-menu-button"]';
 const modeItems = '[role="menuitemradio"][data-mode-id]';
 const checkedMode = modeItems + '[aria-checked="true"]';
+const periodicPanel = 'compact-periodic-picker, .compact-periodic-picker, [data-test-id="compact-periodic-picker"]';
 const levelRow = '.cdk-overlay-pane [value="thinking_level"]';
 function pickerTimeout(deadline = actionDeadline) {
   const end = cancelled ? Math.min(deadline, actionDeadline) : deadline;
@@ -527,7 +528,7 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   }
   if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
   const locator = tab.locator(selector);
-  const timeout = pickerTimeout(deadline);
+  const timeout = selector === modeMenu && !forRestore ? Math.min(7_500, remainingTime(deadline)) : pickerTimeout(deadline);
   if (typeof location?.root !== "string") {
     if (input === "Escape") await locator.press(input, { timeout });
     else await locator.click({ timeout });
@@ -568,12 +569,69 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   if (!state.delivered) throw conversationMismatch("picker_document_changed");
 }
 
-async function openPicker(deadline, location, forRestore) {
+// Collect only control state, never the chat, account label or covering element's text.
+async function inspectPicker(deadline) {
+  return evaluateBeforeDeadline(() => tab.evaluate(({ button, panel }) => {
+    const buttons = document.querySelectorAll(button);
+    const node = buttons.length === 1 ? buttons[0] : null;
+    const visible = el => getComputedStyle(el).visibility === "visible" &&
+      Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+    const periodic = Array.from(document.querySelectorAll(panel)).some(visible);
+    if (!node) return { count: buttons.length, periodic };
+    const box = node.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return {
+      count: 1, periodic, visible: visible(node), disabled: Boolean(node.disabled) || node.getAttribute("aria-disabled") === "true",
+      hit: !hit ? "none" : node.contains(hit) ? "button" : hit.closest(".cdk-overlay-pane") ? "overlay" : "other",
+    };
+  }, { button: modeMenu, panel: periodicPanel }, isolatedWorld), deadline);
+}
+
+async function openPicker(deadline = actionDeadline, location, forRestore) {
   const checked = tab.locator(checkedMode);
-  if (!(await withinDeadline(() => checked.isVisible(), deadline))) {
-    await pickerInput(modeMenu, location, deadline, "click", forRestore);
+  const alreadyOpen = await withinDeadline(() => checked.isVisible(), deadline);
+  if (alreadyOpen || forRestore || usingSnapshots) {
+    if (!alreadyOpen) await pickerInput(modeMenu, location, deadline, "click", forRestore);
+    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
+    return checked;
   }
-  return checked;
+
+  // Retry only opening the menu. A timed-out click may already have opened it.
+  const expected = location ?? savedHref ?? tab.url();
+  const end = Math.min(deadline, Date.now() + 15_000);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    active();
+    let clicked = false;
+    try {
+      await pickerInput(modeMenu, location, end, "click", false);
+      clicked = true;
+      await checked.waitFor({ state: "visible", timeout: pickerTimeout(end) });
+      return checked;
+    } catch (error) {
+      if (!isTimeout(error)) throw error;
+      active();
+      checkAddress(tab.url(), false, expected);
+      remainingTime(deadline);
+      const state = await inspectPicker(Math.min(deadline, Date.now() + finalReadBudget));
+      if (await withinDeadline(() => checked.isVisible(), deadline)) return checked;
+      // A normal menu that was dismissed is handled by readPicker's own checks.
+      if (clicked && !state.periodic) throw error;
+      if (attempt === 2 || Date.now() >= end || (!state.periodic && state.count !== 1)) {
+        const failure = new Error(state.count === 1 ? "browser_timeout" : "web_model_mismatch");
+        failure.picker = { ...state, attempt };
+        throw failure;
+      }
+      await verifyDispatchAccount(false, expected, end);
+      active();
+      if (state.periodic) {
+        const panel = tab.locator(periodicPanel);
+        await panel.press("Escape", { timeout: pickerTimeout(end) });
+        await panel.waitFor({ state: "hidden", timeout: pickerTimeout(end) });
+        await verifyDispatchAccount(false, expected, end);
+      }
+      if (await withinDeadline(() => checked.isVisible(), end)) return checked;
+    }
+  }
 }
 
 // Closes the open picker.
@@ -682,7 +740,6 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
   let levels;
   const listed = [];
   try {
-    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
     // Navigation may change the saved preference before the menu finishes loading.
     const selected = await observeMode(checked, true, deadline);
     checkAddress(selected.href, freshRoot, requiredLocation);
@@ -891,7 +948,7 @@ async function readWebModel(deadline = actionDeadline) {
 
 function pickerFailure(error, deadline) {
   checkGooglePage(tab.url());
-  if (isVerificationFailure(error) || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
+  if (isVerificationFailure(error) || error?.picker || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
   remainingTime(deadline);
   throw new Error("web_model_mismatch");
 }
@@ -914,7 +971,6 @@ async function armDispatchPicker(deadline, observedDrift = false) {
     // Leave the menu open for the same-document check after the host rereads
     // the cooldown. The earlier read may have retried a dismissed menu.
     const checked = await openPicker(deadline);
-    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
     if (wanted.thinking !== undefined) {
       const selected = await observeMode(checked, true, deadline);
       checkAddress(selected.href, true);
