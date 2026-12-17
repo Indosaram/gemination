@@ -85,7 +85,7 @@ describe("Gemini Agent local MCP bridge", () => {
     }) as unknown as typeof fetch);
 
     const result = await completeAgentChat(JSON.stringify({
-      model: "gemini-agent", messages: [{ role: "user", content: "read hello" }],
+      model: "gemini-agents", messages: [{ role: "user", content: "read hello" }],
     }), "e2e-local-mcp");
     expect(result.body.choices[0].message.content).toBe("local complete");
     const tools = (calls[0]!.body as { tools?: Array<Record<string, unknown>> }).tools ?? [];

@@ -39,14 +39,14 @@ beforeAll(() => {
         return Response.json({ object: "gemination.capabilities", backend: "agent", contract_version: 1 });
       }
       if (url.pathname === "/v1/models") {
-        return Response.json({ object: "list", data: [{ id: "gemini-agent" }] });
+        return Response.json({ object: "list", data: [{ id: "gemini-agents" }] });
       }
       if (url.pathname === "/v1/chat/completions") {
         const messages = Array.isArray(body?.messages) ? body.messages as Array<{ role?: string; content?: string }> : [];
         const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
         return Response.json({
           id: "chatcmpl-agent-1",
-          model: body?.model ?? "gemini-agent",
+          model: body?.model ?? "gemini-agents",
           choices: [{ index: 0, message: { role: "assistant", content: `AGENT[${url.pathname}]: ${lastUser}` } }],
         });
       }
@@ -94,7 +94,7 @@ describe("gemination 2cli agent track", () => {
     const askCode = await run2CliCommand("ask", ["--agent", "--json", "hello agent"], capAsk.io);
     expect(askCode).toBe(EXIT_CODE.OK);
     const askJson = JSON.parse(capAsk.getStdout()) as { ok: boolean; track: string; model: string; output: string; service: string };
-    expect(askJson).toMatchObject({ ok: true, track: "agent", model: "gemini-agent", service: "gemination-agent" });
+    expect(askJson).toMatchObject({ ok: true, track: "agent", model: "gemini-agents", service: "gemination-agent" });
     expect(askJson.output).toContain("AGENT[/v1/chat/completions]: hello agent");
     expect(agentRecords[0]).toMatchObject({ pathname: "/v1/chat/completions", auth: "Bearer agent-secret-key" });
     expect(agentRecords[0]!.idemKey).toBeTruthy();
@@ -115,7 +115,7 @@ describe("gemination 2cli agent track", () => {
       capabilities: { backend: string };
       pool: { mode: string };
     };
-    expect(statusJson.models).toEqual(["gemini-agent"]);
+    expect(statusJson.models).toEqual(["gemini-agents"]);
     expect(statusJson.capabilities.backend).toBe("agent");
     expect(statusJson.pool.mode).toBe("agent");
     expect(agentRecords.slice(beforeStatus).map((record) => record.pathname)).toEqual([

@@ -2,7 +2,9 @@
 
 Gemination keeps its existing Gemini Web browser gateway and the managed-agent
 operations on `/v1/agents` and `/v1/interactions`. The agents server also exposes
-a separate OpenAI-compatible track for Google managed agents.
+a separate OpenAI-compatible track for Google managed agents. OMP and the 2CLI
+read `/v1/models` and use `gemini-agents` by default for this track, while the
+Gemini Web gateway keeps `gemini-web`.
 
 ## Run
 
@@ -14,9 +16,11 @@ export GEMINATION_AGENT_ID=antigravity-preview-09-2026
 bun run src/cli.ts agents serve --port 8084
 ```
 
-`GEMINATION_AGENT_ID` defaults to `antigravity-preview-09-2026`. A request can
-override it with `gemini-agent:<agent-id>`. Existing saved agents can be listed
-with `gemination agents list` and created with `gemination agents create`.
+`GEMINATION_AGENT_ID` defaults to `antigravity-preview-09-2026`. The default
+model ID is `gemini-agents`; a request can override the agent with
+`gemini-agents:<agent-id>`. The former `gemini-agent` model ID remains accepted
+as an alias. Existing saved agents can be listed with `gemination agents list`
+and created with `gemination agents create`.
 
 The track endpoints require the separate local `GEMINATION_AGENTS_API_KEY` as
 `Authorization: Bearer`. The listener accepts only direct loopback requests.
@@ -24,7 +28,7 @@ The track endpoints require the separate local `GEMINATION_AGENTS_API_KEY` as
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /v1/capabilities` | `gemination.capabilities` with `backend: "agent"` and idempotency metadata |
-| `GET /v1/models` | Lists `gemini-agent` |
+| `GET /v1/models` | Lists `gemini-agents` |
 | `POST /v1/chat/completions` | Waits for a background interaction, returns Chat Completions JSON or buffered SSE |
 | `POST /v1/responses` | OpenAI Responses API: text `input`/`instructions`, returns a completed response or buffered Responses SSE events |
 
@@ -33,7 +37,7 @@ curl http://127.0.0.1:8084/v1/chat/completions \
   -H "Authorization: Bearer $GEMINATION_AGENTS_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: agent-chat-001" \
-  -d '{"model":"gemini-agent","messages":[{"role":"user","content":"오늘 작업을 정리해 줘"}]}'
+  -d '{"model":"gemini-agents","messages":[{"role":"user","content":"오늘 작업을 정리해 줘"}]}'
 ```
 
 Runs are dispatched once. Reusing an `Idempotency-Key` with the same body
@@ -107,13 +111,14 @@ server side; the OpenAI track still rejects per-request `tools` (use
 ## 2CLI
 
 The `gemi` frontend reaches the Agent API over loopback (default
-`http://127.0.0.1:8084/v1`). Use `--agent` or a `gemini-agent*` model:
+`http://127.0.0.1:8084/v1`). Use `--agent` or a `gemini-agents*` model (the
+former `gemini-agent*` alias also works):
 
 ```sh
 export GEMINATION_AGENTS_API_KEY="same-key-as-agents-serve"
 gemi status --agent --json
 gemi ask --agent --json "Summarize this workspace"
-gemi ask -m gemini-agent:my-agent --json "Continue"
+gemi ask -m gemini-agents:my-agent --json "Continue"
 gemi repl --agent
 ```
 

@@ -23,7 +23,8 @@ export type TwoCliExitCode = (typeof EXIT_CODE)[keyof typeof EXIT_CODE];
 
 const TWO_CLI_COMMANDS = new Set<TwoCliCommand>(["ask", "repl", "status", "install-cli"]);
 const DEFAULT_MODEL = "gemini-web";
-const DEFAULT_AGENT_MODEL = "gemini-agent";
+const DEFAULT_AGENT_MODEL = "gemini-agents";
+const LEGACY_AGENT_MODEL = "gemini-agent";
 const DEFAULT_PORT = 8083;
 const DEFAULT_AGENT_PORT = 8084;
 const DEFAULT_TIMEOUT_SEC = 120;
@@ -77,13 +78,14 @@ export function is2CliCommand(cmd?: string): cmd is TwoCliCommand {
 }
 
 function isAgentModel(model: string | undefined): boolean {
-  return model === DEFAULT_AGENT_MODEL || Boolean(model?.startsWith(DEFAULT_AGENT_MODEL + ":"));
+  return [DEFAULT_AGENT_MODEL, LEGACY_AGENT_MODEL].some((name) =>
+    model === name || Boolean(model?.startsWith(name + ":")));
 }
 
 function resolveTrack(values: Record<string, unknown>): boolean {
   const track = typeof values.track === "string" ? values.track.trim().toLowerCase() : "";
   if (track) {
-    if (["agent", "agents", "gemini-agent", "gemini-agent2api"].includes(track)) return true;
+    if (["agent", "agents", "gemini-agents", "gemini-agents2api", "gemini-agent", "gemini-agent2api"].includes(track)) return true;
     if (["web", "gemini-web", "provider"].includes(track)) return false;
     throw new Cli2UsageError(`Unknown --track value "${String(values.track)}" (use web or agent).`);
   }
@@ -582,7 +584,7 @@ function printCommandHelp(command: TwoCliCommand, io: TwoCliIo): void {
 Send a one-shot prompt to the local Gemination provider gateway.
 
 Options:
-  -m, --model <id>            Target model ID (default: ${DEFAULT_MODEL}; gemini-agent* selects the Agent track)
+  -m, --model <id>            Target model ID (default: ${DEFAULT_MODEL}; ${DEFAULT_AGENT_MODEL}* selects the Agent track)
       --agent                 Use the Gemini Agent track (default port 8084, GEMINATION_AGENTS_API_KEY)
       --track <web|agent>     Explicitly choose the Gemini Web or Gemini Agent track
   -a, --account <alias>       Pin pool account via X-Gemination-Account (Gemini Web only)
@@ -615,7 +617,7 @@ Slash Commands:
   /exit | /quit               Exit REPL
 
 Options:
-  -m, --model <id>            Initial model ID (default: ${DEFAULT_MODEL}; gemini-agent* selects the Agent track)
+  -m, --model <id>            Initial model ID (default: ${DEFAULT_MODEL}; ${DEFAULT_AGENT_MODEL}* selects the Agent track)
       --agent                 Use the Gemini Agent track (default port 8084, GEMINATION_AGENTS_API_KEY)
       --track <web|agent>     Explicitly choose the Gemini Web or Gemini Agent track
   -a, --account <alias>       Initial X-Gemination-Account (Gemini Web only)

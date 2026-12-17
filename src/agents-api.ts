@@ -3,11 +3,11 @@ import { version } from "../package.json";
 import { AgentRequestJournal, defaultAgentJournalPath } from "./agents-journal.ts";
 import { withConfiguredAgentTools } from "./agents-tools.ts";
 import {
-  AGENT_MODEL, agentCapabilities, agentModels, agentTrackErrorPayload, completeAgentChat,
-  completeAgentResponse, type AgentChatResult, type AgentResponseResult,
+  agentCapabilities, agentModels, agentTrackErrorPayload, completeAgentChat,
+  completeAgentResponse, isAgentModelId, type AgentChatResult, type AgentResponseResult,
 } from "./agents-track.ts";
 import { isDirectLocalRequest } from "./dashboard.ts";
-import { AgentError, agentFailure, callAgent, validAgentId } from "./gemini-agents.ts";
+import { AgentError, agentFailure, callAgent } from "./gemini-agents.ts";
 
 const prefix = "/v1/agents";
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -120,9 +120,7 @@ async function trackRoute(request: Request, context: TrackContext): Promise<Resp
     let id: string;
     try { id = decodeURIComponent(modelMatch[1]!); }
     catch { throw new AgentError(400, "invalid_model"); }
-    const validModel = id === AGENT_MODEL ||
-      (id.startsWith(AGENT_MODEL + ":") && validAgentId(id.slice(AGENT_MODEL.length + 1)));
-    if (!validModel) throw new AgentError(404, "model_not_found");
+    if (!isAgentModelId(id)) throw new AgentError(404, "model_not_found");
     return json({ id, object: "model", created: 0, owned_by: "gemination" });
   }
   if (pathname === "/v1/chat/completions") {

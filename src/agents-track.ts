@@ -4,7 +4,8 @@ import { AgentRequestJournal, type AgentJournalRecord } from "./agents-journal.t
 import { configuredTools } from "./agents-tools.ts";
 import { AgentError, agentFailure, callAgent, validAgentId, type AgentTool } from "./gemini-agents.ts";
 
-export const AGENT_MODEL = "gemini-agent";
+export const AGENT_MODEL = "gemini-agents";
+export const LEGACY_AGENT_MODELS = ["gemini-agent"] as const;
 export const DEFAULT_AGENT = "antigravity-preview-09-2026";
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CHAT_INTRO = "You are the assistant in the conversation below. Read the earlier turns as context, " +
@@ -99,17 +100,28 @@ function textOf(content: string | ReadonlyArray<{ readonly text: string }>): str
   return typeof content === "string" ? content : content.map((part) => part.text).join("\n");
 }
 
+function agentModelNames(): readonly string[] {
+  return [AGENT_MODEL, ...LEGACY_AGENT_MODELS];
+}
+
+export function isAgentModelId(model: string): boolean {
+  return agentModelNames().some((name) =>
+    model === name || (model.startsWith(name + ":") && validAgentId(model.slice(name.length + 1))));
+}
+
 function resolveAgent(model: string, env: AgentTrackEnv): string {
-  if (model === AGENT_MODEL) {
-    const configured = env.GEMINATION_AGENT_ID?.trim() || DEFAULT_AGENT;
-    if (!validAgentId(configured)) throw new AgentError(503, "invalid_agent_configuration");
-    return configured;
-  }
-  const prefix = AGENT_MODEL + ":";
-  if (model.startsWith(prefix)) {
-    const id = model.slice(prefix.length);
-    if (!validAgentId(id)) throw new AgentError(400, "invalid_agent_model");
-    return id;
+  for (const name of agentModelNames()) {
+    if (model === name) {
+      const configured = env.GEMINATION_AGENT_ID?.trim() || DEFAULT_AGENT;
+      if (!validAgentId(configured)) throw new AgentError(503, "invalid_agent_configuration");
+      return configured;
+    }
+    const prefix = name + ":";
+    if (model.startsWith(prefix)) {
+      const id = model.slice(prefix.length);
+      if (!validAgentId(id)) throw new AgentError(400, "invalid_agent_model");
+      return id;
+    }
   }
   throw new AgentError(400, "unknown_model");
 }

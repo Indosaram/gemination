@@ -20,7 +20,7 @@ gemination repl -m gemini-web                    # Interactive REPL (/model, /ac
 # Gemini Agent track (OpenAI-compatible Agent API on port 8084)
 gemination status --agent --json                 # /v1/capabilities, /v1/models (no /pool)
 gemination ask --agent --json "Summarize this patch"
-gemination ask -m gemini-agent:my-agent --json "Continue"
+gemination ask -m gemini-agents:my-agent --json "Continue"
 gemination repl --agent                          # /new clears local history; /status shows agent capabilities
 ```
 
@@ -33,8 +33,9 @@ Web-track API Bearer keys resolve in order:
 4. `<configDir>/provider.key`
 
 Agent-track keys use `GEMINATION_AGENTS_API_KEY` or `<configDir>/agents.key`.
-The `--agent` flag or a `gemini-agent` / `gemini-agent:<id>` model selects the
-agent track; `--track web|agent` overrides auto-detection.
+The `--agent` flag or a `gemini-agents` / `gemini-agents:<id>` model selects the
+agent track; the former `gemini-agent` alias is also accepted. `--track web|agent`
+overrides auto-detection.
 
 Web gateway URL resolves from `--base-url`, `GEMINATION_PROVIDER_BASE_URL`, or
 `--port` (default `8083`). Agent track uses `GEMINATION_AGENTS_BASE_URL` and
@@ -42,7 +43,7 @@ defaults to port `8084`. Loopback fetches bypass HTTP proxy settings.
 
 ## Key Flags
 
-- `-m, --model <id>`: Target model ID (default: `gemini-web`; `gemini-agent*` selects the Agent track)
+- `-m, --model <id>`: Target model ID (default: `gemini-web`; `gemini-agents*` selects the Agent track, default `gemini-agents`)
 - `--agent`: Use the Gemini Agent track explicitly
 - `--track <web|agent>`: Explicitly select the gateway track
 - `-a, --account <alias>`: Pin Gemini Web account via `X-Gemination-Account`

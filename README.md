@@ -262,8 +262,8 @@ gemi repl -m gemini-web                           # Gemini Web 대화형 REPL (/
 
 export GEMINATION_AGENTS_API_KEY="agent-key"     # Gemini Agent: 또는 --key-file / ~/.config/gemination/agents.key
 gemi status --agent --json                        # Gemini Agent: /v1/capabilities, /v1/models 조회
-gemi ask --agent --json "작업 폴더를 정리해줘"     # Gemini Agent 단발 질의 (모델은 gemini-agent, 기본 포트 8084)
-gemi ask -m gemini-agent:my-agent --json "이어서"  # 모델 접두사로도 Agent 트랙 자동 선택
+gemi ask --agent --json "작업 폴더를 정리해줘"     # Gemini Agent 단발 질의 (모델은 gemini-agents, 기본 포트 8084)
+gemi ask -m gemini-agents:my-agent --json "이어서"  # 모델 접두사로도 Agent 트랙 자동 선택
 gemi repl --agent                                # Gemini Agent 대화형 REPL (/new는 이력만 초기화)
 ```
 
@@ -479,13 +479,13 @@ export GEMINATION_AGENT_ID=antigravity-preview-09-2026
 bun run src/cli.ts agents serve --port 8084 --local-mcp
 ```
 
-- `POST /v1/chat/completions` — `model: gemini-agent` 또는 `gemini-agent:<agent-id>`, `Idempotency-Key` 재생·중복 방지, 버퍼드 SSE 스트림
+- `POST /v1/chat/completions` — `model: gemini-agents` 또는 `gemini-agents:<agent-id>` (이전 `gemini-agent`는 별칭으로 허용), `Idempotency-Key` 재생·중복 방지, 버퍼드 SSE 스트림
 - `POST /v1/responses` — OpenAI Responses API 텍스트 입력(`input`), `instructions`, 버퍼드 SSE 이벤트(`response.output_text.delta` 등), `Idempotency-Key` 재생. 이전 응답 이어쓰기는 전체 대화를 `input`에 담는 방식만 지원
 - `GET /v1/capabilities`·`/v1/models` — Bot Hub 계약 검증과 모델 목록
 - `GEMINATION_AGENT_TOOLS_FILE` — `google_search`, `url_context`, `code_execution`, `mcp_server` 도구 설정
 - `GEMINATION_AGENTS_LOCAL_MCP=1` 또는 `--local-mcp` — 현재 Gemination의 로컬 MCP 도구 15종(파일·검색·Git·셸·프로세스)을 `gemination_local` `mcp_server`로 에이전트에 제공. `gemination serve`로 공개 터널이 열려 있어야 하며 요청마다 짧은 수명의 `gma_` OAuth 토큰을 발급해 상태 파일에는 해시만 저장합니다. 기존 workspace jail·Secret Shield·감사 로그·`revoke`가 그대로 적용됩니다. `GEMINATION_AGENTS_LOCAL_MCP=0`으로 끌 수 있고 `GEMINATION_AGENTS_LOCAL_MCP_URL`로 URL을 덮어쓸 수 있습니다. `agents run`·`agents mcp-stdio`도 같은 설정과 `--local-mcp`를 지원합니다.
 - `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — Bot Hub 원격 MCP 도구로 봇간 스레드·위임 양방향 통신
-- **Gemini Agent 2CLI**: `gemi status --agent`, `gemi ask --agent`, `gemi repl --agent`, `gemi ask -m gemini-agent:<id>` (기본 포트 8084, `GEMINATION_AGENTS_API_KEY` 또는 `agents.key`)
+- **Gemini Agent 2CLI**: `gemi status --agent`, `gemi ask --agent`, `gemi repl --agent`, `gemi ask -m gemini-agents:<id>` (기본 포트 8084, `GEMINATION_AGENTS_API_KEY` 또는 `agents.key`). OMP와 CLI의 기본 모델 이름은 Gemini Web `gemini-web`, Gemini Agent `gemini-agents`입니다.
 
 자세한 설정과 Bot Hub 연결은 [Gemini Agent 트랙](docs/agent-track.md)을 참고하세요.
 

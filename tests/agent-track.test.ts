@@ -18,7 +18,7 @@ const envNames = [
   "GEMINATION_AGENTS_LOCAL_MCP_URL", "OMATION_MEMORY_WRITER",
 ];
 const localFetch = globalThis.fetch;
-const chat = { model: "gemini-agent", messages: [{ role: "user", content: "hello" }] };
+const chat = { model: "gemini-agents", messages: [{ role: "user", content: "hello" }] };
 
 describe("Gemini Agent track", () => {
   let previous: Record<string, string | undefined>;
@@ -72,12 +72,26 @@ describe("Gemini Agent track", () => {
       protocols: { chat_completions: { supported: true, path: "/v1/chat/completions" } },
       idempotency: { supported: true, header: "Idempotency-Key", replay_completed: true },
     });
-    expect((await (await request("/v1/models")).json()).data[0].id).toBe("gemini-agent");
+    expect((await (await request("/v1/models")).json()).data[0].id).toBe("gemini-agents");
+    expect((await request("/v1/models/gemini-agents")).status).toBe(200);
+    expect((await request("/v1/models/gemini-agents:agent-1")).status).toBe(200);
+    expect((await request("/v1/models/gemini-agents:")).status).toBe(404);
     expect((await request("/v1/models/gemini-agent")).status).toBe(200);
     expect((await request("/v1/models/gemini-agent:agent-1")).status).toBe(200);
-    expect((await request("/v1/models/gemini-agent:")).status).toBe(404);
     expect((await request("/v1/models/other")).status).toBe(404);
     expect((await request("/v1/models/%E0%A4%A")).status).toBe(400);
+  });
+
+  test("accepts the legacy gemini-agent model id", async () => {
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_legacy", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_legacy", "legacy ok"));
+    const response = await request("/v1/chat/completions", {
+      model: "gemini-agent:legacy-agent",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).model).toBe("gemini-agent:legacy-agent");
+    expect(JSON.parse(String(upstream.mock.calls[0]![1]?.body)).agent).toBe("legacy-agent");
   });
 
   test("runs, polls, returns a chat completion and replays by idempotency key", async () => {
@@ -96,7 +110,7 @@ describe("Gemini Agent track", () => {
     expect(first.headers.get("X-Gemination-Idempotency")).toBe("recorded");
     expect(first.headers.get("X-Gemination-Interaction-Id")).toBe("i_01");
     expect(await first.json()).toMatchObject({
-      object: "chat.completion", model: "gemini-agent",
+      object: "chat.completion", model: "gemini-agents",
       choices: [{ message: { role: "assistant", content: "완료" }, finish_reason: "stop" }],
     });
     expect(upstream).toHaveBeenCalledTimes(2);
@@ -133,10 +147,10 @@ describe("Gemini Agent track", () => {
     upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
       .mockResolvedValueOnce(completed());
 
-    const response = await request("/v1/chat/completions", { ...chat, model: "gemini-agent:custom-agent" },
+    const response = await request("/v1/chat/completions", { ...chat, model: "gemini-agents:custom-agent" },
       { "Idempotency-Key": "chat-tools" });
     expect(response.status).toBe(200);
-    expect((await response.json()).model).toBe("gemini-agent:custom-agent");
+    expect((await response.json()).model).toBe("gemini-agents:custom-agent");
     const body = JSON.parse(String(upstream.mock.calls[0]![1]?.body));
     expect(body.agent).toBe("custom-agent");
     expect(body.tools).toEqual([{
@@ -222,12 +236,12 @@ describe("Gemini Agent track", () => {
     upstream.mockResolvedValueOnce(Response.json({ id: "i_resp", status: "in_progress" }))
       .mockResolvedValueOnce(completed("i_resp", "Responses 완료"));
     const first = await request("/v1/responses", {
-      model: "gemini-agent", instructions: "짧게", input: "안녕",
+      model: "gemini-agents", instructions: "짧게", input: "안녕",
     }, { "Idempotency-Key": "resp-1" });
     expect(first.status).toBe(200);
     const body = await first.json();
     expect(body).toMatchObject({
-      id: "resp_i_resp", object: "response", status: "completed", model: "gemini-agent",
+      id: "resp_i_resp", object: "response", status: "completed", model: "gemini-agents",
       output_text: "Responses 완료",
       output: [{
         id: "msg_i_resp", type: "message", status: "completed", role: "assistant",
@@ -241,7 +255,7 @@ describe("Gemini Agent track", () => {
     upstream.mockResolvedValueOnce(Response.json({ id: "i_resp2", status: "in_progress" }))
       .mockResolvedValueOnce(completed("i_resp2", "스트림 응답"));
     const streamed = await request("/v1/responses", {
-      model: "gemini-agent", input: [{ role: "user", content: [{ type: "input_text", text: "stream" }] }], stream: true,
+      model: "gemini-agents", input: [{ role: "user", content: [{ type: "input_text", text: "stream" }] }], stream: true,
     });
     expect(streamed.status).toBe(200);
     expect(streamed.headers.get("content-type")).toContain("text/event-stream");
@@ -252,11 +266,11 @@ describe("Gemini Agent track", () => {
 
     const callsBefore = upstream.mock.calls.length;
     const previous = await request("/v1/responses", {
-      model: "gemini-agent", input: "hi", previous_response_id: "resp_old",
+      model: "gemini-agents", input: "hi", previous_response_id: "resp_old",
     });
     expect(previous.status).toBe(400);
     expect((await previous.json()).error.code).toBe("responses_history_unsupported");
-    const extra = await request("/v1/responses", { model: "gemini-agent", input: "hi", unknown: true });
+    const extra = await request("/v1/responses", { model: "gemini-agents", input: "hi", unknown: true });
     expect(extra.status).toBe(400);
     expect((await extra.json()).error.code).toBe("unsupported_responses_fields");
     expect(upstream.mock.calls.length).toBe(callsBefore);
