@@ -117,6 +117,46 @@ function errorResult(message: string): CallToolResult {
   };
 }
 
+export const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
+const DEFAULT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+export function detectImageMime(
+  buf: Buffer,
+): "image/png" | "image/jpeg" | "image/gif" | "image/webp" | null {
+  if (
+    buf.byteLength >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.byteLength >= 6 &&
+    buf.subarray(0, 4).toString("ascii") === "GIF8" &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    buf.byteLength >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
 function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -672,6 +712,56 @@ export function createGeminationMcpServer(
           truncated: truncated || effectiveEnd < totalLines,
           content: text,
         });
+      }),
+  );
+
+  server.registerTool(
+    "read_image",
+    {
+      description:
+        "Read a local image file (PNG, JPEG, WebP, GIF) inside allowed workspace roots and return it as MCP ImageContent for visual inspection.",
+      inputSchema: {
+        path: z.string().min(1),
+        maxBytes: z.number().int().min(1024).max(MAX_IMAGE_FILE_BYTES).optional().default(DEFAULT_IMAGE_MAX_BYTES),
+      },
+      annotations: readOnlyAnn,
+    },
+    ({ path, maxBytes }) =>
+      runTool("read_image", `read_image ${path}`, () => {
+        const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
+          readonlyRoots: ctx.config.readonlyRoots,
+          configDir: ctx.configDir,
+        });
+        const st = statSync(target);
+        if (!st.isFile()) {
+          return errorResult(`Not a regular file: ${target}`);
+        }
+        if (st.size === 0) {
+          return errorResult(`Empty image file: ${target}`);
+        }
+        if (st.size > maxBytes) {
+          return errorResult(`Image too large (${st.size} bytes; max ${maxBytes}): ${target}`);
+        }
+        const raw = readFileSync(target);
+        const mimeType = detectImageMime(raw);
+        if (!mimeType) {
+          return errorResult(`Unsupported or invalid image file (expected PNG, JPEG, GIF, or WebP): ${target}`);
+        }
+        const ticket = ctx.issueImageTicket?.(raw, mimeType) ?? null;
+        return {
+          content: [
+            { type: "image", data: raw.toString("base64"), mimeType },
+            {
+              type: "text",
+              text: JSON.stringify({
+                path: target,
+                mimeType,
+                bytes: raw.byteLength,
+                ...(ticket ? { ticketUrl: ticket.url, ticketExpiresAt: ticket.expiresAt } : {}),
+              }),
+            },
+          ],
+        };
       }),
   );
 

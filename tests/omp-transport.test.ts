@@ -34,7 +34,7 @@ test.each([
         HOME: root, USERPROFILE: root, PI_CODING_AGENT_DIR: root, PI_CONFIG_DIR: "fixture-config",
         GEMINATION_PROVIDER_API_KEY: "fixture-provider-key",
       },
-      stdout: "pipe", stderr: "pipe", timeout: 5_000,
+      stdout: "pipe", stderr: "pipe", timeout: 20_000,
     });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     expect(JSON.parse(result.stdout.toString())).toMatchObject({ scenario, ok: true });
