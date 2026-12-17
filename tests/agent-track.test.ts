@@ -1,0 +1,208 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serveAgentApi } from "../src/agents-api.ts";
+
+const google = "https://generativelanguage.googleapis.com/v1beta";
+const googleKey = crypto.randomUUID();
+const localKey = crypto.randomUUID();
+const envNames = [
+  "GEMINI_API_KEY", "GEMINATION_AGENTS_API_KEY", "GEMINATION_AGENTS_ALLOW_PAID",
+  "GEMINATION_AGENTS_STATE_DIR", "GEMINATION_AGENT_ID", "GEMINATION_AGENT_WAIT_MS",
+  "GEMINATION_AGENT_POLL_MS", "GEMINATION_AGENT_TOOLS_FILE", "GEMINATION_BOTHUB_MCP_URL",
+  "GEMINATION_BOTHUB_PEER_KEY_FILE", "OMATION_MEMORY_WRITER",
+];
+const localFetch = globalThis.fetch;
+const chat = { model: "gemini-agent", messages: [{ role: "user", content: "hello" }] };
+
+describe("Gemini Agent track", () => {
+  let previous: Record<string, string | undefined>;
+  let upstream: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
+  let server: ReturnType<typeof serveAgentApi>;
+  let directory: string;
+
+  beforeEach(() => {
+    previous = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
+    directory = mkdtempSync(join(tmpdir(), "gemination-agent-track-"));
+    process.env.GEMINI_API_KEY = googleKey;
+    process.env.GEMINATION_AGENTS_API_KEY = localKey;
+    process.env.GEMINATION_AGENTS_ALLOW_PAID = "1";
+    process.env.GEMINATION_AGENTS_STATE_DIR = directory;
+    process.env.GEMINATION_AGENT_POLL_MS = "1";
+    process.env.GEMINATION_AGENT_WAIT_MS = "5000";
+    process.env.OMATION_MEMORY_WRITER = "off";
+    upstream = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected upstream request"));
+    server = serveAgentApi(0);
+  });
+
+  afterEach(() => {
+    server?.stop(true);
+    upstream.mockRestore();
+    rmSync(directory, { recursive: true, force: true });
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  function request(path: string, body?: unknown, headers: Record<string, string> = {}) {
+    const serialized = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
+    return localFetch(server.url.origin + path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { authorization: "Bearer " + localKey, "content-type": "application/json", ...headers },
+      body: serialized,
+    });
+  }
+
+  function completed(id = "i_01", text = "완료") {
+    return Response.json({ id, status: "completed", environment_id: "env_1", steps: [
+      { type: "model_output", content: [{ type: "text", text }] },
+    ] });
+  }
+
+  test("publishes agent capabilities and model ids", async () => {
+    const capabilities = await (await request("/v1/capabilities")).json();
+    expect(capabilities).toMatchObject({
+      object: "gemination.capabilities", backend: "agent", contract_version: 1,
+      protocols: { chat_completions: { supported: true, path: "/v1/chat/completions" } },
+      idempotency: { supported: true, header: "Idempotency-Key", replay_completed: true },
+    });
+    expect((await (await request("/v1/models")).json()).data[0].id).toBe("gemini-agent");
+    expect((await request("/v1/models/other")).status).toBe(404);
+  });
+
+  test("runs, polls, returns a chat completion and replays by idempotency key", async () => {
+    process.env.GEMINATION_AGENT_ID = "my-agent";
+    const toolsFile = join(directory, "tools.json");
+    writeFileSync(toolsFile, JSON.stringify({ tools: [{ type: "google_search" }] }));
+    process.env.GEMINATION_AGENT_TOOLS_FILE = toolsFile;
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
+      .mockResolvedValueOnce(completed());
+
+    const first = await request("/v1/chat/completions", {
+      ...chat, temperature: 0.2, user: "ignored",
+      messages: [{ role: "system", content: "지침" }, { role: "user", content: "질문" }],
+    }, { "Idempotency-Key": "chat-1" });
+    expect(first.status).toBe(200);
+    expect(first.headers.get("X-Gemination-Idempotency")).toBe("recorded");
+    expect(first.headers.get("X-Gemination-Interaction-Id")).toBe("i_01");
+    expect(await first.json()).toMatchObject({
+      object: "chat.completion", model: "gemini-agent",
+      choices: [{ message: { role: "assistant", content: "완료" }, finish_reason: "stop" }],
+    });
+    expect(upstream).toHaveBeenCalledTimes(2);
+    const [url, init] = upstream.mock.calls[0]!;
+    expect(url).toBe(google + "/interactions");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      agent: "my-agent", background: true, input: [{ type: "text", text: "질문" }],
+      environment: { type: "remote" }, system_instruction: "지침", tools: [{ type: "google_search" }],
+    });
+    expect(upstream.mock.calls[1]![0]).toBe(google + "/interactions/i_01");
+
+    const replay = await request("/v1/chat/completions", {
+      ...chat, temperature: 0.2, user: "ignored",
+      messages: [{ role: "system", content: "지침" }, { role: "user", content: "질문" }],
+    }, { "Idempotency-Key": "chat-1" });
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("X-Gemination-Idempotency")).toBe("replayed");
+    expect(upstream).toHaveBeenCalledTimes(2);
+
+    const conflict = await request("/v1/chat/completions", {
+      ...chat, messages: [{ role: "user", content: "different" }],
+    }, { "Idempotency-Key": "chat-1" });
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()).error.code).toBe("idempotency_key_conflict");
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  test("adds configured Bot Hub peer MCP tools without exposing the peer key", async () => {
+    const keyFile = join(directory, "peer.key");
+    const peerKey = "peer-secret-" + crypto.randomUUID();
+    writeFileSync(keyFile, peerKey + "\n");
+    process.env.GEMINATION_BOTHUB_MCP_URL = "https://peer.example.com/mcp";
+    process.env.GEMINATION_BOTHUB_PEER_KEY_FILE = keyFile;
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
+      .mockResolvedValueOnce(completed());
+
+    const response = await request("/v1/chat/completions", { ...chat, model: "gemini-agent:custom-agent" },
+      { "Idempotency-Key": "chat-tools" });
+    expect(response.status).toBe(200);
+    expect((await response.json()).model).toBe("gemini-agent:custom-agent");
+    const body = JSON.parse(String(upstream.mock.calls[0]![1]?.body));
+    expect(body.agent).toBe("custom-agent");
+    expect(body.tools).toEqual([{
+      type: "mcp_server", name: "bothub", url: "https://peer.example.com/mcp",
+      headers: { Authorization: "Bearer " + peerKey },
+    }]);
+  });
+
+  test("streams buffered chat completion chunks after the interaction completes", async () => {
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
+      .mockResolvedValueOnce(completed("i_01", "streamed"));
+    const response = await request("/v1/chat/completions", { ...chat, stream: true });
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    const text = await response.text();
+    expect(text).toContain('"content":"streamed"');
+    expect(text.endsWith("data: [DONE]\n\n")).toBe(true);
+  });
+
+  test("reports failed, cancelled and timeout interactions without resending", async () => {
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
+      .mockResolvedValueOnce(Response.json({ id: "i_01", status: "failed", errors: [{ code: "QUOTA", message: "no quota" }] }));
+    const failed = await request("/v1/chat/completions", chat, { "Idempotency-Key": "failed" });
+    expect(failed.status).toBe(502);
+    expect((await failed.json()).error).toMatchObject({
+      code: "agent_run_failed", interaction_id: "i_01", dispatch_started: true, upstream_error: { code: "QUOTA" },
+    });
+    expect(failed.headers.get("X-Gemination-Dispatch")).toBe("unknown");
+
+    process.env.GEMINATION_AGENT_WAIT_MS = "5";
+    const beforeTimeout = upstream.mock.calls.length;
+    for (let index = 0; index < 20; index++) {
+      upstream.mockResolvedValueOnce(Response.json({ id: "i_02", status: "in_progress" }));
+    }
+    const timeout = await request("/v1/chat/completions", chat, { "Idempotency-Key": "timeout" });
+    expect(timeout.status).toBe(504);
+    expect((await timeout.json()).error.code).toBe("agent_run_timeout");
+    const timeoutPosts = upstream.mock.calls.slice(beforeTimeout).filter(([, init]) => init?.method === "POST");
+    expect(timeoutPosts).toHaveLength(1);
+  });
+
+  test("never resubmits after a lost dispatch response", async () => {
+    upstream.mockRejectedValueOnce(new Error("connection dropped after dispatch"));
+    const first = await request("/v1/chat/completions", chat, { "Idempotency-Key": "lost" });
+    expect(first.status).toBe(502);
+    expect((await first.json()).error.code).toBe("agent_delivery_unknown");
+    expect(upstream).toHaveBeenCalledTimes(1);
+
+    const retry = await request("/v1/chat/completions", chat, { "Idempotency-Key": "lost" });
+    expect(retry.status).toBe(409);
+    expect((await retry.json()).error.code).toBe("idempotency_outcome_unknown");
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps completed replays across a server restart", async () => {
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
+      .mockResolvedValueOnce(completed());
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "persist" })).status).toBe(200);
+    server.stop(true);
+    server = serveAgentApi(0);
+    const replay = await request("/v1/chat/completions", chat, { "Idempotency-Key": "persist" });
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("X-Gemination-Idempotency")).toBe("replayed");
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  test("validates model, requests and billing before dispatch", async () => {
+    expect((await request("/v1/chat/completions", { ...chat, model: "other" })).status).toBe(400);
+    expect((await request("/v1/chat/completions", { ...chat, tools: [{ type: "function" }] })).status).toBe(400);
+    expect((await request("/v1/chat/completions", { ...chat, messages: [] })).status).toBe(400);
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "bad key" })).status).toBe(400);
+    delete process.env.GEMINATION_AGENTS_ALLOW_PAID;
+    const disabled = await request("/v1/chat/completions", chat);
+    expect(disabled.status).toBe(403);
+    expect((await disabled.json()).error.code).toBe("agent_billing_disabled");
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});

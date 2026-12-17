@@ -1,9 +1,16 @@
 import { timingSafeEqual } from "node:crypto";
+import { version } from "../package.json";
+import { AgentRequestJournal, defaultAgentJournalPath } from "./agents-journal.ts";
+import {
+  AGENT_MODEL, agentCapabilities, agentModels, agentTrackErrorPayload, completeAgentChat,
+  type AgentChatResult,
+} from "./agents-track.ts";
 import { isDirectLocalRequest } from "./dashboard.ts";
 import { AgentError, agentFailure, callAgent } from "./gemini-agents.ts";
 
 const prefix = "/v1/agents";
-const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  Response.json(body, { status, headers: { "Cache-Control": "no-store", ...headers } });
 
 async function payload(request: Request): Promise<unknown> {
   if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
@@ -13,7 +20,7 @@ async function payload(request: Request): Promise<unknown> {
   catch { throw new AgentError(400, "invalid_json"); }
 }
 
-async function route(request: Request) {
+async function legacyRoute(request: Request) {
   const { pathname, searchParams } = new URL(request.url);
   const method = request.method;
   if (method === "GET" && (pathname === prefix || pathname === prefix + "/templates")) {
@@ -37,24 +44,108 @@ async function route(request: Request) {
   throw new AgentError(404, "route_not_found");
 }
 
+function streamCompletion(result: AgentChatResult, headers: Record<string, string>): Response {
+  const { body } = result;
+  const chunk = (delta: Record<string, unknown>, finishReason: string | null) => ({
+    id: body.id, object: "chat.completion.chunk", created: body.created, model: body.model,
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  });
+  const text = [
+    chunk({ role: "assistant" }, null),
+    chunk({ content: body.choices[0].message.content }, null),
+    chunk({}, "stop"),
+  ].map((frame) => "data: " + JSON.stringify(frame) + "\n\n").join("") + "data: [DONE]\n\n";
+  return new Response(text, {
+    status: 200,
+    headers: { ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
+  });
+}
+
+interface TrackContext {
+  readonly journal: () => AgentRequestJournal;
+  readonly activeKeys: Set<string>;
+}
+
+async function trackRoute(request: Request, context: TrackContext): Promise<Response> {
+  const { pathname, searchParams } = new URL(request.url);
+  const method = request.method;
+  if (method === "GET" && pathname === "/v1/capabilities") {
+    if (searchParams.size) throw new AgentError(400, "invalid_query");
+    return json({ ...agentCapabilities(), version });
+  }
+  if (method === "GET" && pathname === "/v1/models") {
+    if (searchParams.size) throw new AgentError(400, "invalid_query");
+    return json(agentModels(Math.floor(Date.now() / 1000)));
+  }
+  const modelMatch = /^\/v1\/models\/(.+)$/.exec(pathname);
+  if (method === "GET" && modelMatch) {
+    if (searchParams.size) throw new AgentError(400, "invalid_query");
+    const id = decodeURIComponent(modelMatch[1]!);
+    if (id === AGENT_MODEL || id.startsWith(AGENT_MODEL + ":")) {
+      return json({ id, object: "model", created: 0, owned_by: "gemination" });
+    }
+    throw new AgentError(404, "model_not_found");
+  }
+  if (pathname === "/v1/chat/completions") {
+    if (method !== "POST") throw new AgentError(405, "method_not_allowed");
+    if (searchParams.size) throw new AgentError(400, "invalid_query");
+    if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+      throw new AgentError(415, "expected_json");
+    }
+    const raw = await request.text();
+    const result = await completeAgentChat(raw, request.headers.get("idempotency-key") ?? undefined, {
+      journal: context.journal(), activeKeys: context.activeKeys, signal: request.signal,
+    });
+    const headers: Record<string, string> = { "X-Gemination-Interaction-Id": result.interactionId };
+    if (result.idempotency) headers["X-Gemination-Idempotency"] = result.idempotency;
+    if (result.stream) return streamCompletion(result, headers);
+    return json(result.body, 200, headers);
+  }
+  throw new AgentError(404, "route_not_found");
+}
+
 export function serveAgentApi(port = 8084) {
   const key = process.env.GEMINATION_AGENTS_API_KEY?.trim();
   if (!key || key.length < 24 || /\s/.test(key) || key === process.env.GEMINI_API_KEY?.trim()) {
     throw new Error("Set a separate GEMINATION_AGENTS_API_KEY (at least 24 characters) for the loopback API.");
   }
   const expected = Buffer.from("Bearer " + key);
+  let journal: AgentRequestJournal | undefined;
+  const context: TrackContext = {
+    journal: () => journal ??= new AgentRequestJournal(defaultAgentJournalPath(key, process.env)),
+    activeKeys: new Set<string>(),
+  };
   return Bun.serve({
-    hostname: "127.0.0.1", port, maxRequestBodySize: 512 * 1024, idleTimeout: 45,
+    hostname: "127.0.0.1", port, maxRequestBodySize: 512 * 1024, idleTimeout: 255,
     async fetch(request, server) {
       if (!isDirectLocalRequest(request, server.port!) || request.headers.has("origin")) {
         return json({ error: "direct_loopback_only" }, 403);
       }
       const supplied = Buffer.from(request.headers.get("authorization") ?? "");
       if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return json({ error: "unauthorized" }, 401);
-      try { return json(await route(request)); }
+      const pathname = new URL(request.url).pathname;
+      const track = pathname === "/v1/capabilities" || pathname === "/v1/models" ||
+        pathname.startsWith("/v1/models/") || pathname === "/v1/chat/completions";
+      if (!track) {
+        try { return json(await legacyRoute(request)); }
+        catch (error) {
+          const failure = agentFailure(error);
+          return json({ error: failure.message }, failure.status);
+        }
+      }
+      try { return await trackRoute(request, context); }
       catch (error) {
-        const failure = agentFailure(error);
-        return json({ error: failure.message }, failure.status);
+        const failure = agentTrackErrorPayload(error);
+        const headers: Record<string, string> = {};
+        const details = "error" in failure.body ? failure.body.error : undefined;
+        if (typeof details === "object" && details !== null) {
+          if (typeof details.idempotency === "string") headers["X-Gemination-Idempotency"] = details.idempotency;
+          if (details.idempotency === "unknown" || details.dispatch_started === true && failure.status === 502) {
+            headers["X-Gemination-Dispatch"] = "unknown";
+          }
+          if (typeof details.interaction_id === "string") headers["X-Gemination-Interaction-Id"] = details.interaction_id;
+        }
+        return json(failure.body, failure.status, headers);
       }
     },
   });

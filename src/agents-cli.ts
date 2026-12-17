@@ -12,7 +12,13 @@ const help = `Usage: gemination agents <action>
 Use - to read a prompt or instruction from stdin. All results are JSON.
 Set GEMINI_API_KEY for Google. Billable runs require GEMINATION_AGENTS_ALLOW_PAID=1.
 serve also requires a different GEMINATION_AGENTS_API_KEY for local Bearer auth.
-Runs are asynchronous. Save the returned id for status or cancel.`;
+Runs are asynchronous. Save the returned id for status or cancel.
+serve exposes an OpenAI-compatible Gemini Agent track:
+  POST /v1/chat/completions (model gemini-agent or gemini-agent:<agent-id>)
+  GET  /v1/capabilities, /v1/models
+Set GEMINATION_AGENT_ID for the default saved/base agent, GEMINATION_AGENT_TOOLS_FILE
+for remote tools, or GEMINATION_BOTHUB_MCP_URL + GEMINATION_BOTHUB_PEER_KEY_FILE
+to give the agent Bot Hub thread/delegation tools.`;
 
 export async function runAgents(argv: string[]) {
   const [action, ...rest] = argv;

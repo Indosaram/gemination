@@ -447,6 +447,27 @@ curl --fail --silent --show-error \
 
 ---
 
+## Gemini Agent 트랙
+
+기존 Gemini Web 브라우저 게이트웨이와 `/v1/agents`·`/v1/interactions` 관리형 에이전트 API를 유지하면서, Google 관리형 Gemini Agent를 OpenAI 호환 트랙으로도 실행할 수 있습니다.
+
+```sh
+export GEMINI_API_KEY=...
+export GEMINATION_AGENTS_ALLOW_PAID=1
+export GEMINATION_AGENTS_API_KEY="$(openssl rand -hex 24)"
+export GEMINATION_AGENT_ID=antigravity-preview-09-2026
+bun run src/cli.ts agents serve --port 8084
+```
+
+- `POST /v1/chat/completions` — `model: gemini-agent` 또는 `gemini-agent:<agent-id>`, `Idempotency-Key` 재생·중복 방지, 버퍼드 SSE 스트림
+- `GET /v1/capabilities`·`/v1/models` — Bot Hub 계약 검증과 모델 목록
+- `GEMINATION_AGENT_TOOLS_FILE` — `google_search`, `url_context`, `code_execution`, `mcp_server` 도구 설정
+- `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — Bot Hub 원격 MCP 도구로 봇간 스레드·위임 양방향 통신
+
+자세한 설정과 Bot Hub 연결은 [Gemini Agent 트랙](docs/agent-track.md)을 참고하세요.
+
+---
+
 ## Oh My Pi (omp) 서브에이전트 연동
 
 `bun run connect omp` 한 번으로 세 가지가 함께 등록됩니다 (전부 `managed-by: gemination connect omp` 마커가 붙어 있어 `bun run connect remove omp`가 자기 파일만 지웁니다):

@@ -353,7 +353,7 @@ Commands:
   stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
   connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | claude | codex | opencode | agy | omp | claude-desktop | cursor | status | snippet | remove)
   provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp | connect | launch | mcp-stdio | relay)
-  agents        Google managed agents (list | templates | get | create | run | status | cancel | serve | mcp-stdio)
+  agents        Google managed agents + OpenAI-compatible Gemini Agent track (list | templates | get | create | run | status | cancel | serve | mcp-stdio)
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | add-readonly-root | remove-readonly-root | read-only | shell | secret-shield | keep-awake | tunnel)

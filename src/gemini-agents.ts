@@ -3,6 +3,26 @@ import { recordGeminiTurn } from "./memory-capture.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/);
+const mcpServerTool = z.strictObject({
+  type: z.literal("mcp_server"),
+  name: z.string().regex(/^[a-z0-9_-]{1,64}$/),
+  url: z.string().max(2048).refine((value) => {
+    try {
+      const url = new URL(value);
+      return !url.username && !url.password && !url.hash &&
+        (url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)));
+    } catch { return false; }
+  }, "invalid_mcp_server_url"),
+  headers: z.record(z.string().min(1).max(128), z.string().max(4096)).optional(),
+  allowed_tools: z.array(z.string().min(1).max(256)).max(128).optional(),
+});
+const builtinTool = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("google_search") }),
+  z.strictObject({ type: z.literal("url_context") }),
+  z.strictObject({ type: z.literal("code_execution") }),
+]);
+export const agentToolsSchema = z.array(z.union([builtinTool, mcpServerTool])).max(64);
+export function validAgentId(value: unknown): value is string { return id.safeParse(value).success; }
 const page = z.strictObject({
   page_size: z.number().int().min(1).max(100).optional(),
   page_token: z.string().min(1).max(4096).optional(),
@@ -18,6 +38,7 @@ const operations = {
   })],
   run: ["Start a billable Gemini agent in the background. Supply the previous interaction and environment IDs together to continue.", z.strictObject({
     agent: id, input: prompt, previous_interaction_id: id.optional(), environment_id: id.optional(),
+    system_instruction: prompt.optional(), tools: agentToolsSchema.optional(),
   })],
   status: ["Read a Gemini interaction's status, output, usage and environment ID.", target],
   cancel: ["Request cancellation of a running Gemini interaction by ID.", target],
@@ -27,7 +48,7 @@ export type AgentAction = keyof typeof operations;
 type Payload = Record<string, unknown>;
 
 export class AgentError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly details?: Record<string, unknown>) { super(message); }
 }
 
 export function agentFailure(error: unknown): AgentError {
@@ -42,11 +63,14 @@ function requestFor(action: AgentAction, raw: unknown) {
     if (!!data.previous_interaction_id !== !!data.environment_id) {
       throw new AgentError(400, "previous_interaction_id_and_environment_id_required_together");
     }
-    return { path: "interactions", body: {
+    const body: Payload = {
       agent: data.agent, background: true, input: [{ type: "text", text: data.input }],
       environment: data.environment_id ?? { type: "remote" },
-      previous_interaction_id: data.previous_interaction_id,
-    } };
+    };
+    if (data.previous_interaction_id) body.previous_interaction_id = data.previous_interaction_id;
+    if (data.system_instruction) body.system_instruction = data.system_instruction;
+    if (data.tools?.length) body.tools = data.tools;
+    return { path: "interactions", body };
   }
   if ("base_agent" in data) return { path: "agents", body: { ...data, base_environment: { type: "remote" } } };
   if ("id" in data) {
@@ -89,9 +113,12 @@ function projectResult(action: AgentAction, value: unknown): Payload {
   const steps = Array.isArray(value.steps) ? value.steps : [];
   const output = steps.filter(s => s?.type === "model_output" && Array.isArray(s.content))
     .flatMap(s => s.content).filter(p => p?.type === "text" && typeof p.text === "string");
+  const direct = typeof value.output_text === "string" ? value.output_text : "";
+  const errors = Array.isArray(value.errors) ? value.errors : [];
+  const firstError = record(error) ? error : errors.find(record);
   return { id: interaction, status, agent, environment_id, usage,
-    output_text: output.map(p => p.text).join("\n"),
-    ...(record(error) ? { error: { code: error.code, message: error.message } } : {}),
+    output_text: output.length ? output.map(p => p.text).join("\n") : direct,
+    ...(firstError ? { error: { code: firstError.code, message: firstError.message } } : {}),
   };
 }
 
