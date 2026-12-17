@@ -240,6 +240,26 @@ bun run core:test                                 # Rust core unit tests
 bun run core:bench                                # account selection/cooldown/context hot-path benchmark
 ```
 
+### 2cli direct invocation (`gemi` / `gemination ask|repl|status`)
+
+Call the local provider gateway (`http://127.0.0.1:8083/v1`) or the Gemini Agent track (`http://127.0.0.1:8084/v1`) directly from scripts or a terminal ([skill guide](skills/gemination-cli/SKILL.md)).
+
+```sh
+bun run install-cli --json                        # Install ~/.local/bin/gemi and gemination shims
+export GEMINATION_PROVIDER_API_KEY="your-key"     # Gemini Web: or --key-file / ~/.config/gemination/provider.key
+gemi status --json                                # Gemini Web: query /v1/capabilities, /v1/models, /v1/pool
+gemi ask --json "Summarize current work"          # One-shot prompt (auto Idempotency-Key)
+git diff | gemi ask -f src/cli.ts --json "Review" # Combine stdin + -f file attachment
+gemi ask -s my-work -a work --json "Continue"     # Pin session/account and save with -o
+gemi repl -m gemini-web                           # Gemini Web REPL (/model, /account, /session, /new, /status)
+
+export GEMINATION_AGENTS_API_KEY="agent-key"      # Gemini Agent: or --key-file / ~/.config/gemination/agents.key
+gemi status --agent --json                        # Gemini Agent: query /v1/capabilities, /v1/models
+gemi ask --agent --json "Summarize workspace"     # One-shot Gemini Agent call (model gemini-agents, port 8084)
+gemi ask -m gemini-agents:my-agent --json "Next"  # Model prefix also selects the Agent track
+gemi repl --agent                                 # Gemini Agent REPL (/new clears local history)
+```
+
 ### Web multi-account rotation
 
 When one Google account hits a limit or a block, it moves on to the next one. One account = one config profile
@@ -430,6 +450,30 @@ curl --fail --silent --show-error \
 ```
 
 `bun run provider omp` installs `extensions/gemination-provider.js` into the active OMP agent folder. OMP loads this extension at its normal startup, and if `GEMINATION_PROVIDER_API_KEY` is present in OMP's runtime environment it finds and registers the gateway's models. If a compatible `providers.gemination` entry already exists in the OMP model file it uses it as-is and does not modify the file. OMP may move `models.json` to `models.yml`, so check whichever of the two actually exists. If you use another local port, pass the same `--port` to `provider serve` and `provider omp`. To change the address registered via the extension, move the managed extension file out of the `extensions` folder and run the registration again. If you registered via the model file, edit that file's `providers.gemination.baseUrl`. An existing HTTPS gateway can be registered with `bun run provider omp https://gateway.example/v1`. Connect the MCP tools with `bun run connect omp` below.
+
+---
+
+## Gemini Agent track
+
+Alongside the Gemini Web browser gateway and `/v1/agents` / `/v1/interactions`, Gemination exposes an OpenAI-compatible track for Google managed agents.
+
+```sh
+export GEMINI_API_KEY=...
+export GEMINATION_AGENTS_ALLOW_PAID=1
+export GEMINATION_AGENTS_API_KEY="$(openssl rand -hex 24)"
+export GEMINATION_AGENT_ID=antigravity-preview-09-2026
+bun run src/cli.ts agents serve --port 8084 --local-mcp
+```
+
+- `POST /v1/chat/completions` — `model: gemini-agents` or `gemini-agents:<agent-id>` (`gemini-agent` alias accepted), `Idempotency-Key` replay/dedup, `: waiting` keepalive SSE stream
+- `POST /v1/responses` · `GET /v1/responses/<id>` · `POST /v1/responses/<id>/cancel` — OpenAI Responses API text `input`/`instructions`, keepalive + SSE events, idempotent replay, retrieval, and cancellation
+- `GET /v1/capabilities` · `/v1/models` — Bot Hub contract check and model list
+- `GEMINATION_AGENT_TOOLS_FILE` — configure `google_search`, `url_context`, `code_execution`, and `mcp_server` tools
+- `GEMINATION_AGENTS_LOCAL_MCP=1` or `--local-mcp` — exposes Gemination's 20 local MCP tools as `gemination_local` using the live tunnel URL from `gemination.lock` or `config.publicUrl`, reusing a 1-hour `gma_` OAuth token (hashes only in `state.json`, invalidated by `revoke`), with prompt-injection boundaries, workspace jail, Secret Shield, and audit logs. `agents serve` also supports `--key-file`, `--config-dir`, `--profile`, and `<configDir>/agents.key`.
+- `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — bidirectional Bot Hub peer thread and delegation tools
+- **Gemini Agent 2CLI**: `gemi status --agent`, `gemi ask --agent`, `gemi repl --agent`, `gemi ask -m gemini-agents:<id>` (default port `8084`, `GEMINATION_AGENTS_API_KEY` or `agents.key`)
+
+See [docs/agent-track.md](docs/agent-track.md) for full details and Bot Hub setup.
 
 ---
 

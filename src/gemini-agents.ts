@@ -3,12 +3,42 @@ import { recordGeminiTurn } from "./memory-capture.ts";
 import { maskSecrets } from "./secrets-shield.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/);
+const allowedToolsEntry = z.strictObject({
+  mode: z.enum(["auto", "any", "none", "validated"]).optional(),
+  tools: z.array(z.string().min(1).max(256)).max(128).optional(),
+});
+const headerName = z.string().min(1).max(128).refine((key) => !/[\r\n\0\s:]/.test(key), "invalid_header_name");
+const headerValue = z.string().max(4096).refine((value) => !/[\r\n\0]/.test(value), "invalid_header_value");
+const mcpServerTool = z.strictObject({
+  type: z.literal("mcp_server"),
+  name: z.string().regex(/^[a-z0-9_-]{1,64}$/),
+  url: z.string().max(2048).refine((value) => {
+    try {
+      const url = new URL(value);
+      return !url.username && !url.password && !url.hash &&
+        (url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)));
+    } catch { return false; }
+  }, "invalid_mcp_server_url"),
+  headers: z.record(headerName, headerValue).optional(),
+  allowed_tools: z.array(allowedToolsEntry).max(16).optional(),
+  defer_loading: z.boolean().optional(),
+  credential: z.string().min(1).max(256).optional(),
+});
+const builtinTool = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("google_search") }),
+  z.strictObject({ type: z.literal("url_context") }),
+  z.strictObject({ type: z.literal("code_execution") }),
+]);
+export const agentToolsSchema = z.array(z.union([builtinTool, mcpServerTool])).max(64);
+export type AgentTool = z.infer<typeof agentToolsSchema>[number];
+export function validAgentId(value: unknown): value is string { return id.safeParse(value).success; }
 const page = z.strictObject({
   page_size: z.number().int().min(1).max(100).optional(),
   page_token: z.string().min(1).max(4096).optional(),
 });
 const target = z.strictObject({ id });
-const prompt = z.string().min(1).max(65536).refine(s => !!s.trim(), "Empty input");
+const prompt = z.string().min(1).max(1_048_576).refine(s => !s.includes("\0") && !!s.trim(), "Invalid input");
+const systemInstruction = z.string().min(1).max(1_048_576 + 4096).refine(s => !s.includes("\0") && !!s.trim(), "Invalid input");
 const operations = {
   list: ["List saved Gemini agents. Pass next_page_token as page_token for another page.", page],
   templates: ["List Gemini agent templates available to this project.", page],
@@ -18,6 +48,7 @@ const operations = {
   })],
   run: ["Start a billable Gemini agent in the background. Supply the previous interaction and environment IDs together to continue.", z.strictObject({
     agent: id, input: prompt, previous_interaction_id: id.optional(), environment_id: id.optional(),
+    system_instruction: systemInstruction.optional(), tools: agentToolsSchema.optional(),
   })],
   status: ["Read a Gemini interaction's status, output, usage and environment ID.", target],
   cancel: ["Request cancellation of a running Gemini interaction by ID.", target],
@@ -27,7 +58,7 @@ export type AgentAction = keyof typeof operations;
 type Payload = Record<string, unknown>;
 
 export class AgentError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly details?: Record<string, unknown>) { super(message); }
 }
 
 export function agentFailure(error: unknown): AgentError {
@@ -42,11 +73,14 @@ function requestFor(action: AgentAction, raw: unknown) {
     if (!!data.previous_interaction_id !== !!data.environment_id) {
       throw new AgentError(400, "previous_interaction_id_and_environment_id_required_together");
     }
-    return { path: "interactions", body: {
+    const body: Payload = {
       agent: data.agent, background: true, input: [{ type: "text", text: data.input }],
       environment: data.environment_id ?? { type: "remote" },
-      previous_interaction_id: data.previous_interaction_id,
-    } };
+    };
+    if (data.previous_interaction_id) body.previous_interaction_id = data.previous_interaction_id;
+    if (data.system_instruction) body.system_instruction = data.system_instruction;
+    if (data.tools?.length) body.tools = data.tools;
+    return { path: "interactions", body };
   }
   if ("base_agent" in data) return { path: "agents", body: { ...data, base_environment: { type: "remote" } } };
   if ("id" in data) {
@@ -71,6 +105,57 @@ function projectAgent(value: unknown): Payload {
   return { id: agentId, base_agent, description, display_name, create_time, update_time };
 }
 
+const SECRET_HEADER_NAME = /^(?:authorization|proxy-authorization|cookie|x-api-key|api-key)$/i;
+const SECRET_HEADER_SUFFIX = /-(?:token|key|secret)$/i;
+const recentToolSecrets = new Set<string>();
+
+export function extractHeaderSecrets(headers: Record<string, unknown> | undefined): string[] {
+  if (!headers) return [];
+  const out: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (typeof value !== "string") continue;
+    if (!SECRET_HEADER_NAME.test(name) && !SECRET_HEADER_SUFFIX.test(name)) continue;
+    const trimmed = value.trim();
+    if (trimmed.length >= 8) out.push(trimmed);
+    if (trimmed.toLowerCase().startsWith("bearer ")) {
+      const token = trimmed.slice(7).trim();
+      if (token.length >= 8) out.push(token);
+    }
+  }
+  return out;
+}
+
+function rememberToolSecrets(requestBody: Payload | undefined): void {
+  if (!requestBody || !Array.isArray(requestBody.tools)) return;
+  for (const tool of requestBody.tools) {
+    if (!record(tool) || tool.type !== "mcp_server" || !record(tool.headers)) continue;
+    for (const secret of extractHeaderSecrets(tool.headers)) {
+      if (recentToolSecrets.has(secret)) recentToolSecrets.delete(secret);
+      recentToolSecrets.add(secret);
+      if (recentToolSecrets.size > 64) {
+        const oldest = recentToolSecrets.values().next().value;
+        if (oldest !== undefined) recentToolSecrets.delete(oldest);
+      }
+    }
+  }
+}
+
+function redactText(value: string, secrets: readonly string[]): string {
+  let out = value;
+  for (const secret of secrets) {
+    if (secret) out = out.replaceAll(secret, "[redacted]");
+  }
+  return maskSecrets(out).text;
+}
+
+function stepTextParts(step: unknown): string[] {
+  if (!record(step) || step.type !== "model_output" || !Array.isArray(step.content)) return [];
+  return step.content
+    .filter((part): part is Payload & { text: string } =>
+      record(part) && part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text);
+}
+
 function projectResult(action: AgentAction, value: unknown): Payload {
   if (!record(value)) throw new AgentError(502, "invalid_agent_response");
   if (action === "list" || action === "templates") {
@@ -82,16 +167,35 @@ function projectResult(action: AgentAction, value: unknown): Payload {
     return { [key]: entries.map(projectAgent), next_page_token: value.next_page_token };
   }
   if (action === "get" || action === "create") return projectAgent(value);
-  const { id: interaction, status, agent, environment_id, usage, error } = value;
+  const { id: interaction, status, agent, environment_id, usage, error, continuation_token } = value;
   if (!id.safeParse(interaction).success || typeof status !== "string" || !status) {
     throw new AgentError(502, "invalid_interaction_receipt");
   }
   const steps = Array.isArray(value.steps) ? value.steps : [];
-  const output = steps.filter(s => s?.type === "model_output" && Array.isArray(s.content))
-    .flatMap(s => s.content).filter(p => p?.type === "text" && typeof p.text === "string");
+  const trailingReversed: string[][] = [];
+  let seenNonEmptyModelOutput = false;
+  for (let index = steps.length - 1; index >= 0; index--) {
+    const step = steps[index];
+    const isModelOutput = record(step) && step.type === "model_output";
+    if (!isModelOutput) {
+      if (seenNonEmptyModelOutput) break;
+      continue;
+    }
+    const texts = stepTextParts(step);
+    if (texts.some((t) => t.length > 0)) {
+      seenNonEmptyModelOutput = true;
+      trailingReversed.push(texts);
+    }
+  }
+  const trailing = trailingReversed.reverse().flat();
+  const output = trailing.length ? trailing : steps.flatMap(stepTextParts);
+  const direct = typeof value.output_text === "string" ? value.output_text : "";
+  const errors = Array.isArray(value.errors) ? value.errors : [];
+  const firstError = record(error) ? error : errors.find(record);
   return { id: interaction, status, agent, environment_id, usage,
-    output_text: output.map(p => p.text).join("\n"),
-    ...(record(error) ? { error: { code: error.code, message: error.message } } : {}),
+    output_text: output.length ? output.join("\n") : direct,
+    ...(typeof continuation_token === "string" && continuation_token ? { continuation_token } : {}),
+    ...(firstError ? { error: { code: firstError.code, message: firstError.message } } : {}),
   };
 }
 
@@ -115,7 +219,7 @@ async function captureCompletedAgentTurn(
   requestBody: Payload | undefined,
   receipt: unknown,
   result: Payload,
-  googleKey: string,
+  secrets: readonly string[],
 ): Promise<void> {
   if (action !== "run" && action !== "status") return;
   if (typeof result.status !== "string" || result.status.toLowerCase() !== "completed") return;
@@ -133,8 +237,8 @@ async function captureCompletedAgentTurn(
   const session = typeof result.environment_id === "string" && result.environment_id ? result.environment_id : undefined;
   await recordGeminiTurn({
     id: "gemini-agent:" + String(result.id),
-    user: maskSecrets(user.replaceAll(googleKey, "[redacted]")).text,
-    assistant,
+    user: redactText(user, secrets),
+    assistant: redactText(assistant, secrets),
     ...(session ? { session } : {}),
   });
 }
@@ -158,14 +262,24 @@ async function readJson(response: Response): Promise<unknown> {
 }
 
 let active = 0;
-export async function callAgent(action: AgentAction, raw: unknown, signal?: AbortSignal): Promise<Payload> {
+export async function callAgent(
+  action: AgentAction,
+  raw: unknown,
+  signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+  extraSecrets: readonly string[] = [],
+): Promise<Payload> {
   const { path, body } = requestFor(action, raw);
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (action === "run" && process.env.GEMINATION_AGENTS_ALLOW_PAID !== "1") {
+  const key = env.GEMINI_API_KEY?.trim();
+  if (action === "run" && env.GEMINATION_AGENTS_ALLOW_PAID !== "1") {
     throw new AgentError(403, "agent_billing_disabled");
   }
   if (!key) throw new AgentError(503, "GEMINI_API_KEY_required");
   if (active >= 4) throw new AgentError(429, "agent_busy");
+  rememberToolSecrets(record(body) ? body : undefined);
+  const secrets = [...new Set([key, ...recentToolSecrets, ...extraSecrets])]
+    .filter((value) => value.length >= 4)
+    .sort((a, b) => b.length - a.length);
   const timeout = AbortSignal.timeout(30000);
   active++;
   try {
@@ -185,9 +299,9 @@ export async function callAgent(action: AgentAction, raw: unknown, signal?: Abor
     if (record(raw) && "id" in raw && result.id !== raw.id) throw new AgentError(502, "agent_receipt_mismatch");
     // Keep model output, error messages and metadata away from the caller's credentials.
     const redacted = JSON.parse(JSON.stringify(result, (_, v) => typeof v === "string"
-      ? maskSecrets(v.replaceAll(key, "[redacted]")).text : v)) as Payload;
+      ? redactText(v, secrets) : v)) as Payload;
     try {
-      await captureCompletedAgentTurn(action, record(body) ? body : undefined, rawResult, redacted, key);
+      await captureCompletedAgentTurn(action, record(body) ? body : undefined, rawResult, redacted, secrets);
     } catch {
       console.error("omation-memory: capture failed");
     }

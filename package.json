@@ -1,6 +1,6 @@
 {
   "name": "gemination",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "description": "Gemini Web -> Local PC official MCP connector with Studio GUI (Streamable HTTP + OAuth 2.1 + Tailscale Funnel / Cloudflare Tunnel)",
@@ -27,9 +27,14 @@
     "bun": ">=1.4.0"
   },
   "bin": {
-    "gemination": "./src/cli.ts"
+    "gemination": "./src/cli.ts",
+    "gemi": "./src/cli.ts"
   },
   "scripts": {
+    "ask": "bun run src/cli.ts ask",
+    "repl": "bun run src/cli.ts repl",
+    "status": "bun run src/cli.ts status",
+    "install-cli": "bun run src/cli.ts install-cli",
     "gui": "bun run src/cli.ts gui",
     "up": "bun run src/cli.ts up",
     "stdio": "bun run src/cli.ts stdio",

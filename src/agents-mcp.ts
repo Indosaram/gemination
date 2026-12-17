@@ -1,6 +1,7 @@
 import { McpServer, type CallToolResult, type ServerContext } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { version } from "../package.json";
+import { withConfiguredAgentTools } from "./agents-tools.ts";
 import { agentFailure, agentOperations, callAgent, type AgentAction } from "./gemini-agents.ts";
 
 export function serveAgentMcp(): void {
@@ -14,7 +15,8 @@ export function serveAgentMcp(): void {
         annotations: { readOnlyHint, destructiveHint: action === "cancel", idempotentHint: readOnlyHint, openWorldHint: true },
       }, async (args: unknown, ctx: ServerContext): Promise<CallToolResult> => {
         try {
-          const result = await callAgent(action, args, ctx.mcpReq.signal);
+          const effectiveArgs = action === "run" ? withConfiguredAgentTools(args) : args;
+          const result = await callAgent(action, effectiveArgs, ctx.mcpReq.signal);
           return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
         } catch (error) {
           return { isError: true, content: [{ type: "text", text: agentFailure(error).message }] };

@@ -33,6 +33,8 @@ const PIN_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const DCR_RATE_LIMIT_MAX = 20;
 const DCR_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const ALLOWED_SCOPES = ["mcp:tools", "offline_access"];
+export const AGENT_MCP_CLIENT_ID = "gemination-agent-local";
+const MAX_AGENT_ACCESS_TOKENS = 256;
 
 const DEFAULT_REDIRECT_HOSTS = new Set([
   "oauth-redirect.googleusercontent.com",
@@ -525,6 +527,48 @@ export class OAuthServer {
   getStaticClientId(): string | undefined {
     const found = Object.values(this.state.clients).find((c) => c.isStatic);
     return found?.clientId;
+  }
+
+  /**
+   * Issue an access token for a locally hosted MCP server called by a remote
+   * Gemini Agent. The plaintext token stays in the calling process only; state
+   * stores its hash and the same revocation path as ordinary OAuth tokens.
+   */
+  issueAgentMcpToken(mcpUrl: string, options: { ttlMs?: number } = {}): { token: string; expiresAt: number } {
+    const resource = normalizeResourceUri(mcpUrl);
+    const ttlMs = options.ttlMs ?? ACCESS_TOKEN_TTL_MS;
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error("Invalid agent MCP token lifetime");
+    const now = Date.now();
+    return this.withStateUpdate(() => {
+      if (!this.state.clients[AGENT_MCP_CLIENT_ID]) {
+        this.state.clients[AGENT_MCP_CLIENT_ID] = {
+          clientId: AGENT_MCP_CLIENT_ID,
+          clientName: "Gemini Agent (local MCP)",
+          redirectUris: [],
+          grantTypes: ["client_credentials"],
+          responseTypes: [],
+          tokenEndpointAuthMethod: "none",
+          createdAt: now,
+        };
+      }
+      const active = Object.entries(this.state.tokens)
+        .filter(([, record]) => record.clientId === AGENT_MCP_CLIENT_ID && record.kind === "access" && !record.revoked && record.expiresAt > now)
+        .sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+      while (active.length >= MAX_AGENT_ACCESS_TOKENS) {
+        const [hash, record] = active.shift()!;
+        record.revoked = true;
+        this.successfulMcpRequests.delete(hash);
+      }
+      const token = `gma_${randomToken(32)}`;
+      const tokenHash = sha256Hex(token);
+      const expiresAt = now + ttlMs;
+      this.state.tokens[tokenHash] = {
+        tokenHash, kind: "access", clientId: AGENT_MCP_CLIENT_ID,
+        scopes: ["mcp:tools"], resource, expiresAt, revoked: false,
+      };
+      this.persist();
+      return { token, expiresAt };
+    });
   }
 
   recordSuccessfulMcpToolCall(authInfo: AuthInfo): void {

@@ -238,6 +238,26 @@ bun run core:test                                 # Rust 核心單元測試
 bun run core:bench                                # 帳號選擇／冷卻／脈絡熱路徑基準測試
 ```
 
+### 2cli 直接呼叫（`gemi` / `gemination ask|repl|status`）
+
+可在腳本或終端機中直接呼叫本機模型閘道（`http://127.0.0.1:8083/v1`）或 Gemini Agent 軌道（`http://127.0.0.1:8084/v1`）（詳見[技能文件](skills/gemination-cli/SKILL.md)）。
+
+```sh
+bun run install-cli --json                        # 安裝 ~/.local/bin/gemi 與 gemination 啟動腳本
+export GEMINATION_PROVIDER_API_KEY="your-key"     # Gemini Web：或使用 --key-file / ~/.config/gemination/provider.key
+gemi status --json                                # Gemini Web：查詢 /v1/capabilities、/v1/models、/v1/pool
+gemi ask --json "總結目前工作"                     # 單次提問（自動附帶 Idempotency-Key）
+git diff | gemi ask -f src/cli.ts --json "審查"   # 組合 stdin 與 -f 檔案附件
+gemi ask -s my-work -a work --json "繼續回答"     # 指定工作階段/帳號，並可用 -o 儲存輸出
+gemi repl -m gemini-web                           # Gemini Web 互動式 REPL（/model, /account, /session, /new, /status）
+
+export GEMINATION_AGENTS_API_KEY="agent-key"      # Gemini Agent：或使用 --key-file / ~/.config/gemination/agents.key
+gemi status --agent --json                        # Gemini Agent：查詢 /v1/capabilities、/v1/models
+gemi ask --agent --json "整理目前工作區"            # Gemini Agent 單次提問（預設模型 gemini-agents，連接埠 8084）
+gemi ask -m gemini-agents:my-agent --json "繼續"  # 模型前綴也會自動選擇 Agent 軌道
+gemi repl --agent                                 # Gemini Agent 互動式 REPL（/new 清空本機紀錄）
+```
+
 ### 網頁多帳號輪替
 
 某個 Google 帳號達到額度或遭封鎖時，會改用下一個帳號。一個帳號 = 一個設定檔
@@ -421,6 +441,30 @@ curl --fail --silent --show-error \
 ```
 
 `bun run provider omp` 會在作用中的 OMP 代理程式資料夾安裝 `extensions/gemination-provider.js`。OMP 平常啟動時會載入此擴充，若 OMP 執行環境中有 `GEMINATION_PROVIDER_API_KEY`，就會尋找並註冊閘道的模型。若 OMP 模型檔中已有相容的 `providers.gemination` 項目，則原樣使用且不修改檔案。OMP 可能會將 `models.json` 移為 `models.yml`，請確認兩者中實際存在的檔案。若使用其他本機埠，請在 `provider serve` 與 `provider omp` 指定相同的 `--port`。若要變更以擴充註冊的位址，請將受管理的擴充檔案移出 `extensions` 資料夾後重新執行註冊。若以模型檔註冊，請修改該檔案的 `providers.gemination.baseUrl`。既有的 HTTPS 閘道可用 `bun run provider omp https://gateway.example/v1` 註冊。MCP 工具請以下方的 `bun run connect omp` 連接。
+
+---
+
+## Gemini Agent 軌道
+
+在保留現有 Gemini Web 瀏覽器閘道與 `/v1/agents`·`/v1/interactions` 介面的同時，Gemination 亦提供與 OpenAI 相容的 Gemini Agent 軌道。
+
+```sh
+export GEMINI_API_KEY=...
+export GEMINATION_AGENTS_ALLOW_PAID=1
+export GEMINATION_AGENTS_API_KEY="$(openssl rand -hex 24)"
+export GEMINATION_AGENT_ID=antigravity-preview-09-2026
+bun run src/cli.ts agents serve --port 8084 --local-mcp
+```
+
+- `POST /v1/chat/completions` — 支援 `gemini-agents` 或 `gemini-agents:<agent-id>`（相容舊別名 `gemini-agent`）、`Idempotency-Key` 冪等重播與 `: waiting` 心跳保活 SSE
+- `POST /v1/responses` · `GET /v1/responses/<id>` · `POST /v1/responses/<id>/cancel` — OpenAI Responses API 文字輸入/`instructions`、心跳保活 SSE、冪等重播、查詢與取消
+- `GET /v1/capabilities` · `/v1/models` — Bot Hub 契約驗證與模型清單
+- `GEMINATION_AGENT_TOOLS_FILE` — 設定 `google_search`、`url_context`、`code_execution` 與 `mcp_server` 工具
+- `GEMINATION_AGENTS_LOCAL_MCP=1` 或 `--local-mcp` — 將 Gemination 的 20 個本機 MCP 工具以 `gemination_local` 提供給遠端代理，自動讀取 `gemination.lock` 即時 HTTPS 通道或 `config.publicUrl`，重複使用 1 小時有效期的 `gma_` OAuth 權杖（`state.json` 僅存雜湊，`revoke` 即時失效），並啟用提示詞注入隔離（不可信輸出定界符與系統護欄）、工作區隔離、Secret Shield 與稽核記錄；`agents serve` 亦支援 `--key-file`、`--config-dir`、`--profile` 與 `<configDir>/agents.key`
+- `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — 透過 Bot Hub 遠端 MCP 實現多機器人雙向協作
+- **Gemini Agent 2CLI**：`gemi status --agent`、`gemi ask --agent`、`gemi repl --agent`、`gemi ask -m gemini-agents:<id>`（預設連接埠 `8084`）
+
+詳細設定與 Bot Hub 連線請參閱 [docs/agent-track.md](docs/agent-track.md)。
 
 ---
 
