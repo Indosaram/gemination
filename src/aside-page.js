@@ -1191,7 +1191,9 @@ function inspectTurn(root, spec) {
   }
   function render(node) {
     if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
-    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
+    // Gemini inserts follow-up suggestions inside the answer Markdown after
+    // completion and removes them on the next send. They are UI, not model text.
+    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"],elicitations')) return "";
     if (node.matches("code-block,pre")) {
       const pre = node.matches("pre") ? node : node.querySelector("pre");
       if (pre) {

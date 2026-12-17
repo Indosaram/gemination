@@ -904,6 +904,39 @@ async function renderedReply(root: FakeElement): Promise<string> {
   return JSON.parse(output[0].slice("GEMINATION_REPLY/1 ".length)).text;
 }
 
+test("ignores Gemini's late follow-up suggestion block when rendering a reply", async () => {
+  const plain = element("div", element("p", "apple"));
+  const suggested = element("div", element("p", "apple"),
+    new FakeElement("div", { class: "attachment-container unknown md-has-block-component" }, [
+      element("response-element",
+        new FakeElement("elicitations", { class: "lm-enabled ng-star-inserted" }, [
+          new FakeElement("div", { class: "elicitations-container hide-from-message-actions ng-star-inserted" }, [
+            new FakeElement("div", { "aria-level": "2", role: "heading", class: "elicitations-message gds-headline-s ng-star-inserted" }, [" To take this further: "]),
+            new FakeElement("button", { class: "elicitation-item lm-enabled ng-star-inserted" }, ["Explore facts about apples"]),
+          ]),
+        ])),
+    ]));
+  expect(await renderedReply(suggested)).toBe(await renderedReply(plain));
+});
+
+test("a continuation keeps its previous-answer hash stable while Gemini removes its suggestion block", async () => {
+  const page = historyPage({ fresh: false });
+  const suggestions = new FakeElement("div", { class: "attachment-container unknown md-has-block-component" }, [
+    element("response-element", new FakeElement("elicitations", { class: "lm-enabled ng-star-inserted" }, [
+      new FakeElement("div", { class: "elicitations-container hide-from-message-actions ng-star-inserted" }, [
+        new FakeElement("div", { role: "heading", class: "elicitations-message gds-headline-s ng-star-inserted" }, [" To take this further: "]),
+      ]),
+    ])),
+  ]);
+  page.transcript[0].childNodes.push(suggestions);
+  page.duringReply(() => { page.transcript[0].childNodes.pop(); });
+  await runPage(page.state);
+  const replies = page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "));
+  expect(replies.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)))).toEqual([
+    { text: "new answer", conversation: { id: savedId, turns: 2 } },
+  ]);
+});
+
 test("renders fences inside list items indented so they cannot pair with a top-level fence", async () => {
   const listed = '{"nonce":"n","name":"lookup","arguments":{"query":"listed"}}';
   const call = '{"nonce":"n","name":"lookup","arguments":{"query":"rain"}}';
