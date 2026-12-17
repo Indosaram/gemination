@@ -1,9 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 import { version } from "../package.json";
 import { AgentRequestJournal, defaultAgentJournalPath } from "./agents-journal.ts";
+import { withConfiguredAgentTools } from "./agents-tools.ts";
 import {
   AGENT_MODEL, agentCapabilities, agentModels, agentTrackErrorPayload, completeAgentChat,
-  type AgentChatResult,
+  completeAgentResponse, type AgentChatResult, type AgentResponseResult,
 } from "./agents-track.ts";
 import { isDirectLocalRequest } from "./dashboard.ts";
 import { AgentError, agentFailure, callAgent, validAgentId } from "./gemini-agents.ts";
@@ -33,7 +34,9 @@ async function legacyRoute(request: Request) {
   }
   if (searchParams.size) throw new AgentError(400, "invalid_query");
   if (method === "POST" && (pathname === prefix || pathname === "/v1/interactions")) {
-    return callAgent(pathname === prefix ? "create" : "run", await payload(request), request.signal);
+    const body = await payload(request);
+    return callAgent(pathname === prefix ? "create" : "run",
+      pathname === prefix ? body : withConfiguredAgentTools(body), request.signal);
   }
   const match = /^\/v1\/(agents|interactions)\/([^/]+)(\/cancel)?$/.exec(pathname);
   if (match) {
@@ -55,6 +58,40 @@ function streamCompletion(result: AgentChatResult, headers: Record<string, strin
     chunk({ content: body.choices[0].message.content }, null),
     chunk({}, "stop"),
   ].map((frame) => "data: " + JSON.stringify(frame) + "\n\n").join("") + "data: [DONE]\n\n";
+  return new Response(text, {
+    status: 200,
+    headers: { ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
+  });
+}
+
+function streamResponse(result: AgentResponseResult, headers: Record<string, string>): Response {
+  const response = result.response;
+  const message = response.output[0]!;
+  const part = message.content[0]!;
+  const frame = (kind: string, sequence: number, values: Record<string, unknown>) =>
+    "event: " + kind + "\ndata: " + JSON.stringify({ type: kind, ...values, sequence_number: sequence }) + "\n\n";
+  const initial = { ...response, status: "in_progress", completed_at: null, output: [] };
+  const text = [
+    frame("response.created", 0, { response: initial }),
+    frame("response.in_progress", 1, { response: initial }),
+    frame("response.output_item.added", 2, {
+      output_index: 0, item: { ...message, status: "in_progress", content: [] },
+    }),
+    frame("response.content_part.added", 3, {
+      item_id: message.id, output_index: 0, content_index: 0, part: { ...part, text: "" },
+    }),
+    frame("response.output_text.delta", 4, {
+      item_id: message.id, output_index: 0, content_index: 0, delta: part.text, logprobs: [],
+    }),
+    frame("response.output_text.done", 5, {
+      item_id: message.id, output_index: 0, content_index: 0, text: part.text, logprobs: [],
+    }),
+    frame("response.content_part.done", 6, {
+      item_id: message.id, output_index: 0, content_index: 0, part,
+    }),
+    frame("response.output_item.done", 7, { output_index: 0, item: message }),
+    frame("response.completed", 8, { response }),
+  ].join("");
   return new Response(text, {
     status: 200,
     headers: { ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
@@ -103,6 +140,24 @@ async function trackRoute(request: Request, context: TrackContext): Promise<Resp
     if (result.stream) return streamCompletion(result, headers);
     return json(result.body, 200, headers);
   }
+  if (pathname === "/v1/responses") {
+    if (method !== "POST") throw new AgentError(405, "method_not_allowed");
+    if (searchParams.size) throw new AgentError(400, "invalid_query");
+    if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+      throw new AgentError(415, "expected_json");
+    }
+    const raw = await request.text();
+    const result = await completeAgentResponse(raw, request.headers.get("idempotency-key") ?? undefined, {
+      journal: context.journal(), activeKeys: context.activeKeys, signal: request.signal,
+    });
+    const headers: Record<string, string> = {
+      "X-Gemination-Interaction-Id": result.interactionId,
+      "X-Response-Id": result.response.id,
+    };
+    if (result.idempotency) headers["X-Gemination-Idempotency"] = result.idempotency;
+    if (result.stream) return streamResponse(result, headers);
+    return json(result.response, 200, headers);
+  }
   throw new AgentError(404, "route_not_found");
 }
 
@@ -127,7 +182,7 @@ export function serveAgentApi(port = 8084) {
       if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return json({ error: "unauthorized" }, 401);
       const pathname = new URL(request.url).pathname;
       const track = pathname === "/v1/capabilities" || pathname === "/v1/models" ||
-        pathname.startsWith("/v1/models/") || pathname === "/v1/chat/completions";
+        pathname.startsWith("/v1/models/") || pathname === "/v1/chat/completions" || pathname === "/v1/responses";
       if (!track) {
         try { return json(await legacyRoute(request)); }
         catch (error) {

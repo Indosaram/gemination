@@ -22,6 +22,7 @@ const builtinTool = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("code_execution") }),
 ]);
 export const agentToolsSchema = z.array(z.union([builtinTool, mcpServerTool])).max(64);
+export type AgentTool = z.infer<typeof agentToolsSchema>[number];
 export function validAgentId(value: unknown): value is string { return id.safeParse(value).success; }
 const page = z.strictObject({
   page_size: z.number().int().min(1).max(100).optional(),

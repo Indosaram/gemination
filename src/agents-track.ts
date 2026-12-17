@@ -1,10 +1,8 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import * as z from "zod/v4";
 import { AgentRequestJournal, type AgentJournalRecord } from "./agents-journal.ts";
-import { expandTilde } from "./config.ts";
-import { AgentError, agentFailure, agentToolsSchema, callAgent, validAgentId } from "./gemini-agents.ts";
+import { configuredTools } from "./agents-tools.ts";
+import { AgentError, agentFailure, callAgent, validAgentId, type AgentTool } from "./gemini-agents.ts";
 
 export const AGENT_MODEL = "gemini-agent";
 export const DEFAULT_AGENT = "antigravity-preview-09-2026";
@@ -48,7 +46,6 @@ const mcpServerConfigSchema = z.strictObject({
   allowed_tools: z.array(z.string()).optional(),
 });
 
-type AgentTool = z.infer<typeof agentToolsSchema>[number];
 type AgentPayload = Record<string, unknown>;
 
 export interface ParsedAgentChat {
@@ -115,50 +112,6 @@ function resolveAgent(model: string, env: AgentTrackEnv): string {
     return id;
   }
   throw new AgentError(400, "unknown_model");
-}
-
-function readJsonFile(path: string, code: string): unknown {
-  try {
-    return JSON.parse(readFileSync(resolve(expandTilde(path)), "utf8")) as unknown;
-  } catch {
-    throw new AgentError(503, code);
-  }
-}
-
-function configuredTools(env: AgentTrackEnv): AgentTool[] {
-  const raw: unknown[] = [];
-  const toolsFile = env.GEMINATION_AGENT_TOOLS_FILE?.trim();
-  if (toolsFile) {
-    const parsed = readJsonFile(toolsFile, "invalid_agent_configuration");
-    if (Array.isArray(parsed)) raw.push(...parsed);
-    else {
-      const wrapped = z.object({ tools: z.array(z.unknown()) }).safeParse(parsed);
-      if (!wrapped.success) throw new AgentError(503, "invalid_agent_configuration");
-      raw.push(...wrapped.data.tools);
-    }
-  }
-  const bothubUrl = env.GEMINATION_BOTHUB_MCP_URL?.trim();
-  if (bothubUrl) {
-    const keyFile = env.GEMINATION_BOTHUB_PEER_KEY_FILE?.trim();
-    if (!keyFile) throw new AgentError(503, "invalid_agent_configuration");
-    let key: string;
-    try { key = readFileSync(resolve(expandTilde(keyFile)), "utf8").trim(); }
-    catch { throw new AgentError(503, "invalid_agent_configuration"); }
-    if (!key || /\s/.test(key)) throw new AgentError(503, "invalid_agent_configuration");
-    raw.push({
-      type: "mcp_server", name: "bothub", url: bothubUrl,
-      headers: { Authorization: "Bearer " + key },
-    });
-  }
-  const parsed = agentToolsSchema.safeParse(raw);
-  if (!parsed.success) throw new AgentError(503, "invalid_agent_configuration");
-  const names = new Set<string>();
-  for (const tool of parsed.data) {
-    if (tool.type !== "mcp_server") continue;
-    if (names.has(tool.name)) throw new AgentError(503, "invalid_agent_configuration");
-    names.add(tool.name);
-  }
-  return parsed.data;
 }
 
 export function parseAgentChatRequest(raw: unknown, env: AgentTrackEnv = process.env): ParsedAgentChat {
@@ -380,6 +333,189 @@ export async function completeAgentChat(
   }
 }
 
+const RESPONSE_FIELDS = new Set([
+  "model", "input", "instructions", "stream", "background", "metadata", "store",
+  "previous_response_id", "conversation", "tools", "tool_choice", "parallel_tool_calls",
+  "text", "include", "truncation", "max_output_tokens", "temperature", "top_p", "user",
+]);
+
+interface ResponseMessage {
+  readonly role: "system" | "developer" | "user" | "assistant";
+  readonly content: string;
+}
+
+interface ParsedAgentResponse {
+  readonly model: string;
+  readonly messages: ResponseMessage[];
+  readonly instructions?: string;
+  readonly stream: boolean;
+  readonly metadata: Record<string, string>;
+}
+
+export interface AgentResponseResult {
+  readonly response: {
+    readonly id: string;
+    readonly object: "response";
+    readonly created_at: number;
+    readonly status: "completed";
+    readonly model: string;
+    readonly output_text: string;
+    readonly output: ReadonlyArray<{
+      readonly id: string;
+      readonly type: "message";
+      readonly status: "completed";
+      readonly role: "assistant";
+      readonly content: ReadonlyArray<{
+        readonly type: "output_text";
+        readonly text: string;
+        readonly annotations: ReadonlyArray<unknown>;
+        readonly logprobs: ReadonlyArray<unknown>;
+      }>;
+    }>;
+    readonly [key: string]: unknown;
+  };
+  readonly interactionId: string;
+  readonly idempotency?: "recorded" | "replayed";
+  readonly stream: boolean;
+}
+
+const responseTextPart = z.object({
+  type: z.enum(["input_text", "output_text"]),
+  text: z.string().max(1_048_576),
+}).passthrough();
+
+function responseMessage(raw: unknown): ResponseMessage {
+  if (typeof raw === "string") return { role: "user", content: raw };
+  const parsed = z.object({
+    role: z.enum(["system", "developer", "user", "assistant"]),
+    content: z.union([z.string().max(1_048_576), z.array(z.unknown()).min(1).max(128)]),
+    type: z.literal("message").optional(),
+  }).passthrough().safeParse(raw);
+  if (!parsed.success) throw new AgentError(400, "responses_text_only");
+  let content: string;
+  if (typeof parsed.data.content === "string") {
+    content = parsed.data.content;
+  } else {
+    const parts: string[] = [];
+    for (const part of parsed.data.content) {
+      const schema = responseTextPart.safeParse(part);
+      if (!schema.success || (schema.data.type === "output_text" && parsed.data.role !== "assistant")) {
+        throw new AgentError(400, "responses_text_only");
+      }
+      parts.push(schema.data.text);
+    }
+    content = parts.join("\n");
+  }
+  return { role: parsed.data.role, content };
+}
+
+function parseAgentResponseRequest(raw: unknown): ParsedAgentResponse {
+  const record = z.record(z.string(), z.unknown()).safeParse(raw);
+  if (!record.success) throw new AgentError(400, "invalid_response_request");
+  const data = record.data;
+  if (Object.keys(data).some((key) => !RESPONSE_FIELDS.has(key))) {
+    throw new AgentError(400, "unsupported_responses_fields");
+  }
+  if (data.previous_response_id !== undefined || data.conversation !== undefined) {
+    throw new AgentError(400, "responses_history_unsupported");
+  }
+  if (data.background === true) throw new AgentError(400, "responses_background_unsupported");
+  if (data.tools !== undefined && !(Array.isArray(data.tools) && data.tools.length === 0)) {
+    throw new AgentError(400, "tools_unsupported");
+  }
+  if (data.tool_choice !== undefined && data.tool_choice !== "none" && data.tool_choice !== "auto") {
+    throw new AgentError(400, "tools_unsupported");
+  }
+  if (data.stream !== undefined && typeof data.stream !== "boolean") {
+    throw new AgentError(400, "invalid_response_request");
+  }
+  if (data.instructions !== undefined && typeof data.instructions !== "string") {
+    throw new AgentError(400, "invalid_response_request");
+  }
+  if (data.model === undefined || typeof data.model !== "string" || !data.model.trim()) {
+    throw new AgentError(400, "invalid_response_request");
+  }
+  const metadataParsed = z.record(z.string().max(64), z.string().max(512)).safeParse(data.metadata ?? {});
+  if (!metadataParsed.success) throw new AgentError(400, "invalid_response_metadata");
+  const instructions = typeof data.instructions === "string" ? data.instructions : undefined;
+  const messages: ResponseMessage[] = [];
+  if (instructions !== undefined) messages.push({ role: "system", content: instructions });
+  if (typeof data.input === "string") {
+    messages.push({ role: "user", content: data.input });
+  } else if (Array.isArray(data.input) && data.input.length >= 1 && data.input.length <= 128) {
+    for (const item of data.input) messages.push(responseMessage(item));
+  } else {
+    throw new AgentError(400, "invalid_messages");
+  }
+  if (!messages.length || messages.length > 128) throw new AgentError(400, "invalid_messages");
+  const last = messages[messages.length - 1]!;
+  if (last.role !== "user") throw new AgentError(400, "last_user_message_required");
+  if (!last.content.trim()) throw new AgentError(400, "invalid_message_content");
+  return {
+    model: data.model,
+    messages,
+    ...(instructions !== undefined ? { instructions } : {}),
+    stream: data.stream === true,
+    metadata: metadataParsed.data,
+  };
+}
+
+export async function completeAgentResponse(
+  rawBody: string,
+  idempotencyKey: string | undefined,
+  options: AgentChatOptions = {},
+): Promise<AgentResponseResult> {
+  let raw: unknown;
+  try { raw = JSON.parse(rawBody); }
+  catch { throw new AgentError(400, "invalid_json"); }
+  const parsed = parseAgentResponseRequest(raw);
+  const chatBody = JSON.stringify({
+    model: parsed.model,
+    messages: parsed.messages,
+    stream: false,
+  });
+  const result = await completeAgentChat(chatBody, idempotencyKey, options);
+  const created = result.body.created;
+  const text = result.body.choices[0].message.content;
+  const id = "resp_" + result.interactionId;
+  return {
+    response: {
+      id,
+      object: "response",
+      created_at: created,
+      status: "completed",
+      model: parsed.model,
+      background: false,
+      error: null,
+      incomplete_details: null,
+      instructions: parsed.instructions ?? null,
+      output: [{
+        id: "msg_" + result.interactionId,
+        type: "message",
+        status: "completed",
+        role: "assistant",
+        content: [{ type: "output_text", text, annotations: [], logprobs: [] }],
+      }],
+      output_text: text,
+      usage: null,
+      store: true,
+      metadata: parsed.metadata,
+      previous_response_id: null,
+      tools: [],
+      tool_choice: "none",
+      parallel_tool_calls: false,
+      text: { format: { type: "text" } },
+      truncation: "disabled",
+      max_output_tokens: null,
+      temperature: null,
+      top_p: null,
+    },
+    interactionId: result.interactionId,
+    ...(result.idempotency ? { idempotency: result.idempotency } : {}),
+    stream: parsed.stream,
+  };
+}
+
 export function agentCapabilities() {
   return {
     object: "gemination.capabilities",
@@ -389,6 +525,7 @@ export function agentCapabilities() {
     track: "agent",
     protocols: {
       chat_completions: { supported: true, path: "/v1/chat/completions" },
+      responses: { supported: true, path: "/v1/responses" },
     },
     idempotency: {
       supported: true,
@@ -419,8 +556,17 @@ export function agentTrackErrorPayload(error: unknown): AgentTrackErrorPayload {
   const messages: Record<string, string> = {
     agent_billing_disabled: "Set GEMINATION_AGENTS_ALLOW_PAID=1 to allow billable Gemini agent runs.",
     GEMINI_API_KEY_required: "Set GEMINI_API_KEY for the Gemini Developers API.",
-    invalid_agent_configuration: "Check GEMINATION_AGENT_ID, GEMINATION_AGENT_TOOLS_FILE and Bot Hub MCP settings.",
+    invalid_agent_configuration: "Check GEMINATION_AGENT_ID, GEMINATION_AGENT_TOOLS_FILE, GEMINATION_AGENTS_LOCAL_MCP and Bot Hub MCP settings.",
     invalid_chat_request: "Send model, messages and supported Chat Completions fields.",
+    invalid_response_request: "Send model, input and supported Responses API fields.",
+    unsupported_responses_fields: "Use only the supported text Responses fields.",
+    responses_history_unsupported: "Send the full text transcript in input; previous_response_id and conversation are not supported.",
+    responses_text_only: "Use text input_text/output_text content; tools and other item types are configured on the server.",
+    responses_background_unsupported: "Set background to false and wait for the completed response.",
+    invalid_response_metadata: "metadata must map strings to strings of bounded length.",
+    invalid_messages: "Send a text input or a non-empty messages array.",
+    invalid_message_content: "Message content must contain text.",
+    last_user_message_required: "The final input message must have the user role.",
     tools_unsupported: "Configure agent tools on the server; per-request tools are not supported.",
     invalid_idempotency_key: "Idempotency-Key must be 1 to 128 characters from A-Z, a-z, 0-9 and ._:-.",
     idempotency_key_conflict: "This key belongs to a different request body. Use a new key.",

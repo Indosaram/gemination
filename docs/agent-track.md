@@ -26,6 +26,7 @@ The track endpoints require the separate local `GEMINATION_AGENTS_API_KEY` as
 | `GET /v1/capabilities` | `gemination.capabilities` with `backend: "agent"` and idempotency metadata |
 | `GET /v1/models` | Lists `gemini-agent` |
 | `POST /v1/chat/completions` | Waits for a background interaction, returns Chat Completions JSON or buffered SSE |
+| `POST /v1/responses` | OpenAI Responses API: text `input`/`instructions`, returns a completed response or buffered Responses SSE events |
 
 ```sh
 curl http://127.0.0.1:8084/v1/chat/completions \
@@ -41,6 +42,11 @@ different body returns `409 idempotency_key_conflict`; an unconfirmed initial
 dispatch never resends and returns `409 idempotency_outcome_unknown` on retry.
 The state journal stores only request fingerprints, interaction IDs and completed
 responses under `GEMINATION_AGENTS_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/gemination/agents`.
+`POST /v1/responses` accepts text `input` (a string or message array with
+`input_text`/`output_text` parts) and optional `instructions`/`stream`; it
+maps to the same interaction and journal. `previous_response_id` and
+`conversation` are rejected with `responses_history_unsupported`; send the
+full transcript in `input`.
 
 ## Tools and Bot Hub
 
@@ -64,3 +70,55 @@ not included in responses or error diagnostics.
 Use `bothub.py peers connect ... gemini-agent` and `bothub.py peers link` in both
 directions for shared rooms and delegations. The Bot Hub provider route
 `gemini-agent` (default port `8084`) calls the same track using its local key.
+
+## Local MCP tools for the remote agent
+
+The managed agent runs on Google's side, so it needs a reachable HTTPS MCP
+endpoint to manipulate this computer. Reuse the existing Gemination MCP server
+and its tunnel (`gemination serve`, or `up`):
+
+```sh
+export GEMINATION_AGENTS_LOCAL_MCP=1
+# optional override; defaults to <config publicUrl>/mcp
+export GEMINATION_AGENTS_LOCAL_MCP_URL=https://your-public-host/mcp
+bun run src/cli.ts agents serve --port 8084 --local-mcp
+# or: GEMINATION_AGENTS_LOCAL_MCP=1 bun run src/cli.ts agents mcp-stdio
+# or: GEMINATION_AGENTS_LOCAL_MCP=1 bun run src/cli.ts agents run <agent-id> "read README.md"
+```
+
+Gemination adds an `mcp_server` tool named `gemination_local` to every run.
+For each run it issues a short-lived OAuth access token (`gma_…`) with the
+resource set to the configured `/mcp` URL and puts it in the tool's
+`Authorization: Bearer` header; only the token hash is stored in
+`state.json`. The existing local MCP server then enforces the configured
+workspace roots, read-only/write/shell flags, Secret Shield, path jail, audit
+log, and the normal `gemination revoke` path. The token expires after one hour
+and Studio can also revoke it with all OAuth tokens.
+
+`GEMINATION_AGENTS_LOCAL_MCP=0` disables the local tool even when
+`GEMINATION_AGENTS_LOCAL_MCP_URL` is set. If the flag is enabled without a
+public URL or an initialized `state.json`, the request fails with
+`503 invalid_agent_configuration`. The local tool is configured on the
+server side; the OpenAI track still rejects per-request `tools` (use
+`GEMINATION_AGENT_TOOLS_FILE` or Bot Hub settings for other remote tools).
+`--local-mcp` is accepted by `agents serve`, `agents run`, and
+`agents mcp-stdio`.
+
+## 2CLI
+
+The `gemi` frontend reaches the Agent API over loopback (default
+`http://127.0.0.1:8084/v1`). Use `--agent` or a `gemini-agent*` model:
+
+```sh
+export GEMINATION_AGENTS_API_KEY="same-key-as-agents-serve"
+gemi status --agent --json
+gemi ask --agent --json "Summarize this workspace"
+gemi ask -m gemini-agent:my-agent --json "Continue"
+gemi repl --agent
+```
+
+Agent mode reads `GEMINATION_AGENTS_API_KEY` (or `--api-key`, `--key-file`,
+or `<configDir>/agents.key`) and `GEMINATION_AGENTS_BASE_URL`; it uses
+`POST /v1/chat/completions` and omits the provider-only `/v1/pool` query and
+account/session headers. `--track web|agent` selects the track explicitly.
+`gemi` is installed by `gemination install-cli` and shares the `gemination` CLI entry point.

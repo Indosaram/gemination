@@ -52,6 +52,7 @@ import { OAuthServer } from "./oauth.ts";
 import { createKeepAwakeController } from "./power.ts";
 import { ProcessManager } from "./process-manager.ts";
 import { runProviderCommand } from "./provider.ts";
+import { is2CliCommand, run2CliCommand } from "./cli-2cli.ts";
 import { attachRuntimeHotkeys } from "./runtime-keys.ts";
 import { getPlatformUiMeta, getTunnelInstallHint, tryCopyToClipboard } from "./platform.ts";
 import { AuditLogger } from "./security.ts";
@@ -354,6 +355,10 @@ Commands:
   connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | claude | codex | opencode | agy | omp | claude-desktop | cursor | status | snippet | remove)
   provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp | connect | launch | mcp-stdio | relay)
   agents        Google managed agents + OpenAI-compatible Gemini Agent track (list | templates | get | create | run | status | cancel | serve | mcp-stdio)
+  ask           One-shot prompt to local Gemination gateway (web or --agent track; stdin, -f, --json, -o)
+  repl          Interactive Gemination chat REPL (/model, /account, /session, /status, /new)
+  status        Inspect local gateway capabilities, models, and account pool status
+  install-cli   Install or uninstall standalone 'gemi' / 'gemination' CLI shims in ~/.local/bin
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | add-readonly-root | remove-readonly-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -1843,6 +1848,11 @@ function runConnectCommand(parsed: ParsedArgs): void {
 async function main(argv: string[]): Promise<void> {
   if (argv[0] === "agents") {
     return (await import("./agents-cli.ts")).runAgents(argv.slice(1));
+  }
+  if (is2CliCommand(argv[0])) {
+    const code = await run2CliCommand(argv[0], argv.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
   }
   const parsed = parseCliArgs(argv);
   if (parsed.help || parsed.command === "help") {
