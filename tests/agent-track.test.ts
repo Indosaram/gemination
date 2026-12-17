@@ -69,7 +69,11 @@ describe("Gemini Agent track", () => {
       idempotency: { supported: true, header: "Idempotency-Key", replay_completed: true },
     });
     expect((await (await request("/v1/models")).json()).data[0].id).toBe("gemini-agent");
+    expect((await request("/v1/models/gemini-agent")).status).toBe(200);
+    expect((await request("/v1/models/gemini-agent:agent-1")).status).toBe(200);
+    expect((await request("/v1/models/gemini-agent:")).status).toBe(404);
     expect((await request("/v1/models/other")).status).toBe(404);
+    expect((await request("/v1/models/%E0%A4%A")).status).toBe(400);
   });
 
   test("runs, polls, returns a chat completion and replays by idempotency key", async () => {
@@ -182,6 +186,41 @@ describe("Gemini Agent track", () => {
     expect(upstream).toHaveBeenCalledTimes(1);
   });
 
+  test("resumes a timed-out interaction without resending and rejects concurrent duplicate keys", async () => {
+    let done = false;
+    upstream.mockImplementation((() => Promise.resolve(Response.json(done
+      ? { id: "i_01", status: "completed", environment_id: "env_1", steps: [
+          { type: "model_output", content: [{ type: "text", text: "resumed" }] }] }
+      : { id: "i_01", status: "in_progress" }))) as unknown as typeof fetch);
+    process.env.GEMINATION_AGENT_WAIT_MS = "5";
+    const timedOut = await request("/v1/chat/completions", chat, { "Idempotency-Key": "resume" });
+    expect(timedOut.status).toBe(504);
+    const postsBefore = upstream.mock.calls.filter(([, init]) => init?.method === "POST").length;
+    expect(postsBefore).toBe(1);
+
+    done = true;
+    const resumed = await request("/v1/chat/completions", chat, { "Idempotency-Key": "resume" });
+    expect(resumed.status).toBe(200);
+    expect(resumed.headers.get("X-Gemination-Idempotency")).toBe("replayed");
+    expect((await resumed.json()).choices[0].message.content).toBe("resumed");
+    expect(upstream.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<Response>();
+    upstream.mockImplementationOnce((() => { entered.resolve(); return gate.promise; }) as unknown as typeof fetch);
+    const first = request("/v1/chat/completions", { ...chat, stream: true }, { "Idempotency-Key": "parallel" });
+    await entered.promise;
+    const duplicate = await request("/v1/chat/completions", { ...chat, stream: true }, { "Idempotency-Key": "parallel" });
+    expect(duplicate.status).toBe(409);
+    expect((await duplicate.json()).error.code).toBe("idempotency_in_progress");
+    gate.resolve(Response.json({ id: "i_02", status: "in_progress" }));
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_02", status: "completed", environment_id: "env_2", steps: [
+      { type: "model_output", content: [{ type: "text", text: "after-gate" }] }] }));
+    const firstResponse = await first;
+    expect(firstResponse.status).toBe(200);
+    expect(await firstResponse.text()).toContain("after-gate");
+  });
+
   test("keeps completed replays across a server restart", async () => {
     upstream.mockResolvedValueOnce(Response.json({ id: "i_01", status: "in_progress" }))
       .mockResolvedValueOnce(completed());
@@ -199,10 +238,21 @@ describe("Gemini Agent track", () => {
     expect((await request("/v1/chat/completions", { ...chat, tools: [{ type: "function" }] })).status).toBe(400);
     expect((await request("/v1/chat/completions", { ...chat, messages: [] })).status).toBe(400);
     expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "bad key" })).status).toBe(400);
+    process.env.GEMINATION_AGENT_TOOLS_FILE = join(directory, "missing-tools.json");
+    expect((await request("/v1/chat/completions", chat, { "Idempotency-Key": "bad-tools" })).status).toBe(503);
+    delete process.env.GEMINATION_AGENT_TOOLS_FILE;
+    upstream.mockResolvedValueOnce(Response.json({ id: "i_03", status: "in_progress" }))
+      .mockResolvedValueOnce(Response.json({ id: "i_03", status: "requires_action", environment_id: "env_3" }));
+    const action = await request("/v1/chat/completions", chat, { "Idempotency-Key": "action" });
+    expect(action.status).toBe(409);
+    expect((await action.json()).error).toMatchObject({
+      code: "agent_requires_action", interaction_id: "i_03", environment_id: "env_3", dispatch_started: true,
+    });
+    const callsAfterAction = upstream.mock.calls.length;
     delete process.env.GEMINATION_AGENTS_ALLOW_PAID;
     const disabled = await request("/v1/chat/completions", chat);
     expect(disabled.status).toBe(403);
     expect((await disabled.json()).error.code).toBe("agent_billing_disabled");
-    expect(upstream).not.toHaveBeenCalled();
+    expect(upstream.mock.calls.length).toBe(callsAfterAction);
   });
 });

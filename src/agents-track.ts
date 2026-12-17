@@ -199,10 +199,9 @@ export function parseAgentChatRequest(raw: unknown, env: AgentTrackEnv = process
     : CHAT_INTRO + JSON.stringify(conversation);
   if (!input.trim()) throw new AgentError(400, "invalid_message_content");
   const limit = positiveInteger(env, "GEMINATION_MAX_PROMPT_BYTES", 65_536, 1_048_576);
-  if (Buffer.byteLength(input, "utf8") > limit ||
-      (systemInstruction !== undefined && Buffer.byteLength(systemInstruction, "utf8") > limit)) {
-    throw new AgentError(400, "context_length_exceeded");
-  }
+  const totalBytes = Buffer.byteLength(input, "utf8") +
+    (systemInstruction === undefined ? 0 : Buffer.byteLength(systemInstruction, "utf8"));
+  if (totalBytes > limit) throw new AgentError(400, "context_length_exceeded");
   const agent = resolveAgent(parsed.data.model, env);
   const tools = configuredTools(env);
   return { model: parsed.data.model, agent, input, ...(systemInstruction ? { systemInstruction } : {}),
