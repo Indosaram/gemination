@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Script } from "node:vm";
+import { createContext, Script } from "node:vm";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 import { readAsideProgram } from "../src/aside-program.ts";
+import { runDriver as runPageDriver } from "../src/page-driver.ts";
 import { longPrompt, scriptRefusals } from "./helpers/snapshot-chat.ts";
 import { seeded } from "./helpers/seeded.ts";
 
@@ -1991,7 +1992,7 @@ function pickerPage({
   onPickerOpen, onPickerEscape, onCheckedModeRead, visiblePage,
   onModeRead, beforeMenuInput,
   onLevelRead, onLevelChecked, onComposerReady,
-  allowResend = true, elapsedBeforePage = 0,
+  allowResend = true, elapsedBeforePage = 0, menuReadyAt = 0, periodicAt,
   replacementHrefOnFill, replacementAccountOnFill, slowPreparation,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
@@ -2017,6 +2018,8 @@ function pickerPage({
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
   elapsedBeforePage?: number;
+  menuReadyAt?: number;
+  periodicAt?: number;
   replacementHrefOnFill?: string;
   replacementAccountOnFill?: string;
   slowPreparation?: "fill" | "account visibility" | "account label";
@@ -2153,6 +2156,8 @@ function pickerPage({
   }
 
   let now = elapsedBeforePage;
+  const menuAttempts: number[] = [];
+  const panelKeys: string[] = [];
   let checked = checkedMode.id;
   let open = false;
   let submenuOpen = false;
@@ -2360,8 +2365,12 @@ function pickerPage({
           if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
         }
       };
+      const panel = new PickerNode("compact-periodic-picker", {});
+      let panelVisible = false;
       const buttonClick = () => {
         trace.menuClicks++;
+        if (trace.menuClicks === periodicAt) panelVisible = true;
+        if (panelVisible) return;
         if (open) return closeMenu();
         open = true;
         if (restoring() && ++restoreOpens === 2) changePicker("mode reopen");
@@ -2376,10 +2385,11 @@ function pickerPage({
       // elements, so a node read in one call is the node another call finds.
       let rendering: { readonly document: object; readonly key: string; readonly nodes: PickerNode[] } | undefined;
       const rendered = (): PickerNode[] => {
-        const key = JSON.stringify([checked, open, submenuOpen, picker, labelAfterFill, thinking.selected, levels]);
+        const key = JSON.stringify([checked, open, submenuOpen, picker, labelAfterFill, thinking.selected, levels, panelVisible]);
         const document = documentOf();
         if (rendering?.document === document && rendering.key === key) return rendering.nodes;
         const nodes = pickerTree({ shown: checked, menu: open, submenu: submenuOpen, button: picker });
+        if (panelVisible) nodes.push(panel);
         for (const [index, node] of nodes.entries()) {
           node.left = index * 24;
           node.documentOf = () => document;
@@ -2426,6 +2436,17 @@ function pickerPage({
       };
       const locator = (selector: string) => {
         const found = () => rendered().filter(node => node.matches(selector));
+        if (panelVisible && panel.matches(selector)) {
+          return {
+            press: (key: string) => {
+              panelKeys.push(key);
+              if (key === "Escape") panelVisible = false;
+            },
+            waitFor: ({ state }: { state: string }) => {
+              if (state !== "hidden" || found().length) timedOut("waitFor");
+            },
+          };
+        }
         const target = locatorTarget(selector);
         const evaluateFound = <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
           if (argument && typeof argument === "object" && "input" in argument) {
@@ -2441,7 +2462,12 @@ function pickerPage({
         if (target === "button") {
           return {
             evaluate: evaluateFound,
-            click: () => {
+            click: ({ timeout }: { timeout: number }) => {
+              menuAttempts.push(now);
+              if (now < menuReadyAt) {
+                now = Math.min(menuReadyAt, now + timeout);
+                if (now < menuReadyAt) timedOut("click");
+              }
               beforeMenuInput?.(id, "button");
               (found()[0] ?? timedOut("click")).click();
             },
@@ -2618,7 +2644,7 @@ function pickerPage({
     },
   };
   const state: PageState = browser;
-  return { state, openTab: browser.openTab, trace, thinking, changeSelection, clickedIn,
+  return { state, openTab: browser.openTab, trace, thinking, changeSelection, clickedIn, menuAttempts, panelKeys,
     elapsed: () => now, advance: (ms: number) => { now += ms; },
     startFirst: (answer: string) => { lateFirstReply = answer; },
     setPickerOpen(value: boolean, levelsVisible = false) { open = value; submenuOpen = value && levelsVisible; },
@@ -4754,6 +4780,49 @@ test.each(["fill", "account visibility", "account label"] as const)("restores th
     closed: ["tab-1 " + primary.id], sends: [], level: "Low",
   });
   expect(page.elapsed()).toBeLessThan(115_000);
+});
+
+test("mode picker recovery dismisses the periodic table on reopening and sends exactly once", async () => {
+  const page = pickerPage({ webModel: quick, periodicAt: 2 });
+  await runPage(page.state);
+  expect(page.panelKeys).toEqual(["Escape"]);
+  expect(page.trace.fills).toEqual([quick.id]);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test("mode picker recovery waits through a 12 s delay and sends exactly once", async () => {
+  const page = pickerPage({ webModel: quick, menuReadyAt: 12_000 });
+  await runPage(page.state);
+  expect(page.menuAttempts.filter(at => at < 12_000)).toEqual([0, 7_500]);
+  expect(page.trace.fills).toEqual([quick.id]);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test("mode picker recovery reports PickerTimeout after two attempts without sending", async () => {
+  const page = pickerPage({ webModel: quick, menuReadyAt: Infinity });
+  // The driver supplies an absolute deadline. Only the page clock advances on a blocked click.
+  const epoch = Date.now();
+  page.state.Date = { now: () => epoch + page.elapsed() };
+  const context = createContext(page.state);
+  const result = runPageDriver({
+    prompt: "fixture", webModel: quick, allowResend: false, minSendIntervalMs: 0,
+    cooldownPath: join(tmpdir(), crypto.randomUUID()),
+  }, new AbortController().signal, {
+    email, async connect() {}, async close() {},
+    async repl(code) {
+      const start = page.trace.frames.length;
+      await new Script("(async () => {\n" + code + "\n})()").runInContext(context);
+      return page.trace.frames.slice(start);
+    },
+  });
+  await expect(result).rejects.toMatchObject({
+    message: "browser_timeout", exitCode: 124,
+    detail: { step: "open_picker", name: "PickerTimeout" },
+  });
+  expect(page.menuAttempts).toEqual([0, 7_500]);
+  expect(page.elapsed()).toBe(15_000);
+  expect(page.trace.fills).toEqual([]);
+  expect(page.trace.sends).toEqual([]);
 });
 
 test.each([
