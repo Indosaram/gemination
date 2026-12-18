@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { defaultConfig } from "../src/config.ts";
+import { AuditLogger } from "../src/security.ts";
+import { OAuthServer } from "../src/oauth.ts";
+import { ProcessManager } from "../src/process-manager.ts";
+import { startGeminationHttpServer } from "../src/http-server.ts";
+import { TunnelController } from "../src/tunnel-controller.ts";
 import {
   extractTailscaleEnableUrl,
   extractTailscaleFunnelUrl,
@@ -181,6 +186,92 @@ if (cmd === "funnel") {
     expect(handle.publicUrl).toBe("https://activate-mac.tail999.ts.net");
     await handle.stop();
   });
+
+  // Exercise foreground EOF through the real controller and HTTP server. The
+  // fixture process records the port, target and socket for every invocation.
+  test.each(["offline", "switch", "stop", "pending"] as const)(
+    "foreground Funnel lifetime after daemon loss (%s)", async scenario => {
+      const configDir = mkdtempSync(join(tmpdir(), "gemination-reconnect-"));
+      tempDirs.push(configDir);
+      const file = join(configDir, "calls");
+      const binary = makeTempScript("funnel-reconnect",
+        `const file = ${JSON.stringify(file)}, scenario = ${JSON.stringify(scenario)};\n` + String.raw`
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const [socket, command, ...args] = process.argv.slice(2);
+if (socket !== '--socket=/tmp/isolated funnel.sock') process.exit(3);
+const previous = existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : [];
+appendFileSync(file, [command, ...args].join(' ') + '\n');
+if (command === 'status') {
+  const retry = previous.filter(s => s === 'status --json').length;
+  const other = retry === 1 && scenario === 'switch';
+  const down = retry === 1 && scenario === 'offline';
+  console.log(JSON.stringify({BackendState:down?'Stopped':'Running',Self:{DNSName:other?'different.tail999.ts.net.':'test.tail999.ts.net.'}}));
+} else if (command === 'funnel') {
+  const first = !previous.some(s => s.startsWith('funnel '));
+  if (first || scenario !== 'pending') console.log('https://test.tail999.ts.net:8443/');
+  if (first) setTimeout(() => process.exit(scenario === 'switch' ? 1 : 0), 100);
+  else setInterval(() => {}, 1000);
+} else process.exit(4);
+`);
+      const prevBinary = process.env.TAILSCALE_BIN;
+      const prevSocket = process.env.TS_SOCKET;
+      const config = defaultConfig();
+      config.port = 0;
+      config.roots = [configDir];
+      const server = startGeminationHttpServer({
+        config, configDir, oauth: new OAuthServer(configDir, config),
+        processManager: new ProcessManager(), audit: new AuditLogger(configDir),
+      });
+      const offline = Promise.withResolvers<void>();
+      const restored = Promise.withResolvers<void>();
+      const states: string[] = [];
+      const controller = new TunnelController({
+        config, configDir, serverHandle: server,
+        onStateChange(snap) {
+          states.push(snap.state);
+          if (states.length === 3 && snap.state === "starting") offline.resolve();
+          if (states.length === 4 && snap.state === "connected") restored.resolve();
+        },
+      });
+      const log = () => readFileSync(file, "utf8").trim().split("\n");
+      const status = "status --json";
+      const launch = "funnel --https=8443 " + server.localBaseUrl;
+      const url = "https://test.tail999.ts.net:8443";
+      try {
+        process.env.TS_SOCKET = "/tmp/isolated funnel.sock";
+        process.env.TAILSCALE_BIN = binary;
+        const snap = await controller.start({ mode: "tailscale", httpsPort: 8443, skipProbe: true, persist: false });
+        expect(snap.publicUrl).toBe(url);
+        await offline.promise;
+        expect(server.getPublicBaseUrl()).toBe(server.localBaseUrl);
+        expect(controller.getSnapshot().publicUrl).toBeUndefined();
+        if (scenario === "stop") {
+          await controller.stop();
+          await Bun.sleep(1200);
+          expect(log()).toEqual([status, launch]);
+          expect(controller.getSnapshot().state).toBe("idle");
+        } else if (scenario === "pending") {
+          const deadline = Date.now() + 6_000;
+          while (log().length < 4 && Date.now() < deadline) await Bun.sleep(40);
+          expect(log()).toEqual([status, launch, status, launch]);
+          await controller.start({ mode: "none", persist: false });
+          expect(server.getPublicBaseUrl()).toBe(server.localBaseUrl);
+          expect(controller.getSnapshot()).toMatchObject({ mode: "none", state: "connected" });
+        } else {
+          await restored.promise;
+          expect(server.getPublicBaseUrl()).toBe(url);
+          expect(states).toEqual(["starting", "connected", "starting", "connected"]);
+          expect(log()).toEqual([status, launch, status, status, launch]);
+        }
+      } finally {
+        await controller.stop();
+        await server.stop();
+        if (prevBinary === undefined) delete process.env.TAILSCALE_BIN;
+        else process.env.TAILSCALE_BIN = prevBinary;
+        if (prevSocket === undefined) delete process.env.TS_SOCKET;
+        else process.env.TS_SOCKET = prevSocket;
+      }
+    }, 15_000);
 
   test("startTailscaleFunnel fails clearly when Tailscale is stopped", async () => {
     const fakeTailscale = makeTempScript(

@@ -215,10 +215,17 @@ export class TunnelController {
         return snap;
       }
 
-      // Tailscale Funnel
+      // Ignore a stale initial probe if its foreground session was lost.
+      let connectionChanged = false;
       const handle = await startTailscaleFunnel(this.options.serverHandle.localBaseUrl, {
         httpsPort,
         signal: abortController.signal,
+        onConnectionChange: (publicUrl) => {
+          if (isCancelled()) return;
+          connectionChanged = true;
+          this.options.serverHandle.setPublicBaseUrl(publicUrl ?? this.options.serverHandle.localBaseUrl);
+          this.publish({ state: publicUrl ? "connected" : "starting", mode: "tailscale", publicUrl });
+        },
         onNotice: (message) => {
           if (isCancelled()) return;
           console.log("");
@@ -231,7 +238,7 @@ export class TunnelController {
               mode: "tailscale",
               tailscaleEnableUrl: enableUrl,
             });
-            if (params.openEnableUrl) {
+            if (params.openEnableUrl && !connectionChanged) {
               openInBrowser(enableUrl);
             }
           }
@@ -242,7 +249,7 @@ export class TunnelController {
         return this.getSnapshot();
       }
       this.activeHandle = handle;
-      this.options.serverHandle.setPublicBaseUrl(handle.publicUrl);
+      if (!connectionChanged) this.options.serverHandle.setPublicBaseUrl(handle.publicUrl);
       if (params.persist !== false) {
         this.options.config.tunnelMode = "tailscale";
         this.options.config.tailscaleFunnelPort = httpsPort;
@@ -254,6 +261,7 @@ export class TunnelController {
         await this.stopActiveHandleOnly();
         return this.getSnapshot();
       }
+      if (connectionChanged) return this.getSnapshot();
       const snap: TunnelControllerSnapshot = {
         state: "connected",
         mode: "tailscale",

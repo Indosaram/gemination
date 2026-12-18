@@ -116,6 +116,8 @@ Newly generated approval codes accept Korean two-set input, full-width character
 
 Set `TAILSCALE_BIN` to the CLI executable and `TS_SOCKET` to a custom tailscaled socket path. Both status checks and Funnel use that socket.
 
+If `tailscaled` restarts after connection, Gemination automatically reopens its Funnel on the same address and port. Studio shows the tunnel as starting during recovery. Stopping the tunnel or switching modes cancels retries and closes only the connection Gemination started.
+
 If Tailscale is already installed and signed in, you can get a free fixed HTTPS address (`https://<device>.<tailnet>.ts.net`) without a personal domain.
 
 1. Install and sign in to Tailscale on your OS (macOS / Windows / Linux).

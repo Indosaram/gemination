@@ -120,6 +120,8 @@ bun run gui
 
 `TAILSCALE_BIN`으로 CLI 실행 파일을 지정하고 `TS_SOCKET`으로 기본값과 다른 tailscaled 소켓 경로를 지정할 수 있습니다. 상태 조회와 Funnel이 같은 소켓을 사용합니다.
 
+연결 후 `tailscaled`가 재시작되면 Gemination은 같은 주소와 포트에서 Funnel을 자동으로 다시 엽니다. 재연결 중에는 Studio에 시작 중으로 표시됩니다. 터널을 중지하거나 다른 방식으로 전환하면 재시도를 취소하고 Gemination이 연 연결만 닫습니다.
+
 Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무료 고정 HTTPS 주소(`https://<내장비>.<tailnet>.ts.net`)를 받을 수 있습니다.
 
 1. 사용 중인 OS(macOS / Windows / Linux)에 Tailscale을 설치 및 로그인합니다.

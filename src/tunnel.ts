@@ -1,5 +1,6 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { getTunnelInstallHint, killProcessGracefully } from "./platform.ts";
 import { buildSanitizedChildEnv } from "./security.ts";
@@ -422,7 +423,9 @@ export function inspectTailscaleStatus(
 export async function inspectTailscaleStatusAsync(
   httpsPort: TailscaleFunnelPort = 443,
   binaryOverride?: string | null,
+  signal?: AbortSignal,
 ): Promise<TailscaleStatusInfo> {
+  if (signal?.aborted) throw new Error("Tunnel startup aborted");
   const binary = binaryOverride !== undefined ? binaryOverride : findTailscaleBinary();
   if (!binary) {
     return {
@@ -440,13 +443,9 @@ export async function inspectTailscaleStatusAsync(
     stderr: "pipe",
     env: buildSanitizedChildEnv(),
   });
-  const timer = setTimeout(() => {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // Ignore.
-    }
-  }, 5_000);
+  const cancel = () => killProcessGracefully(proc, true);
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(cancel, 5_000);
   try {
     const [stdoutBuf, exitCode] = await Promise.all([
       new Response(proc.stdout).arrayBuffer(),
@@ -459,6 +458,7 @@ export async function inspectTailscaleStatusAsync(
       Buffer.from(stdoutBuf).toString("utf8"),
     );
   } finally {
+    signal?.removeEventListener("abort", cancel);
     clearTimeout(timer);
   }
 }
@@ -482,6 +482,8 @@ export interface TailscaleFunnelOptions {
   binary?: string;
   signal?: AbortSignal;
   onNotice?: (message: string) => void;
+  /** After initial connection, undefined while disconnected or the restored URL. */
+  onConnectionChange?: (publicUrl?: string) => void;
 }
 
 export async function startTailscaleFunnel(
@@ -493,9 +495,6 @@ export async function startTailscaleFunnel(
   }
 
   const httpsPort: TailscaleFunnelPort = options.httpsPort ?? 443;
-  const timeoutMs = options.timeoutMs ?? 30_000;
-  const activationTimeoutMs = options.activationTimeoutMs ?? 120_000;
-
   const binary = options.binary ?? findTailscaleBinary();
   if (!binary) {
     throw new Error(
@@ -503,7 +502,64 @@ export async function startTailscaleFunnel(
     );
   }
 
-  const status = await inspectTailscaleStatusAsync(httpsPort, binary);
+  // A foreground Funnel belongs to the CLI's daemon session. Even a clean
+  // EOF on that session removes the mapping. Never persist a background
+  // route or call "funnel off", which could remove another owner's route.
+  const lifetime = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
+  const open = (expectedUrl?: string) => openForegroundFunnel(localUrl, binary, httpsPort, options, signal, expectedUrl);
+  const first = await open();
+  const serving = (async () => {
+    let current = first;
+    let retryMs = 1_000;
+    for (;;) {
+      const since = performance.now();
+      await current.exited;
+      if (signal.aborted) return;
+      options.onConnectionChange?.(undefined);
+      if (performance.now() - since >= 30_000) retryMs = 1_000;
+      for (;;) {
+        try {
+          await delay(retryMs, undefined, { signal });
+          retryMs = Math.min(retryMs * 2, 30_000);
+          current = await open(first.publicUrl);
+        } catch (error) {
+          if (signal.aborted) return;
+          console.warn(`[Tailscale] Funnel reconnect failed. Retrying in ${retryMs / 1000}s.`, error instanceof Error ? error.message.split("\n")[0] : error);
+          continue;
+        }
+        if (!signal.aborted) options.onConnectionChange?.(current.publicUrl);
+        break;
+      }
+    }
+  })();
+  return {
+    provider: "tailscale",
+    publicUrl: first.publicUrl,
+    stop: () => {
+      lifetime.abort();
+      return serving;
+    },
+  };
+}
+
+interface ForegroundFunnel {
+  publicUrl: string;
+  exited: Promise<number>;
+}
+
+async function openForegroundFunnel(
+  localUrl: string,
+  binary: string,
+  httpsPort: TailscaleFunnelPort,
+  options: TailscaleFunnelOptions,
+  signal: AbortSignal,
+  expectedUrl?: string,
+): Promise<ForegroundFunnel> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const activationTimeoutMs = options.activationTimeoutMs ?? 120_000;
+  const status = await inspectTailscaleStatusAsync(httpsPort, binary, signal);
+  if (signal.aborted) throw new Error("Tunnel startup aborted");
   if (!status.running) {
     throw new Error(
       `Tailscale이 실행/로그인되어 있지 않습니다 (${status.detail}). Tailscale 앱을 켜고 로그인한 뒤 다시 시도하세요.`,
@@ -514,8 +570,8 @@ export async function startTailscaleFunnel(
       "Tailscale MagicDNS 이름을 찾을 수 없습니다. Tailscale Admin -> DNS에서 MagicDNS와 HTTPS Certificates를 활성화하세요.",
     );
   }
-  if (options.signal?.aborted) {
-    throw new Error("Tunnel startup aborted");
+  if (expectedUrl && status.publicUrl !== expectedUrl) {
+    throw new Error("Tailscale address changed. Waiting for the original network.");
   }
 
   const proc = Bun.spawn(tailscaleArgs(binary, "funnel", `--https=${httpsPort}`, localUrl), {
@@ -552,36 +608,25 @@ export async function startTailscaleFunnel(
     }
   };
 
-  return new Promise<TunnelHandle>((resolve, reject) => {
+  return new Promise<ForegroundFunnel>((resolve, reject) => {
     let activeTimeoutMs = timeoutMs;
-    const cleanupAbort = (): void => {
-      options.signal?.removeEventListener("abort", onAbort);
-    };
-
-    const onTimeout = (): void => {
-      if (settled) return;
-      settled = true;
-      cleanupAbort();
-      void stop();
-      reject(
-        new Error(
-          `Tailscale Funnel URL 대기 시간 초과 (${activeTimeoutMs}ms).\nTailscale Admin에서 MagicDNS, HTTPS Certificates, Funnel ACL 허용 여부를 확인하세요.\n최근 로그:\n${logs.slice(-12).join("\n")}`,
-        ),
-      );
-    };
-
-    let timer = setTimeout(() => onTimeout(), activeTimeoutMs);
-
-    const onAbort = (): void => {
+    const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      cleanupAbort();
-      void stop();
-      reject(new Error("Tunnel startup aborted"));
+      signal.removeEventListener("abort", onAbort);
+      // A failed attempt must release its foreground session before retry.
+      void stop().then(() => reject(error), reject);
     };
-
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const onAbort = (): void => {
+      if (settled) void stop();
+      else fail(new Error("Tunnel startup aborted"));
+    };
+    const onTimeout = (): void => {
+      fail(new Error(`Tailscale Funnel URL 대기 시간 초과 (${activeTimeoutMs}ms).\nTailscale Admin에서 MagicDNS, HTTPS Certificates, Funnel ACL 허용 여부를 확인하세요.\n최근 로그:\n${logs.slice(-12).join("\n")}`));
+    };
+    let timer = setTimeout(onTimeout, activeTimeoutMs);
+    signal.addEventListener("abort", onAbort, { once: true });
 
     const handleLine = (line: string): void => {
       const trimmed = line.trim();
@@ -603,20 +648,23 @@ export async function startTailscaleFunnel(
 
       const funnelUrl = extractTailscaleFunnelUrl(line);
       if (funnelUrl && !settled) {
+        if (expectedUrl && funnelUrl !== expectedUrl) {
+          fail(new Error("Unexpected Tailscale Funnel URL"));
+          return;
+        }
         settled = true;
         clearTimeout(timer);
-        cleanupAbort();
-        resolve({ provider: "tailscale", publicUrl: funnelUrl, stop });
+        resolve({ publicUrl: funnelUrl, exited: proc.exited });
       }
     };
 
     void collectProcessStream(proc.stdout, handleLine);
     void collectProcessStream(proc.stderr, handleLine);
     void proc.exited.then((code) => {
+      signal.removeEventListener("abort", onAbort);
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        cleanupAbort();
         reject(
           new Error(
             `tailscale funnel 이 예기치 않게 종료되었습니다 (code ${code}).\nTailscale Admin -> DNS (MagicDNS + HTTPS Certificates) 및 Access Controls(nodeAttrs: funnel) 설정을 확인하세요.\n최근 로그:\n${logs.slice(-12).join("\n")}`,
