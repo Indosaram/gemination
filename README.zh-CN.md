@@ -114,6 +114,8 @@ bun run gui
 
 可用 `TAILSCALE_BIN` 指定 CLI 可执行文件，用 `TS_SOCKET` 指定自定义的 tailscaled 套接字路径。状态查询与 Funnel 会使用同一个套接字。
 
+连接后若 `tailscaled` 重启，Gemination 会在原地址和端口自动重新打开 Funnel。恢复期间 Studio 会显示正在启动。停止隧道或切换模式会取消重试，且只关闭 Gemination 启动的连接。
+
 若已安装并登录 Tailscale，即可在无需自有域名的情况下获得免费的固定 HTTPS 地址（`https://<设备>.<tailnet>.ts.net`）。
 
 1. 在使用的 OS（macOS／Windows／Linux）上安装并登录 Tailscale。

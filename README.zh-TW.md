@@ -114,6 +114,8 @@ bun run gui
 
 可用 `TAILSCALE_BIN` 指定 CLI 執行檔，以 `TS_SOCKET` 指定自訂的 tailscaled 通訊端路徑。狀態查詢與 Funnel 會使用同一個通訊端。
 
+連線後若 `tailscaled` 重新啟動，Gemination 會在原位址和連接埠自動重新開啟 Funnel。復原期間 Studio 會顯示正在啟動。停止通道或切換模式會取消重試，且只關閉 Gemination 啟動的連線。
+
 若已安裝並登入 Tailscale，即可在不需自有網域的情況下取得免費的固定 HTTPS 位址（`https://<裝置>.<tailnet>.ts.net`）。
 
 1. 在使用的 OS（macOS／Windows／Linux）上安裝並登入 Tailscale。
