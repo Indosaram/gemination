@@ -2,17 +2,13 @@
 // is not Markdown: in particular an indented, quoted, or prose fence must not
 // become an executable top-level tool call. Unsupported structures are errors.
 async function snapshotReply(response, deadline) {
-  const blocks = response.locator("message-content > .markdown");
-  const count = await blocks.count();
-  // Never promote a quoted or nested Markdown root to a second, top-level
-  // answer. Interactive forms and embedded frames aren't answer source.
-  snapshotRequire(count > 0 && await response.locator("message-content .markdown").count() === count &&
-    await response.locator("message-content message-content, blockquote message-content, li message-content").count() === 0 &&
-    await blocks.locator("input,textarea,select,iframe,[contenteditable]").count() === 0);
+  const options = () => ({ timeout: remainingTime(deadline) });
+  snapshotRequire(await response.count() === 1);
+  const layout = await response.getAttribute("data-test-id", options());
+  snapshotRequire(layout === null || layout === "model-response");
   const own = String.fromCharCode(1);
   const prefix = (s, first, rest = first) => s.split("\n").map((line, i) => (i ? rest : first) + line).join("\n");
   const words = s => s.replace(/\s+/g, "").trim();
-  const options = () => ({ timeout: remainingTime(deadline) });
   const text = async loc => {
     snapshotRequire(await loc.isVisible());
     const value = await loc.innerText(options());
@@ -127,11 +123,36 @@ async function snapshotReply(response, deadline) {
     snapshotRequire(words(accounted.join("")) === words(visibleText) && await text(parent) === visibleText);
     return rendered.join("");
   }
-  const result = [];
-  for (let i = 0; i < count; i++) {
-    const markdown = (await children(blocks.nth(i), 0)).trim().split("\n")
+  async function renderBlock(block) {
+    return (await children(block, 0)).trim().split("\n")
       .map(line => line.startsWith(own) ? line : line.replace(/^( {0,3})(`{3}|~{3})/, "$1\\$2"))
       .join("\n").replaceAll(own, "");
+  }
+  if (layout === "model-response") {
+    // A section answer is final only when settled, and its content lives in
+    // exactly one direct body child. The action bar is UI, never answer text.
+    snapshotRequire(await response.getAttribute("data-turn-status", options()) === "settled");
+    const body = response.locator(":scope > " + sectionBody);
+    snapshotRequire(await body.count() === 1 && await body.isVisible());
+    snapshotRequire(await response.locator(sectionBody).count() === 1 &&
+      await body.locator('input,textarea,select,iframe,[contenteditable],[data-testid="chat-response-action-bar"]').count() === 0 &&
+      await body.getAttribute("data-testid", options()) !== "chat-response-action-bar");
+    const markdown = await renderBlock(body);
+    snapshotRequire(markdown !== "" && await response.getAttribute("data-turn-status", options()) === "settled" &&
+      await response.locator(":scope > " + sectionBody).count() === 1 &&
+      await response.locator(sectionBody).count() === 1);
+    return markdown;
+  }
+  // Never promote a quoted or nested Markdown root to a second, top-level
+  // answer. Interactive forms and embedded frames aren't answer source.
+  const blocks = response.locator("message-content > .markdown");
+  const count = await blocks.count();
+  snapshotRequire(count > 0 && await response.locator("message-content .markdown").count() === count &&
+    await response.locator("message-content message-content, blockquote message-content, li message-content").count() === 0 &&
+    await blocks.locator("input,textarea,select,iframe,[contenteditable]").count() === 0);
+  const result = [];
+  for (let i = 0; i < count; i++) {
+    const markdown = await renderBlock(blocks.nth(i));
     if (markdown) result.push(markdown);
   }
   snapshotRequire(result.length > 0 && await blocks.count() === count);

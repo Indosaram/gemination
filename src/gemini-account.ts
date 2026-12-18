@@ -4,7 +4,7 @@
 // the old footer class. Accept only Google's account-menu endpoint there,
 // never an account-looking link supplied by a conversation or composer.
 const menu = ':is([href="https://accounts.google.com/SignOutOptions"], [href^="https://accounts.google.com/SignOutOptions?"])';
-const outsideContent = ':not(user-query *, model-response *, message-content *, rich-textarea *, [role="textbox"] *, [contenteditable] *, [inert], [inert] *, [aria-hidden="true"], [aria-hidden="true"] *)';
+const outsideContent = ':not(user-query *, model-response *, section[data-test-id="user-query"] *, section[data-test-id="model-response"] *, message-content *, rich-textarea *, [role="textbox"] *, [contenteditable] *, [inert], [inert] *, [aria-hidden="true"], [aria-hidden="true"] *)';
 const labelled = ':is([aria-label], [aria-labelledby])';
 export const sidebarAccount = `a.mavatar-footer-left[href^="https://accounts.google.com/"]${outsideContent}${labelled}, a${menu}:not(#gb *)${outsideContent}${labelled}`;
 export const headerAccount = `#gb a[role="button"][aria-label]${menu}${outsideContent}`;
@@ -38,12 +38,12 @@ function documentAccount(page: Document, sidebar: string, header: string, identi
     if (controls.length > 1) return null;
     const link = controls[0];
     if (!link) continue;
-    if (link.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]')) return null;
+    if (link.closest?.('user-query, model-response, section[data-test-id="user-query"], section[data-test-id="model-response"], message-content, rich-textarea, [role="textbox"]')) return null;
     const direct = link.getAttribute("aria-label");
     const rawIds = link.getAttribute("aria-labelledby");
     const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
     const labels = ids.map(id => page.getElementById?.(id))
-      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
+      .filter(item => item && !item.closest?.('user-query, model-response, section[data-test-id="user-query"], section[data-test-id="model-response"], message-content, rich-textarea, [role="textbox"]'))
       .map(item => (item!.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
     const current = identify(direct, labels, selector === header);
     if (!current.email || (account && current.email !== account.email)) return null;

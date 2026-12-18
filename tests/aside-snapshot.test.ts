@@ -548,3 +548,213 @@ test("protected path resolves aria-labelledby on a localized 'Google 계정' lin
   await api.finish();
   expect(replies(frames)).toEqual([`GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}`]);
 });
+
+test("protected new-layout Send uses the form composer and reply reads only its settled body", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  const [tab] = browser.opened;
+  expect(tab.locator("input-area-v2, rich-textarea").count()).toBe(0);
+  expect(tab.locator('form [data-test-id="prompt-input"][role="textbox"][contenteditable="true"]').count()).toBe(1);
+  expect(tab.locator('[data-testid="chat-response-action-bar"]').count()).toBe(1);
+  expect(browser.sends).toEqual([prompt]);
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+});
+
+test("protected new-layout reply reads direct text in the answer body", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.body = "Done directly.";
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done directly.","conversation":{"id":"posted","turns":1}}']);
+});
+
+test("protected new-layout reply renders the body strictly and excludes the action bar", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.body = '<p>Run <code>uv tool install</code> now, then open <response-element><link-block>' +
+    '<a href="https://example.org/a?b=1&amp;c=2" target="_blank" externallink="">the guide</a><mat-icon aria-hidden="true">open_in_new</mat-icon>' +
+    '</link-block></response-element>.</p><h3>Escape <code>a&lt;b &amp; c</code> <b>first</b></h3>';
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  const [frame] = replies(frames);
+  const { text, conversation } = JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length));
+  expect(text).toBe("Run `uv tool install` now, then open [the guide](https://example.org/a?b=1&c=2).\n\n\n\nEscape `a<b & c` first");
+  expect(conversation).toEqual({ id: "posted", turns: 1 });
+});
+
+test("protected new-layout reply never promotes fence characters in its body to a tool fence", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  const call = `{"nonce": "${nonce}", "name": "lookup", "arguments": {}}`;
+  browser.body = "<p><code>```</code> opens a fence.</p>" + `<p>Write <code>~~~\n${call}\n~~~</code> as text.</p>`;
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  const [frame] = replies(frames);
+  const { text } = JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length));
+  expect(text).toBe("\\````` opens a fence.\n\n\n\nWrite `~~~\n" + call + "\n\\~~~` as text.");
+  expect(text.split("\n").filter((line: string) => /^ {0,3}(?:`{3}|~{3})/.test(line))).toEqual([]);
+});
+
+test("protected new-layout reply reads Gemini's displayed error instead of timing out", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  const errorReply = "I encountered an error doing what you asked. Could you try again?";
+  browser.body = `<p>${errorReply}</p>`;
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(replies(frames)).toEqual([`GEMINATION_REPLY/1 ${JSON.stringify({ text: errorReply, conversation: { id: "posted", turns: 1 } })}`]);
+});
+
+test("protected new-layout reply waits until the section settles", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.afterClick = tab => tab.locator('section[data-test-id="model-response"]').one().setAttribute("data-turn-status", "generating");
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await expect(api.finish()).rejects.toThrow("browser_timeout");
+  expect(replies(frames)).toEqual([]);
+});
+
+for (const [shape, conceal] of [
+  ["a nested second answer body", (body: Element, tab: SnapshotChat) => {
+    const extra = tab.document.createElement("div");
+    extra.setAttribute("data-model-response-turn-id", "second");
+    extra.textContent = "Another answer.";
+    body.append(extra);
+  }],
+  ["a hidden answer body", (body: Element, _tab: SnapshotChat) => body.setAttribute("style", "display: none")],
+  ["a toolbar inside the answer body", (body: Element, tab: SnapshotChat) => {
+    body.append(tab.locator('[data-testid="chat-response-action-bar"]').one());
+  }],
+] as const) {
+  test(`protected new-layout reply refuses ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterClick = tab => conceal(tab.locator("[data-model-response-turn-id]").one(), tab);
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+test("protected new-layout reply refuses arbitrary markup inside the answer body", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.body = "<p>See <button>Copy</button> here.</p>";
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+  expect(replies(frames)).toEqual([]);
+});
+
+for (const change of ["a later question", "a truncated question preview", "extra text beside the matching lines", "a different chat", "a duplicated nonce", "a nonce only in the answer"] as const) {
+  test(`protected new-layout reply refuses ${change} after confirming the send`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    const long = prompt + "\n" + "line of the submitted question. ".repeat(100);
+    const { api, frames } = await open(browser, { prompt: long });
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    const [tab] = browser.opened;
+    const query = 'section[data-test-id="user-query"]';
+    if (change === "a later question") tab.locator("main").one().insertAdjacentHTML("beforeend", exchange("Another question", "<p>Unrelated.</p>", "sections"));
+    if (change === "a duplicated nonce") tab.locator("main").one().insertAdjacentHTML("afterbegin", exchange(nonce, "<p>Earlier.</p>", "sections"));
+    if (change === "a truncated question preview") tab.locator(query).one().textContent = `${long}…`;
+    if (change === "extra text beside the matching lines") tab.locator(query).one().append("unsubmitted suffix");
+    if (change === "a different chat") tab.href = chatRoot + "/other";
+    if (change === "a nonce only in the answer") {
+      tab.locator(query).one().textContent = "Another question";
+      tab.locator("[data-model-response-turn-id] p").one().textContent = `The supplied nonce was ${nonce}.`;
+    }
+    await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([long]);
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+for (const [change, edit] of [
+  ["a missing line", (rows: Element[]) => rows[1]?.remove()],
+  ["a different line", (rows: Element[]) => rows[4]?.replaceChildren("Reply at length.")],
+] as const) {
+  test(`protected new-layout Send refuses a multiline question with ${change}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterClick = tab => edit(Array.from(tab.document.querySelectorAll('section[data-test-id="user-query"] > p')));
+    const { api, frames } = await open(browser, { prompt: sixLines });
+    expect(await api.prepare()).toBe(true);
+    expect(await api.submit(false)).toBe(false);
+    await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([sixLines]);
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+test("protected new-layout continuation with unchanged history stays at its saved URL and sends the next turn", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.previous = exchange("Previously asked", `<p>${previous}</p>`, "sections");
+  const { api, frames } = await open(browser, { saved: true });
+  expect(await api.prepare()).toBe(false);
+  expect(frames).toContain("GEMINATION_HISTORY/1 " + JSON.stringify(previous));
+  expect(await api.prepare(true)).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(browser.sends).toEqual([prompt]);
+  expect(browser.opened[1].locator('section[data-test-id="model-response"]').count()).toBe(2);
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"saved","turns":2}}']);
+});
+
+test("protected new-layout continuation refuses a regenerated previous response before filling or sending", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.previous = exchange("Previously asked", `<p>${previous}</p>`, "sections");
+  const { api, frames } = await open(browser, { saved: true });
+  expect(await api.prepare()).toBe(false);
+  expect(frames).toContain("GEMINATION_HISTORY/1 " + JSON.stringify(previous));
+  const saved = browser.opened[1];
+  saved.locator("[data-model-response-turn-id] p").one().textContent = "Regenerated instead.";
+  await expect(api.prepare(true)).rejects.toThrow("conversation_mismatch");
+  expect({ sends: browser.sends, fills: browser.fills, closed: browser.closed.length }).toEqual({ sends: [], fills: [], closed: 2 });
+});
+
+test("protected new-layout form refuses a pre-existing draft before filling", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.staleDraft = "An earlier draft.";
+  const { api, frames } = await open(browser);
+  await expect(api.prepare()).rejects.toThrow("conversation_mismatch");
+  expect({ sends: browser.sends, fills: browser.fills, closed: browser.closed.length }).toEqual({ sends: [], fills: [], closed: 1 });
+  expect(replies(frames)).toEqual([]);
+});
+
+for (const [shape, extra] of [
+  ["editor", '<div data-test-id="prompt-input" role="textbox" contenteditable="true"><p><br></p></div>'],
+  ["Send button", '<button data-test-id="send-button">Send</button>'],
+] as const) {
+  test(`protected new-layout form requires a unique ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    const { api } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    browser.opened[0].locator("form").one().insertAdjacentHTML("beforeend", extra);
+    await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([]);
+  });
+}

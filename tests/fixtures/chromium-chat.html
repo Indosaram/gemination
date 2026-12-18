@@ -21,6 +21,57 @@ document.querySelector('[data-test-id="bard-mode-menu-button"]').onclick = () =>
 };
 document.addEventListener('keydown', event => { if (event.key === 'Escape') menu.hidden = true; });
 const editor = document.querySelector('[role="textbox"]');
+const mode = document.documentElement.dataset.fixtureMode;
+if (mode) {
+  const form = document.createElement('form');
+  const send = document.querySelector('#send');
+  send.type = 'button';
+  send.dataset.testId = 'send-button';
+  editor.dataset.testId = 'prompt-input';
+  form.append(editor, mode === 'overlap' ? send.closest('[data-test-id="send-button-container"]') : send);
+  document.querySelector('input-area-v2').replaceWith(form);
+  if (mode === 'mismatch') {
+    const other = document.createElement('form'); form.after(other); other.append(send);
+  }
+  if (mode === 'ambiguous') { const second = send.cloneNode(true); second.id = 'other'; send.after(second); }
+  if (mode === 'disabled') send.disabled = true;
+  if (mode === 'aria-disabled') send.setAttribute('aria-disabled', 'true');
+  if (mode === 'stale') editor.textContent = 'An unsent draft';
+  editor.addEventListener('input', () => console.log('fixture filled'), { once: true });
+  const turns = document.querySelector('#turns');
+  function sectionTurn(prompt, reply) {
+    const query = document.createElement('section'); query.dataset.testId = 'user-query'; query.textContent = prompt;
+    const response = document.createElement('section'); response.dataset.testId = 'model-response';
+    response.innerHTML = '<div data-model-response-turn-id="turn"><p></p></div><div data-testid="chat-response-action-bar">Copy Share More</div>';
+    const finish = () => {
+      response.querySelector('p').textContent = reply;
+      response.dataset.turnStatus = 'settled';
+    };
+    turns.append(query, response);
+    if (mode === 'foreign-response') {
+      const other = document.createElement('div'); turns.append(other); other.append(response);
+    }
+    return finish;
+  }
+  const saved = location.pathname.endsWith('/fixture-chat') ? JSON.parse(localStorage.getItem('form-history')) : [];
+  for (const pair of saved) sectionTurn(...pair)();
+  if (saved.length) console.log('fixture restore ' + saved.length);
+  for (const button of document.querySelectorAll('button[data-test-id="send-button"]')) button.onclick = () => {
+    console.log('fixture click');
+    console.log('fixture send ' + current());
+    const prompt = editor.innerText, reply = 'Read: ' + prompt.replace(/\s+/g, ' ').trim();
+    const finish = sectionTurn(mode === 'wrong-question' ? 'Different question' : prompt, reply);
+    if (!saved.length) history.pushState({}, '', location.pathname + '/fixture-chat');
+    saved.push([prompt,reply]); localStorage.setItem('form-history', JSON.stringify(saved));
+    const settle = () => { finish(); console.log('fixture settle ' + saved.length); };
+    if (mode === 'late') {
+      const stop = document.createElement('button'); stop.textContent = 'Stop'; form.after(stop);
+      const pending = turns.lastElementChild;
+      pending.dataset.turnStatus = 'generating'; pending.querySelector('p').textContent = 'Still writing';
+      requestAnimationFrame(() => { stop.remove(); console.log('fixture stop hidden'); setTimeout(settle, 250); });
+    } else settle();
+  };
+} else {
 function showTurn(prompt, reply) {
   const query = document.createElement('user-query'); query.innerText = prompt; document.querySelector('#turns').append(query);
   const response = document.createElement('model-response'); response.innerHTML = '<message-content><div class="markdown"></div></message-content><message-actions><copy-button><button>Copy</button></copy-button></message-actions><div class="response-footer complete"></div>';
@@ -35,4 +86,5 @@ document.querySelector('#send').onclick = () => {
   showTurn(prompt, reply); history.push([prompt,reply]); localStorage.setItem('fixture-history',JSON.stringify(history));
   if (fresh) window.history.pushState({},'',location.pathname + '/fixture-chat');
 };
+}
 </script></html>
