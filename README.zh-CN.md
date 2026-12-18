@@ -355,7 +355,7 @@ bun run provider serve
 
 请将账号值改为你自己的，并在服务器与客户端环境设置相同的 API 密钥。PowerShell 请以 `$env:变量名 = '值'` 设置。若使用 `--config-dir` 或 Gemination 的 `--profile`，请在建置与运行时给出相同选项。
 
-Gemination 将请求专用标签页设为 1280×900，并通过侧边栏或顶部的 Google 账号按钮核对邮箱。若两处显示的账号不同，将不会发送。在受保护模式下，新聊天还需显示对话列表，以确认消息的去向。
+Gemination 将请求专用标签页设为 1280×900，并通过可见的 Google 账号菜单核对邮箱。即使顶部按钮隐藏，也能识别左下角的账号链接。若无法确认账号或显示的邮箱不一致，就不会发送。在受保护模式下，新聊天还需显示对话列表，以确认消息的去向。
 
 服务器启动后，可用 `omp models gemination` 确认模型并以 `omp --model gemination/gemini-web` 选择。若无额外设置，`gemini-web` 会使用 Aside 的 Gemini Web 中所选模型。支持文本与函数调用，`stream: true` 会在网页响应完成后发送 SSE。若返回 `browser_failed`，请在 Aside 确认配置文件与登录账号。若 Gemini 响应未在时限内完成，会返回 504 `browser_timeout`。浏览器会话失败的响应（`browser_failed`、`browser_timeout`、`browser_canceled`、`invalid_browser_tool_reply`，以及处理中的 429 `browser_busy`）会附带 `X-Should-Retry: false`，避免客户端自动重发，因为提示可能已发送。
 

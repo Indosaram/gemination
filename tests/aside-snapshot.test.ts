@@ -397,6 +397,72 @@ for (const sidebar of ["hidden", "absent", "visible"] as const) {
   });
 }
 
+function withAccountLink(browser: FixtureBrowser, attributes: string, showBar = false) {
+  const opened = browser.open.bind(browser);
+  browser.open = url => {
+    const tab = opened(url);
+    tab.document.querySelector("a.mavatar-footer-left")!.outerHTML =
+      `<div id="gb" ${showBar ? "" : "hidden"}><a role="button" href="https://accounts.google.com/SignOutOptions" aria-label="Other (other@example.org)"></a></div>
+       <a href="https://accounts.google.com/SignOutOptions?hl=ko" ${attributes}>Account</a>
+       <span id="account-name">Google 계정: Tester (${account})</span>`;
+    return tab;
+  };
+}
+
+test.each([
+  `aria-label="Google Account: Tester (${account}), Google Membership"`,
+  'aria-labelledby="account-name"',
+])("a plain account menu link verifies the protected turn with %s", async attributes => {
+  const browser = new FixtureBrowser();
+  withAccountLink(browser, attributes);
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(browser.sends).toEqual([prompt]);
+  expect(replies(frames)).toHaveLength(1);
+});
+
+test("switching the plain account link after entry blocks Send", async () => {
+  const browser = new FixtureBrowser();
+  withAccountLink(browser, 'aria-labelledby="account-name"');
+  const { api } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  browser.opened[0]!.document.getElementById("account-name")!.textContent = "Other (other@example.org)";
+  await expect(api.submit(false)).rejects.toThrow("account_mismatch");
+  expect(browser.sends).toEqual([]);
+});
+
+test("a plain account link cannot override a different visible Google bar", async () => {
+  const browser = new FixtureBrowser();
+  withAccountLink(browser, 'aria-labelledby="account-name"', true);
+  const { api } = await open(browser);
+  await expect(api.prepare()).rejects.toThrow("account_mismatch");
+  expect(browser.fills).toEqual([]);
+  expect(browser.sends).toEqual([]);
+});
+
+test("the document reader ignores lookalike, hidden and in-chat account links", () => {
+  const browser = new FixtureBrowser();
+  const { document } = browser.open(chatRoot);
+  const link = `<a href="https://accounts.google.com/SignOutOptions" aria-label="Google Account (${account})">Account</a>`;
+  const reader = new Script(`(${accountReaderSource})(document)`);
+  for (const markup of [
+    link.replace("SignOutOptions", "SignOutOptionsFake"), link.replace(".com/", ".com.example.org/"),
+    `<model-response>${link}</model-response>`, `<user-query>${link}</user-query>`,
+    `<rich-textarea>${link}</rich-textarea>`, `<div aria-hidden="true">${link}</div>`,
+    link + link, link.replace("Google Account", "Other (other@example.org)"),
+    link.replace("<a ", '<a aria-labelledby="tier" ') + '<span id="tier">Other (other@example.org), Premium</span>',
+    `<div contenteditable="true">${link}</div>`, `<div inert>${link}</div>`,
+    `<message-content>${link.replace("<a ", '<a class="mavatar-footer-left" ')}</message-content>`,
+  ]) {
+    document.body.innerHTML = markup;
+    expect(reader.runInNewContext({ document })).toBeNull();
+  }
+  document.body.innerHTML = link;
+  expect(reader.runInNewContext({ document })).toContain(account);
+});
+
 test("conflicting visible Google bar and sidebar accounts prevent entry", async () => {
   const browser = new FixtureBrowser();
   withAccountBar(browser, "other@example.org", "visible");
