@@ -148,6 +148,19 @@ test("closing a tab during navigation ends its wait even if a final progress bat
   });
 });
 
+test("a committed ABKit page only accepts a locator once its new document has loaded", async () => {
+  await withTab({ finishAfterCommit: "loaded", eval: { ok: { value: { value: { count: 1 } } } } }, async tab => {
+    await tab.navigate("https://gemini.google.com/app");
+    expect(await tab.getByRole("textbox", { name: /Gemini/i }).count()).toBe(1);
+  });
+});
+
+test("a failed load after commit cannot reuse the previous document's loaded event", async () => {
+  await withTab({ finishAfterCommit: "failed" }, async tab => {
+    expect(await failure(tab.navigate("https://gemini.google.com/app"))).toMatchObject({ message: "browser_session_failed" });
+  });
+});
+
 test("a gap in the ABKit event stream cannot authorize a navigation", async () => {
   await withTab({ dropped: true }, async tab => {
     expect(await failure(tab.navigate("https://gemini.google.com/app"))).toMatchObject({ message: "browser_session_failed" });

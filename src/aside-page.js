@@ -80,7 +80,8 @@ const settleBudget = 3_000;
 const querySelector = 'user-query, section[data-test-id="user-query"]';
 const responseSelector = 'model-response, section[data-test-id="model-response"]';
 const sectionBody = '[data-model-response-turn-id]';
-const settledBody = 'section[data-test-id="model-response"][data-turn-status="settled"] > ' + sectionBody;
+// A settled section may wrap its sole turn body in a layout container.
+const settledBody = 'section[data-test-id="model-response"][data-turn-status="settled"] ' + sectionBody;
 const replyComplete = 'model-response .response-footer.complete, ' + settledBody;
 const sendButton = ':is([data-test-id="send-button-container"] .send-button.has-input.submit button, form button[data-test-id="send-button"]):enabled:not([aria-disabled="true"])';
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기)|停止(?:回應|回答|生成)?)$/i;
@@ -1166,9 +1167,37 @@ function inspectTurn(root, spec) {
     spec = root;
     root = spec.action === "send" && !spec.legacy ? document[Symbol.for("gemination.verifiedTurn")]?.editor : undefined;
   }
-  // Right after the ordinary path enters the prompt: does the composer hold
-  // it line for line?
-  if (spec.action === "hasDraft") return Boolean(root.closest("form") && (root.value ?? root.textContent ?? "").trim());
+  // In plain form editors Chromium's insertText splits lines into sibling
+  // elements. A form that stores textContent then silently loses every LF.
+  // Keep one literal text node, without parsing prompt data as HTML or typing
+  // Enter. Let the form cancel the edit and re-check ownership after its events.
+  if (spec.action === "prepareInput") {
+    if (!root.closest("form")) return false;
+    const occupied = () => Boolean((root.value ?? root.textContent ?? "").trim());
+    if (occupied()) return "existing_draft";
+    if (!spec.prompt || !root.isContentEditable || root.classList.contains("ql-editor")) return false;
+    const data = spec.prompt.replace(/\r\n/g, "\n");
+    const input = { inputType: "insertText", data, bubbles: true, composed: true };
+    function editable() {
+      const bound = document[Symbol.for("gemination.verifiedTurn")];
+      const address = readDocumentAccount(document)?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+      if (address?.toLowerCase() !== spec.email) return "account_mismatch";
+      if (Date.now() >= spec.deadline || !root.isConnected || !root.isContentEditable || occupied() ||
+          !root.closest("form") || location.href !== spec.href || document.activeElement !== root ||
+          (!spec.legacy && (bound?.editor !== root || bound.sent || bound.href !== spec.href))) return "composer_changed";
+    }
+    root.focus();
+    const problem = editable();
+    if (problem) return problem;
+    if (!root.dispatchEvent(new InputEvent("beforeinput", { ...input, cancelable: true }))) return "composer_changed";
+    const changed = editable();
+    if (changed) return changed;
+    const text = document.createTextNode(data);
+    root.replaceChildren(text);
+    document.getSelection()?.collapse(text, data.length);
+    root.dispatchEvent(new InputEvent("input", input));
+    return "inserted";
+  }
   if (spec.action === "entered") {
     if (!draftMatches(root)) return false;
     if (spec.legacy && root.closest("form")) {
@@ -1387,9 +1416,17 @@ function inspectTurn(root, spec) {
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch", check: "turn_count" };
   function read(response) {
     if (response.matches('section[data-test-id="model-response"]')) {
-      const body = response.querySelectorAll(":scope > " + spec.sectionBody);
-      if (response.getAttribute("data-turn-status") !== "settled" || body.length !== 1) return "";
-      return renderBlock(body[0]);
+      const bodies = response.querySelectorAll(spec.sectionBody);
+      if (response.getAttribute("data-turn-status") !== "settled" || bodies.length !== 1) return "";
+      const body = bodies[0];
+      if (!visible(body) || body.querySelector("input, textarea, select, iframe, [contenteditable]")) return "";
+      // Only neutral layout wrappers may intervene. Never lift a quoted block,
+      // a response action or a nested turn to a top-level answer.
+      for (let node = body; node !== response; node = node.parentElement) {
+        if (node !== body && !node.matches("div")) return "";
+        if (node.matches('[data-testid="chat-response-action-bar"], [hidden], [aria-hidden="true"], [inert], [contenteditable], [role="button"], [role="toolbar"]')) return "";
+      }
+      return renderBlock(body);
     }
     return Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
   }
@@ -1588,7 +1625,12 @@ function inspectTurn(root, spec) {
     buttons[0].click();
     return { ...identity, clicked: true };
   }
-  return { ...identity, turns, text: read(responses[spec.turns]) };
+  const response = responses[spec.turns];
+  const text = read(response);
+  // Gemini can mark a section settled before it has painted the answer.
+  // Re-read only this already dispatched turn within the existing settle budget.
+  if (!text && response.matches('section[data-test-id="model-response"]')) return { ...identity, settling: true, waitingForText: true };
+  return { ...identity, turns, text };
 }
 
 // freshUntil limits a replacement's send to the time its cooldown read stays fresh.
@@ -1854,6 +1896,7 @@ async function readReply(deadline) {
       return result;
     }
     settleBy ??= Date.now() + settleBudget;
+    if (result.waitingForText) await new Promise(resolve => setTimeout(resolve, Math.min(70, remainingTime(Math.min(limit, settleBy)))));
   }
 }
 
@@ -1963,14 +2006,19 @@ function deferSubmit(frame) {
 // Aside 2.26.1208's fill inserts all but the last character and then types the
 // last one at the caret. After a long multiline insert, Gemini's Quill editor
 // leaves the caret short of the end, so that character lands inside the text
-// and Aside refuses the draft. Clear the editor with fill(""), then insert the
-// whole prompt as one text input at the caret. That input reads nothing back,
-// so prepareDraft compares the composer with the prompt line by line on both
-// paths. A dedicated Chromium profile's fill inserts it once.
+// and Aside refuses the draft. Quill needs its own paragraph model, so
+// insert its text at the caret in one operation. Plain multiline form input
+// is handled by prepareInput before either driver's default fill.
 async function enterPrompt(editor, chat, deadline) {
   // A restored form can still contain an unconfirmed earlier request. Preserve it.
-  if (!usingSnapshots && await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "hasDraft" }), deadline), deadline, chat)) {
-    throw conversationMismatch("existing_draft");
+  if (!usingSnapshots) {
+    const input = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, {
+      action: "prepareInput", href: chat.url(), email: request.email, deadline, legacy: !bindEditor,
+      prompt: request.prompt.includes("\n") ? request.prompt : undefined,
+    }), deadline), deadline, chat);
+    if (input === "inserted") return;
+    if (input === "existing_draft" || input === "composer_changed") throw conversationMismatch(input);
+    if (input === "account_mismatch") throw new Error(input);
   }
   if (request.dedicatedProfile) return beforeDeadline(timeout => editor.fill(request.prompt, { timeout }), deadline, chat);
   await beforeDeadline(timeout => editor.fill("", { timeout }), deadline, chat);

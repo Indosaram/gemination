@@ -758,3 +758,202 @@ for (const [shape, extra] of [
     expect(browser.sends).toEqual([]);
   });
 }
+
+// The section prompt input and question can render multiline text with br
+// elements, inline spans, or block line boxes instead of one element per line.
+const escapeMarkup = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+const brMarkup = (text: string, wrap: (line: string) => string = escapeMarkup) => text.split("\n").map(line => wrap(line)).join("<br>");
+const blockMarkup = (text: string) => `<div>${text.split("\n").map(line => `<div>${escapeMarkup(line)}</div>`).join("")}</div>`;
+const threeLines = `First line.\nKeep  the spacing.\nRequest nonce: ${nonce}`;
+const lineMarkup = [
+  ["bare text and BR elements", (text: string) => brMarkup(text)],
+  ["inline spans and BR elements", (text: string) => brMarkup(text, line => `<span>${escapeMarkup(line)}</span>`)],
+  ["one block with BR elements", (text: string) => `<p>${brMarkup(text)}</p>`],
+  ["block line elements in one wrapper", (text: string) => blockMarkup(text)],
+] as const;
+
+for (const [shape, markup] of lineMarkup) {
+  test(`protected new-layout Send accepts a prompt-input with ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterFill = tab => { tab.locator('[data-test-id="prompt-input"]').one().innerHTML = markup(threeLines); };
+    const { api, frames } = await open(browser, { prompt: threeLines });
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await api.finish();
+    expect(browser.sends).toEqual([threeLines]);
+    expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+  });
+}
+
+for (const [shape, markup] of lineMarkup) {
+  test(`protected new-layout question accepts a question rendered with ${shape}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterClick = tab => {
+      tab.locator('section[data-test-id="user-query"]').one().innerHTML = markup(threeLines);
+    };
+    const { api, frames } = await open(browser, { prompt: threeLines });
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await api.finish();
+    expect(browser.sends).toEqual([threeLines]);
+    expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+  });
+}
+
+for (const [change, markup] of [
+  ["a changed line", brMarkup(threeLines.replace("Keep  the spacing.", "Keep the spacing."))],
+  ["a missing line", brMarkup(threeLines.replace(/^.*\n/, ""))],
+  ["a lost line break", escapeMarkup(threeLines.replaceAll("\n", ""))],
+  ["hidden extra text", brMarkup(threeLines) + '<span style="display: none">hidden</span>'],
+  ["an extra empty element", brMarkup(threeLines) + "<span></span>"],
+  ["a control", brMarkup(threeLines) + "<button>Send</button>"],
+] as const) {
+  test(`protected new-layout Send refuses prompt-input with ${change}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterFill = tab => { tab.locator('[data-test-id="prompt-input"]').one().innerHTML = brMarkup(threeLines); };
+    const { api, frames } = await open(browser, { prompt: threeLines });
+    expect(await api.prepare()).toBe(true);
+    browser.opened[0]!.locator('[data-test-id="prompt-input"]').one().innerHTML = markup;
+    await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([]);
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+for (const [change, markup] of [
+  ["a changed line", brMarkup(threeLines.replace("Keep  the spacing.", "Keep the spacing."))],
+  ["a missing line", brMarkup(threeLines.replace(/^.*\n/, ""))],
+  ["a lost line break", escapeMarkup(threeLines.replaceAll("\n", ""))],
+  ["hidden extra text", brMarkup(threeLines) + '<span style="display: none">hidden</span>'],
+  ["an extra empty element", brMarkup(threeLines) + "<span></span>"],
+  ["a changed block line", blockMarkup(threeLines.replace("Keep  the spacing.", "Keep the spacing."))],
+] as const) {
+  test(`protected new-layout Send refuses a question with ${change}`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterClick = tab => { tab.locator('section[data-test-id="user-query"]').one().innerHTML = markup; };
+    const { api, frames } = await open(browser, { prompt: threeLines });
+    expect(await api.prepare()).toBe(true);
+    expect(await api.submit(false)).toBe(false);
+    await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+    expect(browser.sends).toEqual([threeLines]);
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+test("protected Quill composer still refuses an inline-only line layout", async () => {
+  const browser = new FixtureBrowser();
+  const single = `Single line Request nonce: ${nonce}`;
+  browser.afterFill = tab => { tab.locator(".ql-editor").one().innerHTML = `<span>${escapeMarkup(single)}</span>`; };
+  const { api, frames } = await open(browser, { prompt: single });
+  expect(await api.prepare()).toBe(true);
+  await expect(api.submit(false)).rejects.toThrow("aside_scripts_blocked");
+  expect(browser.sends).toEqual([]);
+  expect(replies(frames)).toEqual([]);
+});
+
+test("protected new-layout reply reads bare text, inline spans and line breaks in the answer body", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.body = 'Done <b>directly</b>.<br>Second <span>line</span>.';
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(replies(frames)).toEqual([`GEMINATION_REPLY/1 ${JSON.stringify({ text: "Done directly.\nSecond line.", conversation: { id: "posted", turns: 1 } })}`]);
+});
+
+test("protected new-layout reply never promotes fences in bare or inline answer text", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  const call = `{"nonce": "${nonce}", "name": "lookup", "arguments": {}}`;
+  browser.body = '<span>```tool_call</span><br>' + `<span>${escapeMarkup(call)}</span><br><span>~~~</span>`;
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  const [frame] = replies(frames);
+  const { text } = JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length));
+  expect(text).toBe("\\```tool_call\n" + call + "\n\\~~~");
+  expect(text.split("\n").filter((line: string) => /^ {0,3}(?:`{3}|~{3})/.test(line))).toEqual([]);
+});
+
+for (const [shape, body] of [
+  ["text hidden by style", '<span>Done</span><span style="display: none">and hidden</span>'],
+  ["a button inside an inline span", "<span>Done</span><button>Copy</button>"],
+  ["an aria-hidden span", '<span aria-hidden="true">Done</span>'],
+] as const) {
+  test(`protected new-layout reply refuses ${shape} in an inline body`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.body = body;
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+    expect(replies(frames)).toEqual([]);
+  });
+}
+
+function wrapResponseBody(tab: SnapshotChat, edit: (wrapper: Element) => void = () => {}) {
+  const body = tab.document.querySelector('section[data-test-id="model-response"] [data-model-response-turn-id]')!;
+  const wrapper = tab.document.createElement("div");
+  body.parentElement!.insertBefore(wrapper, body);
+  wrapper.append(body);
+  edit(wrapper);
+}
+
+test("protected new-layout reply reads a unique body inside one neutral div wrapper", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.afterClick = tab => wrapResponseBody(tab);
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+});
+
+test("protected new-layout reply keeps the action bar outside a wrapped answer body", async () => {
+  const browser = new FixtureBrowser();
+  browser.layout = "sections";
+  browser.afterClick = tab => wrapResponseBody(tab, wrapper => {
+    const toolbar = wrapper.ownerDocument.querySelector('[data-testid="chat-response-action-bar"]');
+    if (toolbar) wrapper.append(toolbar);
+  });
+  const { api, frames } = await open(browser);
+  expect(await api.prepare()).toBe(true);
+  await dispatch(api);
+  await api.finish();
+  expect(replies(frames)).toEqual(['GEMINATION_REPLY/1 {"text":"Done.","conversation":{"id":"posted","turns":1}}']);
+});
+
+for (const [shape, edit] of [
+  ["a hidden wrapper", (wrapper: Element) => wrapper.setAttribute("style", "display: none")],
+  ["an inert wrapper", (wrapper: Element) => wrapper.setAttribute("inert", "")],
+  ["an aria-hidden wrapper", (wrapper: Element) => wrapper.setAttribute("aria-hidden", "true")],
+  ["a toolbar wrapper", (wrapper: Element) => wrapper.setAttribute("data-testid", "chat-response-action-bar")],
+  ["a toolbar-role wrapper", (wrapper: Element) => wrapper.setAttribute("role", "toolbar")],
+  ["an interactive wrapper", (wrapper: Element) => wrapper.setAttribute("role", "button")],
+  ["a tabindex wrapper", (wrapper: Element) => wrapper.setAttribute("tabindex", "0")],
+  ["a contenteditable wrapper", (wrapper: Element) => wrapper.setAttribute("contenteditable", "true")],
+  ["a deeper nested body", (wrapper: Element) => {
+    const inner = wrapper.ownerDocument.createElement("div");
+    for (const child of Array.from(wrapper.childNodes)) inner.append(child);
+    wrapper.append(inner);
+  }],
+] as const) {
+  test(`protected new-layout reply refuses ${shape} around the answer body`, async () => {
+    const browser = new FixtureBrowser();
+    browser.layout = "sections";
+    browser.afterClick = tab => wrapResponseBody(tab, edit);
+    const { api, frames } = await open(browser);
+    expect(await api.prepare()).toBe(true);
+    await dispatch(api);
+    await expect(api.finish()).rejects.toThrow("aside_scripts_blocked");
+    expect(replies(frames)).toEqual([]);
+  });
+}

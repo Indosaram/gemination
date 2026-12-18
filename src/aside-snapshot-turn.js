@@ -129,7 +129,18 @@ function createSnapshotTurn() {
   async function composer(chat, spec, deadline) {
     const editor = chat.locator(snapshotEditor);
     snapshotRequire(await editor.count() === 1 && await editor.isVisible());
-    snapshotRequire(await editor.locator(':scope > :not(p,div,blockquote,h1,h2,h3,h4,h5,h6), [contenteditable="false"], .ql-cursor').count() === 0);
+    const quill = ((await editor.getAttribute("class", { timeout: remainingTime(deadline) })) ?? "").split(/\s+/).includes("ql-editor");
+    // Quill keeps its paragraph-only layout. The section prompt input may hold
+    // inline or BR lines verified line for line below, but neither may carry
+    // controls or arbitrary page markup.
+    const roots = quill ? "p,div,blockquote,h1,h2,h3,h4,h5,h6"
+      : "p,div,blockquote,h1,h2,h3,h4,h5,h6,br,span,b,strong,i,em,u,s,sub,sup,code,a[href]";
+    const controls = quill ? '[contenteditable="false"], .ql-cursor'
+      : '[contenteditable="false"], [contenteditable=""], .ql-cursor, button, input, textarea, select, option, iframe, object, embed, ' +
+        'svg, canvas, img, video, audio, script, style, link, meta, [role="button"], [role="checkbox"], [role="combobox"], ' +
+        '[role="link"], [role="listbox"], [role="menu"], [role="menuitem"], [role="menuitemradio"], [role="option"], ' +
+        '[role="radio"], [role="switch"], [role="tab"], [role="textbox"], [tabindex]';
+    snapshotRequire(await editor.locator(":scope > :not(" + roots + "), " + controls).count() === 0);
     snapshotRequire(await snapshotTextMatches(editor, ":scope > *", request.prompt, deadline));
     const visibleButtons = chat.locator(spec.sendButton);
     if (await visibleButtons.count() === 0) return null;

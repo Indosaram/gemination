@@ -363,6 +363,8 @@ Gemination 將請求專用分頁設為 1280×900，並透過可見的 Google 帳
 
 Gemination 也支援 Gemini 的新版輸入表單，僅讀取緊接在已送出問題之後且已完成的回覆內文。如果表單已有草稿，Gemination 會保留草稿並傳回 `409 conversation_mismatch`。再次傳送前，請先在 Gemini 確認上一個問題是否已送出。
 
+多行提示會保留換行。若送出前輸入內容發生變化，Gemination 會停止傳送。即使回覆延遲出現，也會等待回覆完成，不會重複傳送。
+
 `response_format` 支援 `text`、`json_object` 與 `json_schema`，在生成完成後驗證 JSON 回覆與函式參數。格式錯誤或不支援的 schema 關鍵字會在傳送前回傳 400。除基本型別、範圍、物件與陣列限制外，亦支援 `anyOf`、`oneOf`、`allOf`、`not`、有限的本地 `$ref`、Go RE2 `pattern` 與 `uniqueItems`；不支援 `format`、遠端或遞迴參照。`strict: true` 要求物件根節點、每個物件的 `additionalProperties: false`，並將所有屬性列入 `required`；選擇性資料請用 nullable。完成輸出不符規則時回傳 502，strict 工具批次不會只交付有效部分。完整規則與遷移請見 [Provider 契約](docs/provider-contract.md)。
 
 **Harness 契約：** 需驗證的 `GET /v1/capabilities` 回報瀏覽器後端的實際能力。呼叫 ID 在提交的完整歷史中必須唯一；每批 assistant 呼叫之後，須連續提交每個 ID 恰好一筆結果。結果順序不限，亦可為空字串；缺漏或重複批次在傳送前回傳 400。

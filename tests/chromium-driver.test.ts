@@ -19,7 +19,7 @@ const first = { id: "1111111111111111", label: "First" };
 const email = "fixture@example.test";
 type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out" | "korean-labelledby-rerender" | "plain-account-link"
   | "native" | "native-overlap" | "native-late" | "native-mismatch" | "native-ambiguous" | "native-disabled" | "native-aria-disabled"
-  | "native-wrong-question" | "native-foreign-response" | "native-stale";
+  | "native-wrong-question" | "native-foreign-response" | "native-stale" | "native-text" | "native-prevent" | "native-replace" | "native-flatten" | "native-hydrate";
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -252,6 +252,59 @@ for (const kind of kinds) {
       expect(reply).toMatchObject({ text: "Read: korean plain prompt", sends: 1 });
     } finally { await removeMockCliDir(dir); }
   }, 60_000);
+  test(`${kind}: a form backed by textContent sends a 288-line tool prompt intact and resumes with CRLF`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-form-text-"));
+    const launch = fixtureLaunch(executable, dir, headless);
+    const lines = Array.from({ length: 288 }, (_, i) => i === 0 ? "x".repeat(222) : i % 12 === 0 ? ""
+      : i % 7 === 0 ? '  \t한글 😀 <b>plain</b> &amp;  ' : '    {"tool":"lookup","index":' + i + '}');
+    const prompt = lines.join("\n").padEnd(15_421, "z");
+    const request = { prompt, allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown"), includeConversation: true };
+    using fixture = interceptLocalPages("native-text");
+    try {
+      const reply = await runDriver(request, AbortSignal.timeout(20_000), new ChromiumSession(launch, email));
+      expect(reply).toMatchObject({ text: "Read: " + prompt.replace(/\s+/g, " "), sends: 1 });
+      const continuation = { id: "fixture-chat", turns: 1, replyHash: createHash("sha256").update(reply.text).digest("hex") };
+      const follow = await runDriver({ ...request, prompt: "one\r\n\r\n  two\r\n", continuation },
+        AbortSignal.timeout(20_000), new ChromiumSession(launch, email));
+      expect(follow).toMatchObject({ text: "Read: one two", sends: 1, conversation: { turns: 2 } });
+      expect(fixture.events.filter(e => e.startsWith("fixture model "))).toEqual([
+        "fixture model " + JSON.stringify(prompt), 'fixture model "one\\n\\n  two\\n"',
+      ]);
+      expect(fixture.events.filter(e => e === "fixture click")).toHaveLength(2);
+    } finally { await removeMockCliDir(dir); }
+  }, 45_000);
+  test(`${kind}: a settled section waits for its visible body and skips the toolbar inside its layout wrapper`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-hydrate-"));
+    using fixture = interceptLocalPages("native-hydrate");
+    try {
+      const reply = await runDriver({ prompt: "late content", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") },
+        AbortSignal.timeout(15_000), new ChromiumSession(fixtureLaunch(executable, dir, headless), email));
+      expect(reply).toMatchObject({ text: "Read: late content", sends: 1 });
+      expect(fixture.events.filter(event => event === "fixture click")).toHaveLength(1);
+    } finally { await removeMockCliDir(dir); }
+  }, 25_000);
+  test.each([["native-prevent"], ["native-replace"]] as const)(
+    `${kind}: %s aborts a cancelled or superseded edit without overwriting or sending`, async screen => {
+      const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-guard-"));
+      using fixture = interceptLocalPages(screen);
+      try {
+        await expect(runDriver({ prompt: "first\nsecond", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") },
+          AbortSignal.timeout(15_000), new ChromiumSession(fixtureLaunch(executable, dir, headless), email))).rejects.toThrow("conversation_mismatch");
+        expect(fixture.events).toContain("fixture beforeinput");
+        expect(fixture.events).not.toContain("fixture filled");
+        expect(fixture.events).not.toContain("fixture click");
+      } finally { await removeMockCliDir(dir); }
+    }, 25_000);
+  test(`${kind}: losing line breaks after input stops a form before the click`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-flatten-"));
+    using fixture = interceptLocalPages("native-flatten");
+    try {
+      await expect(runDriver({ prompt: "one\n\ntwo", allowResend: false, minSendIntervalMs: 0, cooldownPath: join(dir, "cooldown") },
+        AbortSignal.timeout(15_000), new ChromiumSession(fixtureLaunch(executable, dir, headless), email))).rejects.toThrow("conversation_mismatch");
+      expect(fixture.events).toContain("fixture filled");
+      expect(fixture.events).not.toContain("fixture click");
+    } finally { await removeMockCliDir(dir); }
+  }, 25_000);
   test(`${kind}: native form and sibling sections send once, exclude the toolbar and resume the saved body`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-native-"));
     const launch = fixtureLaunch(executable, dir, headless);
