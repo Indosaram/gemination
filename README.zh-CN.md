@@ -361,6 +361,8 @@ Gemination 将请求专用标签页设为 1280×900，并通过可见的 Google 
 
 服务器启动后，可用 `omp models gemination` 确认模型并以 `omp --model gemination/gemini-web` 选择。若无额外设置，`gemini-web` 会使用 Aside 的 Gemini Web 中所选模型。支持文本与函数调用，`stream: true` 会在网页响应完成后发送 SSE。若返回 `browser_failed`，请在 Aside 确认配置文件与登录账号。若 Gemini 响应未在时限内完成，会返回 504 `browser_timeout`。浏览器会话失败的响应（`browser_failed`、`browser_timeout`、`browser_canceled`、`invalid_browser_tool_reply`，以及处理中的 429 `browser_busy`）会附带 `X-Should-Retry: false`，避免客户端自动重发，因为提示可能已发送。
 
+Gemination 也支持 Gemini 的新版输入表单，只读取紧接在所发问题之后且已完成的答复正文。如果表单里有草稿，Gemination 会保留草稿并返回 `409 conversation_mismatch`。再次发送前，请先在 Gemini 中确认上一个问题是否已发出。
+
 `response_format` 支持 `text`、`json_object` 与 `json_schema`，在生成完成后校验 JSON 回复与函数参数。格式错误或不支持的 schema 关键字会在发送前返回 400。除基本类型、范围、对象与数组约束外，还支持 `anyOf`、`oneOf`、`allOf`、`not`、有限的本地 `$ref`、Go RE2 `pattern` 与 `uniqueItems`；不支持 `format`、远程或递归引用。`strict: true` 要求对象根节点、每个对象的 `additionalProperties: false`，并将所有属性列入 `required`；可选数据请用 nullable。完成输出不符合规则时返回 502，strict 工具批次不会只交付有效部分。完整规则与迁移请见 [Provider 契约](docs/provider-contract.md)。
 
 **Harness 契约：** 需要认证的 `GET /v1/capabilities` 返回浏览器后端的实际能力。调用 ID 在提交的完整历史中必须唯一；每批 assistant 调用之后，须连续提交每个 ID 恰好一条结果。结果顺序不限，也可以为空字符串；缺失或重复批次在发送前返回 400。

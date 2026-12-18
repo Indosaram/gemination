@@ -75,9 +75,14 @@ const candidateReadBudget = 2_000;
 // to be attached again, for at most settleBudget and never past its deadline,
 // and reads again.
 const settleBudget = 3_000;
-// Gemini marks a response's footer complete once it has finished writing it.
-// The mark need not be displayed, so waits require it attached.
-const replyComplete = ".response-footer.complete";
+// The form UI renders adjacent section turns; older chats use custom elements.
+// Locators and the isolated document use the same turn order, including on resume.
+const querySelector = 'user-query, section[data-test-id="user-query"]';
+const responseSelector = 'model-response, section[data-test-id="model-response"]';
+const sectionBody = '[data-model-response-turn-id]';
+const settledBody = 'section[data-test-id="model-response"][data-turn-status="settled"] > ' + sectionBody;
+const replyComplete = 'model-response .response-footer.complete, ' + settledBody;
+const sendButton = ':is([data-test-id="send-button-container"] .send-button.has-input.submit button, form button[data-test-id="send-button"]):enabled:not([aria-disabled="true"])';
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기)|停止(?:回應|回答|生成)?)$/i;
 // A dedicated Chromium profile has one login, at /u/0. The slot is only
 // a route: the visible account and the document that clicks Send prove identity.
@@ -275,7 +280,7 @@ async function accountLabelAt(chat, deadline, settleUntil) {
   const header = visibleAccounts(chat, headerAccount);
   // Older locator adapters can only wait on the original sidebar link.
   if (!header.filter) return readAccountLocatorLabel(sidebar, deadline, chat, settleUntil);
-  const nested = chat.locator('user-query #gb, model-response #gb, message-content #gb, rich-textarea #gb, [role="textbox"] #gb');
+  const nested = chat.locator('user-query #gb, model-response #gb, section[data-test-id="user-query"] #gb, section[data-test-id="model-response"] #gb, message-content #gb, rich-textarea #gb, [role="textbox"] #gb');
   const counts = () => withinDeadline(() => Promise.all([sidebar.count(), header.count()]), deadline);
   // The visible control can change between count and getAttribute. Bound each
   // observation and retry only when the layout actually changed.
@@ -352,7 +357,7 @@ async function readAccountLocatorLabel(account, deadline, chat, settleUntil, hea
     const identity = accountIdentity(direct, [], header);
     if (identity.label || identity.conflict) return identity.label;
   }
-  const unsafeScope = id => 'user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
+  const unsafeScope = id => 'section[data-test-id="user-query"] [id="' + id + '"], section[data-test-id="model-response"] [id="' + id + '"], user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
   const resolveOnce = async () => {
     const rawIds = await attribute("aria-labelledby");
     const ids = typeof rawIds === "string" && rawIds !== direct
@@ -1163,7 +1168,14 @@ function inspectTurn(root, spec) {
   }
   // Right after the ordinary path enters the prompt: does the composer hold
   // it line for line?
-  if (spec.action === "entered") return draftMatches(root);
+  if (spec.action === "hasDraft") return Boolean(root.closest("form") && (root.value ?? root.textContent ?? "").trim());
+  if (spec.action === "entered") {
+    if (!draftMatches(root)) return false;
+    if (spec.legacy && root.closest("form")) {
+      document[Symbol.for("gemination.verifiedTurn")] = { editor: root, href: location.href, sent: false };
+    }
+    return true;
+  }
   // Recover fenced code as well as prose. Gemini renders fences as HTML and
   // drops their labels. The gateway runs only a column-0 fence carrying the
   // request nonce, so quoted and listed content keeps its markdown prefix.
@@ -1180,7 +1192,7 @@ function inspectTurn(root, spec) {
     if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
     // Gemini inserts follow-up suggestions inside the answer Markdown after
     // completion and removes them on the next send. They are UI, not model text.
-    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"],elicitations')) return "";
+    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"],elicitations,[data-testid="chat-response-action-bar"]')) return "";
     if (node.matches("code-block,pre")) {
       const pre = node.matches("pre") ? node : node.querySelector("pre");
       if (pre) {
@@ -1289,7 +1301,7 @@ function inspectTurn(root, spec) {
     return { ...identity, error: "conversation_mismatch", check: "editor_document" };
   }
   if (spec.href && identity.href !== spec.href) return { ...identity, error: "conversation_mismatch", check: "address_changed" };
-  const responses = document.querySelectorAll("model-response");
+  const responses = document.querySelectorAll(spec.responseSelector);
   const turns = responses.length;
   // Gemini adds the user turn it sends, then its response. The first user turn
   // that was not in this document before Send is this request's turn only if
@@ -1320,7 +1332,7 @@ function inspectTurn(root, spec) {
     if (spec.action === "reply" && turns < whole) return { ...identity, settling: true };
     const response = responses[spec.turns];
     if (response) {
-      const order = Array.from(document.querySelectorAll("user-query, model-response"));
+      const order = Array.from(document.querySelectorAll(spec.querySelector + ", " + spec.responseSelector));
       const at = order.indexOf(response);
       const query = order[at - 1];
       if (!bound.query) return mismatch("turn_not_recorded");
@@ -1335,21 +1347,29 @@ function inspectTurn(root, spec) {
         // below, as for the element Send mounted.
         const invalidNonce = spec.nonce !== undefined &&
           (typeof spec.nonce !== "string" || !/^gm-[a-f0-9]{32}$/.test(spec.nonce) || !spec.prompt.includes(spec.nonce));
-        if (invalidNonce || bound.query.isConnected || !query?.matches("user-query") || !bound.earlier || bound.earlier.has(query) ||
-            !bound.chatPath || turns !== whole || document.querySelectorAll("user-query").length !== whole) {
+        if (invalidNonce || bound.query.isConnected || !query?.matches(spec.querySelector) || !bound.earlier || bound.earlier.has(query) ||
+            !bound.chatPath || turns !== whole || document.querySelectorAll(spec.querySelector).length !== whole) {
           return mismatch("turn_replaced");
         }
         bound.query = query;
       }
+      if (response.matches('section[data-test-id="model-response"]') || query.matches('section[data-test-id="user-query"]')) {
+        if (!query.matches('section[data-test-id="user-query"]') || !response.matches('section[data-test-id="model-response"]') ||
+            response.previousElementSibling !== query) {
+          return mismatch("turn_pair");
+        }
+        // Completion may have been invalidated between the locator wait and this read.
+        if (spec.action === "reply" && response.getAttribute("data-turn-status") !== "settled") return { ...identity, settling: true };
+      }
       if (words(shownText(query)) !== words(spec.prompt)) return mismatch("turn_text_differs");
-      if (order.slice(at + 1).some(node => node.matches("user-query"))) return mismatch("later_turn");
+      if (order.slice(at + 1).some(node => node.matches(spec.querySelector))) return mismatch("later_turn");
     }
   }
   if (spec.action === "progress") {
     // A new chat can start rendering before the response host or URL appears.
     // Ignore app-wide spinners and the Stop button, which can appear on a lost send.
-    const generating = Array.from(document.querySelectorAll(
-      'user-query, message-content, model-thoughts, .thoughts-content, .thinking-content',
+    const generating = bound?.query?.matches('section[data-test-id="user-query"]') || Array.from(document.querySelectorAll(
+      spec.querySelector + ', message-content, model-thoughts, .thoughts-content, .thinking-content',
     )).some(node => visible(node) && !node.closest('nav, aside, [role="navigation"], rich-textarea, [role="textbox"]') &&
       words(node.textContent ?? "").length > 0) ||
       Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>
@@ -1365,7 +1385,14 @@ function inspectTurn(root, spec) {
   }
   if (spec.legacy && turns && spec.action !== "reply") return { ...identity, error: "expected_new_chat" };
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch", check: "turn_count" };
-  const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
+  function read(response) {
+    if (response.matches('section[data-test-id="model-response"]')) {
+      const body = response.querySelectorAll(":scope > " + spec.sectionBody);
+      if (response.getAttribute("data-turn-status") !== "settled" || body.length !== 1) return "";
+      return renderBlock(body[0]);
+    }
+    return Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
+  }
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
   // This tab belongs to one request. Keep the authenticated text and editor in
   // their own document so navigation or locator re-resolution loses the binding.
@@ -1393,6 +1420,12 @@ function inspectTurn(root, spec) {
       return { ...identity, error: "conversation_mismatch", check: "composer_changed" };
     }
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
+    if (buttons.length === 1 && buttons[0].closest("form") && buttons[0].getAttribute("data-test-id") === "send-button") {
+      const editor = bound?.editor;
+      const form = editor?.closest("form");
+      if (!form || buttons[0].form !== form || !form.contains(buttons[0]) || bound.sent ||
+          !visible(editor) || !draftMatches(editor)) return { ...identity, error: "conversation_mismatch", check: "composer_owner" };
+    }
     if (!spec.legacy && buttons.length === 1) {
       const composerOf = node => node.closest("input-area-v2") ?? node.form ?? node.closest("form");
       const button = buttons[0];
@@ -1468,7 +1501,7 @@ function inspectTurn(root, spec) {
     };
     if (navigation) {
       const path = location.pathname;
-      const earlier = new Set(document.querySelectorAll("user-query"));
+      const earlier = new Set(document.querySelectorAll(spec.querySelector));
       sent.earlier = earlier;
       const isNew = node => node && !earlier.has(node);
       // A link and a navigation name the same chat when their paths do after
@@ -1508,7 +1541,7 @@ function inspectTurn(root, spec) {
           return;
         }
         if (!sent.query) {
-          sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
+          sent.query = Array.from(document.querySelectorAll(spec.querySelector)).find(isNew);
           observer.disconnect();
           if (!sent.query) {
             sent.chatChanged = true;
@@ -1523,7 +1556,7 @@ function inspectTurn(root, spec) {
         for (const { addedNodes } of records) {
           for (const node of addedNodes) {
             if (node.nodeType !== 1) continue;
-            const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
+            const query = node.matches(spec.querySelector) ? node : node.querySelectorAll(spec.querySelector)[0];
             if (!isNew(query)) continue;
             sent.query = query;
             observer.disconnect();
@@ -1570,7 +1603,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
     action, legacy, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
     replyHash: continuation?.replyHash, prompt: request.prompt, nonce: request.turnNonce, deadline, challengeSelector, freshUntil,
     model: action === "send" ? wanted : undefined,
-    sendButton: '[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])',
+    querySelector, responseSelector, sectionBody, sendButton,
   };
   if (legacy && dispatch) spec.sendButton += ', button.send-button:enabled:not([aria-disabled="true"])';
   if (snapshotTurn) {
@@ -1605,7 +1638,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
 }
 
 async function verifySavedHistory() {
-  const previous = tab.locator("model-response").nth(continuation.turns - 1).locator(replyComplete);
+  const previous = tab.locator(responseSelector).nth(continuation.turns - 1).locator(replyComplete);
   for (;;) {
     try {
       await previous.waitFor({ state: "attached", timeout: Math.min(12_000, remainingTime()) });
@@ -1768,7 +1801,7 @@ async function originalEligible(original) {
 // wait fails and one of them ran out, the request keeps its timeout
 // classification.
 async function firstCompleted(chats) {
-  const completed = chat => chat.tab.locator("model-response " + replyComplete);
+  const completed = chat => chat.tab.locator(replyComplete);
   let first;
   try {
     first = await beforeDeadline(timeout => Promise.any(chats.map(async chat => {
@@ -1803,7 +1836,7 @@ async function readReply(deadline) {
     const until = settleBy === undefined ? limit : Math.min(limit, settleBy);
     try {
       if (settleBy !== undefined) {
-        await beforeDeadline(timeout => tab.locator("model-response").nth(index).waitFor({ state: "attached", timeout }), until);
+        await beforeDeadline(timeout => tab.locator(responseSelector).nth(index).waitFor({ state: "attached", timeout }), until);
       }
       await beforeDeadline(timeout => completedReply().waitFor({ state: "attached", timeout }), until);
       const stop = tab.getByRole("button", { name: stopButton });
@@ -1826,8 +1859,8 @@ async function readReply(deadline) {
 
 function completedReply() {
   return continuation
-    ? tab.locator("model-response").nth(continuation.turns).locator(replyComplete)
-    : tab.locator("model-response " + replyComplete);
+    ? tab.locator(responseSelector).nth(continuation.turns).locator(replyComplete)
+    : tab.locator(replyComplete);
 }
 
 // A chat whose reply is not read still stops the request and starts the
@@ -1935,6 +1968,10 @@ function deferSubmit(frame) {
 // so prepareDraft compares the composer with the prompt line by line on both
 // paths. A dedicated Chromium profile's fill inserts it once.
 async function enterPrompt(editor, chat, deadline) {
+  // A restored form can still contain an unconfirmed earlier request. Preserve it.
+  if (!usingSnapshots && await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "hasDraft" }), deadline), deadline, chat)) {
+    throw conversationMismatch("existing_draft");
+  }
   if (request.dedicatedProfile) return beforeDeadline(timeout => editor.fill(request.prompt, { timeout }), deadline, chat);
   await beforeDeadline(timeout => editor.fill("", { timeout }), deadline, chat);
   await withinDeadline(() => chat.keyboard.insertText(request.prompt), deadline);
@@ -1978,7 +2015,7 @@ async function prepareDraft(editor) {
     // found here is reported with the step that entered the text. Like every
     // page read, Aside's script refusal and timeouts keep their own reasons.
     if (!request.dedicatedProfile) {
-      const entered = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "entered", prompt: request.prompt })));
+      const entered = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "entered", prompt: request.prompt, legacy: !bindEditor })));
       if (entered !== true) throw new Error("The composer does not hold the entered prompt");
     }
   }
@@ -2094,7 +2131,7 @@ globalThis.gemination = {
         await inspectChat("history");
       } else {
         step = "check_new_chat";
-        if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+        if (await tab.locator(responseSelector).count()) throw new Error("expected_new_chat");
       }
       return await prepareDraft(editor);
     } catch (error) {

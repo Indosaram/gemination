@@ -4,6 +4,7 @@ export const chatRoot = "https://gemini.google.com/u/1/app";
 export const account = "fixture@example.org";
 export const automatic = "1111111111111111";
 export const otherMode = "2222222222222222";
+export type ChatLayout = "legacy" | "sections";
 
 // Aside's refusal of page scripts while a page it filled is open, as daemon
 // builds 2.26.1205 and 2.26.1208.813 word it.
@@ -102,12 +103,23 @@ class Locator {
   evaluate(): never { return this.page.evaluate(); }
 }
 
-// A user turn as Gemini renders it: the question's lines after its
+// A legacy user turn as Gemini renders it: the question's lines after its
 // screen-reader label. A question longer than four lines is folded on screen,
 // with an expand control, yet every line stays in the document. A finished
 // response's footer is marked complete; its actions have no copy button.
-export function exchange(query: string, body: string): string {
+// The section layout uses adjacent sibling sections without legacy wrappers,
+// legacy query markup, or message-content/markdown wrappers; its action bar
+// text must never become part of the answer.
+export function exchange(query: string, body: string, layout: ChatLayout = "legacy"): string {
   const lines = query.split("\n");
+  if (layout === "sections") {
+    const rows = lines.map(s => `<p>${escapeText(s) || "<br>"}</p>`).join("");
+    return `<section data-test-id="user-query">${rows}</section>` +
+      '<section data-test-id="model-response" data-turn-status="settled">' +
+      `<div data-model-response-turn-id="response-body">${body}</div>` +
+      '<div data-testid="chat-response-action-bar"><button aria-label="Copy response"></button>' +
+      '<button aria-label="Good response"></button><span>Toolbar only</span></div></section>';
+  }
   const rows = lines.map(s => `<p class="query-text-line">${escapeText(s)}</p>`).join("");
   const label = '<span class="cdk-visually-hidden screen-reader-user-query-label">You said </span>';
   const folded = lines.length > 4;
@@ -167,6 +179,7 @@ export class FixtureBrowser {
   lostClick = false;
   neverAssigned = false;
   nextHref = chatRoot + "/posted";
+  layout: ChatLayout = "legacy";
   afterFill?: (tab: SnapshotChat) => void;
   afterClick?: (tab: SnapshotChat) => void;
   afterSnapshot?: (roots: readonly Element[]) => void;
@@ -186,14 +199,17 @@ export class SnapshotChat {
   // Aside's page.keyboard: insertText is one text input at the focused element's caret.
   readonly keyboard = { insertText: (text: string) => this.insertText(text) };
   constructor(public href: string, readonly browser: FixtureBrowser) {
+    const composer = browser.layout === "sections"
+      ? '<form><div data-test-id="prompt-input" role="textbox" aria-label="Enter a prompt for Gemini" contenteditable="true"><p><br></p></div>' +
+        '<button data-test-id="send-button" disabled>Send</button></form>'
+      : '<input-area-v2><rich-textarea><div role="textbox" aria-label="Enter a prompt for Gemini" class="ql-editor" contenteditable="true"><p><br></p></div></rich-textarea>' +
+        '<div data-test-id="send-button-container"><div class="send-button has-input submit"><button disabled>Send</button></div></div></input-area-v2>';
     this.document.body.innerHTML = `<a class="mavatar-footer-left" href="https://accounts.google.com/" aria-label="Google Account (${account})"></a>` +
       '<button data-test-id="bard-mode-menu-button" aria-label="Open the mode picker, using Fixture mode" aria-haspopup="true">' +
       '<span class="mdc-button__label"><div class="logo-pill-label-container"><span class="picker-primary-text">Fixture</span></div></span></button>' +
       '<div class="cdk-overlay-pane"></div>' +
       '<conversations-list data-test-id="all-conversations"><nav role="navigation"><div data-test-id="conversation"></div></nav></conversations-list>' +
-      `<main>${href === chatRoot ? "" : browser.previous}</main>` +
-      `<input-area-v2><rich-textarea><div role="textbox" aria-label="Enter a prompt for Gemini" class="ql-editor" contenteditable="true"><p><br></p></div></rich-textarea>` +
-      `<div data-test-id="send-button-container"><div class="send-button has-input submit"><button disabled>Send</button></div></div></input-area-v2>`;
+      `<main>${href === chatRoot ? "" : browser.previous}</main>` + composer;
     if (browser.staleDraft) this.enter(this.locator('[role="textbox"]').one(), browser.staleDraft);
   }
   url(): string { return this.href; }
@@ -264,10 +280,10 @@ export class SnapshotChat {
       this.browser.selected = choice;
       this.browser.choices.push(choice);
       menu.replaceChildren();
-    } else if (node.matches(".send-button button")) {
+    } else if (node.matches('.send-button button, button[data-test-id="send-button"]')) {
       this.browser.sends.push(this.draft);
       menu.replaceChildren();
-      main.insertAdjacentHTML("beforeend", exchange(this.draft, this.browser.body));
+      main.insertAdjacentHTML("beforeend", exchange(this.draft, this.browser.body, this.browser.layout));
       if (this.href === chatRoot && !this.browser.neverAssigned) {
         this.locator('[data-test-id="conversation"]').one().innerHTML = '<a aria-current="page" href="/app/posted">Current chat</a>';
       }
@@ -286,7 +302,7 @@ export class SnapshotChat {
   private enter(editor: Element, text: string): void {
     this.draft = text;
     editor.innerHTML = text.split("\n").map(line => `<p>${escapeText(line) || "<br>"}</p>`).join("");
-    const send = this.document.querySelector(".send-button button");
+    const send = this.document.querySelector('.send-button button, button[data-test-id="send-button"]');
     if (text) send?.removeAttribute("disabled");
     else send?.setAttribute("disabled", "");
   }

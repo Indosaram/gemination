@@ -1,7 +1,7 @@
 // Runs in the driver's local REPL, not in the page. Protected tabs expose the
 // visible UI through Aside's snapshots and locators; never inject page code or
 // read form values, hidden content, clipboard data or the tab's full markup.
-const snapshotEditor = 'rich-textarea .ql-editor[role="textbox"][contenteditable="true"]';
+const snapshotEditor = ':is(rich-textarea .ql-editor[role="textbox"][contenteditable="true"], [data-test-id="prompt-input"][role="textbox"][contenteditable="true"])';
 
 function snapshotRequire(ok) {
   if (!ok) throw new Error("aside_scripts_blocked");
@@ -52,6 +52,7 @@ async function snapshotAt(chat, expected, selector, deadline) {
   return tree;
 }
 
+
 async function snapshotAction(chat, target, action, expected, deadline, validate) {
   if (target.beforeSnapshot) await target.beforeSnapshot();
   const before = await snapshotIdentity(chat, deadline, expected);
@@ -75,6 +76,12 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
   snapshotRequire(snapshotAddress(chat, expected) === before.href && await located.count() === count);
   // Only picker input issued by restoration can outlive cancellation. An
   // ordinary action already waiting on a ref must not gain that permission.
+  if (action === "fill" && await ref.getAttribute("data-test-id", { timeout: remainingTime(deadline) }) === "prompt-input") {
+    // The section layout's editor is not Quill. Do not overwrite a draft whose
+    // earlier request was never confirmed; legacy Quill keeps its fill behavior.
+    const draft = await ref.innerText({ timeout: remainingTime(deadline) });
+    if (typeof draft !== "string" || draft.trim() !== "") throw conversationMismatch("existing_draft");
+  }
   active(target.forRestore);
   const timeout = remainingTime(deadline);
   try {

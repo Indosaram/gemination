@@ -104,7 +104,7 @@ function chatTurns(): ChatTurns {
     },
     // Self-contained: driver-process tests serialize this fixture into the mock Aside.
     ask(prompt: string) {
-      chat.add({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: prompt }], matches: selector => selector === "user-query",
+      chat.add({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: prompt }], matches: selector => selector.split(", ").includes("user-query"),
         querySelectorAll: () => [], getClientRects: () => [{ width: 120, height: 20 }],
         // A turn the document removed is no longer connected.
         get isConnected() { return chat.nodes.includes(this); } });
@@ -119,6 +119,7 @@ function chatTurns(): ChatTurns {
         querySelectorAll: selector => selector === "message-content .markdown" ? [block()] : [] });
     },
     select(selector: string, ownerDocument: object): object[] | undefined {
+      selector = selector.replace(/, section\[data-test-id="(?:user-query|model-response)"\]/g, "");
       if (selector === "model-response" || selector === "user-query") return chat.nodes.filter(turn => turn.matches(selector));
       if (selector === "user-query, model-response") return chat.nodes;
       if (!selector.includes("recaptcha")) return undefined;
@@ -478,7 +479,7 @@ test.each([
         waitFor: () => fail("account"), count: () => 0,
         getAttribute: () => "Google Account: Example (" + email + ")",
       }),
-      getByRole: () => ({ waitFor: () => fail("editor"), fill: () => fail("fill") }),
+      getByRole: () => ({ ...enteredComposer, waitFor: () => fail("editor"), fill: () => fail("fill") }),
     }),
     closeTab: () => { closed++; },
   };
@@ -724,7 +725,7 @@ test.each([
             if (sent && selector.includes("response-footer")) now = 109_500;
             if (sent && step === "waitFor" && selector.includes("mavatar")) timedOut(step, timeout);
           },
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: (_name: string, options?: { timeout?: number }) => {
             if (sent && step === "getAttribute") timedOut(step, options?.timeout);
             return "Google Account: Example (" + email + ")";
@@ -767,7 +768,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
         goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -889,7 +890,7 @@ async function renderedReply(root: FakeElement): Promise<string> {
           } }),
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -1002,7 +1003,7 @@ test.each([
         }),
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -1133,7 +1134,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
               getClientRects: () => [{ width: 40, height: 20 }] }];
           }
         }
-        if (!first && selector === "user-query" && turnScanDelay) {
+        if (!first && selector.startsWith("user-query, section") && !selector.includes("model-response") && turnScanDelay) {
           now += turnScanDelay;
           turnScanDelay = 0;
         }
@@ -1227,7 +1228,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             timeouts.push(timeout);
             return expire(timeout, `Locator@${selector} to be visible`);
           },
-          count: () => selector === "model-response" ? responseCount()
+          count: () => selector.startsWith("model-response,") ? responseCount()
             : !selector.includes("response-footer") ? 0
             : first && tieReadHangs ? new Promise<number>(() => {}) : Number(toolbarShown()),
           getAttribute: () => "Google Account: Example (" + email + ")",
@@ -2464,7 +2465,7 @@ function pickerPage({
         querySelectorAll(selector: string): object[] {
           if (selector.startsWith("a.mavatar-footer-left")) return [{ getAttribute: accountLabel }];
           // Gemini shows its response after the user turn it sent.
-          if ((selector === "model-response" || selector === "user-query, model-response") &&
+          if ((selector.startsWith("model-response,") || selector.includes(", model-response,")) &&
               responseCount() && !chat.select("model-response", pickerDocument)!.length) {
             chat.answer(() => answer() ?? "");
           }
@@ -2650,7 +2651,7 @@ function pickerPage({
               return promise;
             }
           },
-          count: () => selector === "model-response" ? responseCount() : 0,
+          count: () => selector.startsWith("model-response,") ? responseCount() : 0,
           getAttribute: (_name: string, options?: { timeout: number }) => {
             if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
               delayPreparation("account label", options?.timeout);
@@ -2762,6 +2763,7 @@ type HistoryView = {
   sendVisible: boolean; challenge: boolean; onNavigate?: (next: string, commit: () => void) => void;
   pickerCovered?: boolean;
   editorHidden?: boolean;
+  formEditor?: boolean;
   foreignSendButton?: boolean;
   withoutComposerOwner?: boolean;
   editorReadOnly?: boolean;
@@ -2949,6 +2951,7 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector.includes("recaptcha")) {
           return view.challenge ? [{ ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
         }
+        selector = selector.replace(/, section\[data-test-id="(?:user-query|model-response)"\]/g, "");
         if (selector === "model-response") return responsesOf(transcript).map(turnNode);
         if (selector === "user-query") return transcript.filter(block => block.tag === "user-query");
         if (selector === "user-query, model-response") return transcript.map(turnNode);
@@ -2971,9 +2974,11 @@ function historyPage(options: HistoryFixture = {}) {
     const makeEditor = () => ({
       ownerDocument: doc,
       get isContentEditable() { return !view.editorReadOnly; },
+      get textContent() { return view.prompt; },
       parentElement: editorContainer,
       classList: { contains: (name: string) => name === "ql-editor" },
       closest(selector: string) {
+        if (view.formEditor && selector === "form") return composer;
         if (!view.withoutComposerOwner && selector.includes("input-area-v2")) return composer;
         return view.editorHidden && selector.includes("aria-hidden") ? composer : null;
       },
@@ -3013,7 +3018,7 @@ function historyPage(options: HistoryFixture = {}) {
         return snapshot;
       },
       locator(selector: string) {
-        if (selector === "model-response") return {
+        if (selector.startsWith("model-response,")) return {
           count: () => responsesOf(transcript).length,
           nth: (index: number) => ({
             waitFor: ({ timeout }: { timeout: number }) => {
@@ -3103,6 +3108,14 @@ test.each([
     expect({ draft: page.view.prompt, sends: page.trace.sends }).toEqual({ draft: prompt, sends: [fresh ? primary.id : quick.id] });
   },
 );
+
+test.each([true, false])("a restored form draft survives a new request without a send (bound %s)", async bound => {
+  const page = historyPage({ fresh: true, includeConversation: bound, staleDraft: "unfinished question" });
+  page.view.formEditor = true;
+  await pageScript.runInNewContext(page.state);
+  await expect(page.state.gemination!.prepare()).rejects.toThrow("conversation_mismatch");
+  expect({ draft: page.view.prompt, sends: page.trace.sends }).toEqual({ draft: "unfinished question", sends: [] });
+});
 
 // One text input reads nothing back, as Aside's fill did. An unbound request
 // has no other draft check before Send, and a bound one stops at the step that
@@ -4085,7 +4098,7 @@ test.each(["another prompt", "fixture report", "fixture"])("reads a plain reques
       } }),
       locator: (selector: string) => ({
         waitFor: () => {},
-        count: () => Number(sent && selector === "model-response"),
+        count: () => Number(sent && selector.startsWith("model-response,")),
         getAttribute: () => label,
       }),
       getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
