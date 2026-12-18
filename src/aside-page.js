@@ -322,9 +322,9 @@ function checkLabel(label) {
 // never names this account still ends the request with account_mismatch.
 async function settleAccountLink(until, deadline) {
   const address = ("(" + request.email + ")").replace(/["\\]/g, "\\$&");
-  const sidebar = `a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]`;
-  const top = headerAccount.split(", ").map(selector => selector + `[aria-label*="${address}"]`);
-  const named = firstVisibleAccount(tab, [sidebar, ...top].join(", "));
+  const sidebar = `:is(${sidebarAccount}):is([aria-label$="${address}"], [aria-label*="${address},"], [aria-labelledby])`;
+  const top = headerAccount + `[aria-label*="${address}"]`;
+  const named = firstVisibleAccount(tab, sidebar + ", " + top);
   const wait = Math.min(until - Date.now(), remainingTime(deadline));
   if (wait <= 0) return false;
   try {
@@ -347,16 +347,11 @@ async function readAccountLocatorLabel(account, deadline, chat, settleUntil, hea
   const attribute = name => beforeDeadline(timeout => account.getAttribute(name, {
     timeout: account.filter ? Math.min(accountObservationMs, timeout) : timeout,
   }), deadline, chat);
-  const addressLabel = async () => {
-    const raw = await attribute("aria-label");
-    if (!header) return raw;
-    const label = headerLabel(raw);
-    if (!label) throw new Error("account_mismatch");
-    return label;
-  };
-  let direct = await addressLabel();
-  if (!account.filter && direct && /\(([^()\s]+@[^()\s]+)\)\s*$/.test(direct)) return direct;
-  const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
+  let direct = await attribute("aria-label");
+  if (!account.filter && direct) {
+    const identity = accountIdentity(direct, [], header);
+    if (identity.label || identity.conflict) return identity.label;
+  }
   const unsafeScope = id => 'user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
   const resolveOnce = async () => {
     const rawIds = await attribute("aria-labelledby");
@@ -372,15 +367,7 @@ async function readAccountLocatorLabel(account, deadline, chat, settleUntil, hea
       const text = ((await beforeDeadline(timeout => item.textContent({ timeout: Math.min(accountObservationMs, timeout) }), deadline, chat)) ?? "").replace(/\s+/g, " ").trim();
       if (text) parts.push(text);
     }
-    const references = [...parts, parts.join(" ")];
-    const candidates = [...(header ? references.map(headerLabel) : references), direct].filter(Boolean);
-    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-    if (emails.length > 1) return { label: null, conflict: true };
-    return {
-      label: candidates.find(emailOf) ?? (parts.join(" ") || direct),
-      email: emails[0],
-      conflict: false,
-    };
+    return accountIdentity(direct, parts, header);
   };
   let observed = await resolveOnce();
   while (settleUntil !== undefined && !observed.conflict && observed.email !== request.email) {
@@ -389,7 +376,7 @@ async function readAccountLocatorLabel(account, deadline, chat, settleUntil, hea
     await new Promise(resolve => setTimeout(resolve, wait));
     checkGooglePage(chat.url());
     remainingTime(deadline);
-    direct = await addressLabel();
+    direct = await attribute("aria-label");
     observed = await resolveOnce();
   }
   return observed.label;

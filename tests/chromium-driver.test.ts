@@ -16,7 +16,7 @@ const html = await Bun.file(join(import.meta.dir, "fixtures/chromium-chat.html")
 const second = { id: "2222222222222222", label: "Second" };
 const first = { id: "1111111111111111", label: "First" };
 const email = "fixture@example.test";
-type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out" | "korean-labelledby-rerender";
+type Screen = "chat" | "other account" | "sorry" | "captcha" | "verification" | "signed out" | "korean-labelledby-rerender" | "plain-account-link";
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -33,7 +33,7 @@ function fixtureLaunch(binary: string, dir: string, headless: boolean) {
 
 // Fulfill *every* page request locally before DNS/TLS, including redirects
 // and subresources. No test origin/extra flags can be selected by a gateway.
-function interceptLocalPages(screen: Screen = "chat") {
+function interceptLocalPages(screen: Screen = "chat", viewport?: { width: number; height: number }) {
   const events: string[] = [];
   const navigate = ChromiumTab.prototype.navigate;
   const intercept = spyOn(ChromiumTab.prototype, "navigate").mockImplementation(async function(this: ChromiumTab, url) {
@@ -41,6 +41,16 @@ function interceptLocalPages(screen: Screen = "chat") {
     const body = screen === "other account" ? html.replace(email, "wrong@example.test")
       : screen === "captcha" ? html.replace('<div id="turns">', '<form id="captcha-form">Verify</form><div id="turns">')
       : screen === "signed out" ? '<a href="https://accounts.google.com/ServiceLogin">Sign in</a>'
+      : screen === "plain-account-link" ? html.replace(
+          `<a class="mavatar-footer-left" aria-label="Google Account: Fixture (${email})" href="https://accounts.google.com/">Fixture account</a>`,
+          `<div id="gb" hidden><a role="button" aria-label="Other (other@example.org)" href="https://accounts.google.com/SignOutOptions">Account</a></div>
+           <a id="footer" href="https://accounts.google.com/SignOutOptions" aria-labelledby="name tier"
+              style="position:fixed;left:0;bottom:0;width:232px;height:37px"><span id="name">Google 계정: Fixture (${email})</span><span id="tier">Ultra</span></a>
+           <script>
+             const box = s => { const el = document.querySelector(s); return el.offsetWidth + 'x' + el.offsetHeight; };
+             console.log('fixture viewport ' + innerWidth + 'x' + innerHeight + ' header ' + box('#gb a') + ' link ' + box('#footer'));
+           </script>`,
+        )
       : screen === "korean-labelledby-rerender" ? html
         .replace(
           `<a class="mavatar-footer-left" aria-label="Google Account: Fixture (${email})" href="https://accounts.google.com/">Fixture account</a>`,
@@ -65,6 +75,7 @@ function interceptLocalPages(screen: Screen = "chat") {
     });
     await tab.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await tab.send("Runtime.enable");
+    if (viewport) await tab.send("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: 1, mobile: false });
     await navigate.call(tab, screen === "sorry" ? "https://www.google.com/sorry/index" : screen === "verification" ? "https://accounts.google.com/signin/challenge" : url);
   });
   return { events, [Symbol.dispose]: () => intercept.mockRestore() };
@@ -185,6 +196,18 @@ for (const kind of kinds) {
       await removeMockCliDir(dir);
     }
   }, 60_000);
+  test.each([[1280, 700], [1280, 800], [1920, 1080]] as const)(
+    `${kind}: a visible footer link with a hidden Google bar sends once at %dx%d`, async (width, height) => {
+      const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-footer-"));
+      using fixture = interceptLocalPages("plain-account-link", { width, height });
+      const session = new ChromiumSession(fixtureLaunch(executable, dir, headless), email);
+      try {
+        const reply = await runDriver({ prompt: "footer turn", allowResend: false, minSendIntervalMs: 0,
+          cooldownPath: join(dir, "cooldown") }, AbortSignal.timeout(15_000), session);
+        expect(reply).toMatchObject({ text: "Read: footer turn", sends: 1 });
+        expect(fixture.events).toEqual([`fixture viewport ${width}x${height} header 0x0 link 232x37`, "fixture send " + first.id]);
+      } finally { await removeMockCliDir(dir); }
+    }, 20_000);
   test(`${kind}: resolves Korean aria-labelledby account links and re-rendered tool-less fresh turns`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "gemination-cdp-ko-"));
     const launch = fixtureLaunch(executable, dir, headless);

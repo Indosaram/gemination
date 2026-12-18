@@ -2012,6 +2012,7 @@ type SimpleSelector = {
   tag?: string;
   readonly ids: string[];
   readonly classes: string[];
+  readonly groups: { negate: boolean; selectors: ComplexSelector[] }[];
   readonly attributes: { readonly name: string; readonly op?: string; readonly value?: string }[];
 };
 // combinators[i] joins parts[i] and parts[i + 1].
@@ -2063,7 +2064,7 @@ function pickerPage({
 
   // Parses the selector syntax the page uses: type, #id, .class and [name],
   // [name="v"], [name^="v"], [name$="v"] or [name*="v"] compounds joined by descendant or child
-  // combinators, in a comma-separated list. Anything else fails the test.
+  // combinators, with * and :is()/:not() groups. Anything else fails the test.
   function parseSelectorList(list: string): ComplexSelector[] {
     const known = parsedSelectors.get(list);
     if (known) return known;
@@ -2078,11 +2079,11 @@ function pickerPage({
       compound = undefined;
       combinator = undefined;
     };
-    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\$=|\*=|=)"([^"]*)")?\]/y;
+    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\$=|\*=|=)"([^"]*)")?\]|:(is|not)\(/y;
     while (pattern.lastIndex < list.length) {
       const match = pattern.exec(list);
       if (!match) throw new Error("unsupported selector: " + list);
-      const [, comma, child, space, tag, id, className, name, op, value] = match;
+      const [, comma, child, space, tag, id, className, name, op, value, group] = match;
       if (comma !== undefined) {
         close();
         result.push(complex);
@@ -2094,8 +2095,22 @@ function pickerPage({
         close();
         combinator ??= " ";
       } else {
-        compound ??= { ids: [], classes: [], attributes: [] };
-        if (tag) compound.tag = tag.toLowerCase();
+        compound ??= { ids: [], classes: [], attributes: [], groups: [] };
+        if (group) {
+          const start = pattern.lastIndex;
+          const delimiters = /"(?:\\.|[^"\\])*"|[()]/g;
+          delimiters.lastIndex = start;
+          let depth = 1;
+          while (depth) {
+            const token = delimiters.exec(list)?.[0];
+            if (!token) throw new Error("unterminated selector: " + list);
+            if (token === "(") depth++;
+            if (token === ")") depth--;
+          }
+          pattern.lastIndex = delimiters.lastIndex;
+          compound.groups.push({ negate: group === "not", selectors: parseSelectorList(list.slice(start, pattern.lastIndex - 1)) });
+        }
+        if (tag && tag !== "*") compound.tag = tag.toLowerCase();
         if (id) compound.ids.push(id);
         if (className) compound.classes.push(className);
         if (name) compound.attributes.push({ name, op, value });
@@ -2110,6 +2125,7 @@ function pickerPage({
   function compoundMatches(node: PickerNode, simple: SimpleSelector): boolean {
     if (simple.tag !== undefined && node.tag !== simple.tag) return false;
     if (simple.ids.some(id => node.id !== id)) return false;
+    if (simple.groups.some(group => group.selectors.some(s => complexMatches(node, s)) === group.negate)) return false;
     if (simple.classes.some(name => !node.classList.contains(name))) return false;
     return simple.attributes.every(({ name, op, value = "" }) => {
       const actual = node.getAttribute(name);

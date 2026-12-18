@@ -372,7 +372,7 @@ bun run provider serve
 
 계정 값은 본인의 것으로 바꾸고, API 키는 서버와 클라이언트 실행 환경에 같은 값을 설정하세요. PowerShell에서는 `$env:변수명 = '값'`으로 설정합니다. `--config-dir` 또는 Gemination의 `--profile`을 사용한다면 빌드와 실행에 같은 옵션을 주세요.
 
-Gemination은 요청용 탭을 1280×900으로 열고 사이드바나 상단 Google 계정 버튼의 이메일을 확인합니다. 두 곳에 서로 다른 계정이 보이면 전송을 중단합니다. 보호 모드에서 새 대화의 대화 목록이 보이지 않아 전송을 확인할 수 없을 때도 보내지 않습니다.
+Gemination은 요청용 탭을 1280×900으로 열고 화면에 보이는 Google 계정 메뉴에서 이메일을 확인합니다. 상단 버튼이 숨겨져 있어도 왼쪽 아래 계정 링크를 인식합니다. 계정을 확인할 수 없거나 표시된 이메일이 서로 다르면 전송하지 않습니다. 보호 모드에서 새 대화를 시작할 때는 메시지가 전송될 위치를 확인할 수 있도록 대화 목록도 보여야 합니다.
 
 서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. 별도 설정이 없으면 `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요. Gemini 응답이 시간 안에 끝나지 않으면 504 `browser_timeout`을 반환합니다. 브라우저 세션이 실패한 응답(`browser_failed`, `browser_timeout`, `browser_canceled`, `invalid_browser_tool_reply`, 처리 중일 때의 429 `browser_busy`)에는 `X-Should-Retry: false`를 붙입니다. 프롬프트가 이미 전송됐을 수 있으므로 클라이언트가 자동으로 다시 보내지 않게 하려는 것입니다.
 
