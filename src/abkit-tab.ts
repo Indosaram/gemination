@@ -48,6 +48,7 @@ export class AbkitTab implements LocatorTab {
   private origin?: string;
   private seen = 0;
   private lastCommit = 0;
+  private lastLoad = 0;
   private lastFailure = 0;
   private closed = false;
   private gone = false;
@@ -107,6 +108,7 @@ export class AbkitTab implements LocatorTab {
         this.origin = origin;
         observeRefusal(this.account, href);
       } else if (event.type === "url" && href !== undefined && origin !== undefined && origin === this.origin) this.address = href;
+      else if (event.type === "loaded") this.lastLoad = event.seq;
       else if (event.type === "failed") this.lastFailure = event.seq;
     }
     for (const wake of this.waiters) wake();
@@ -135,9 +137,12 @@ export class AbkitTab implements LocatorTab {
     this.available();
     const mark = this.seen;
     await this.host.call("goto", { block: this.block, url });
-    await this.until(() => this.lastCommit > mark || this.lastFailure > mark || this.gone);
-    if (this.lastCommit <= mark) throw new BrowserDriverError("browser_session_failed");
+    // A committed URL proves the address, not that WebKit's new document
+    // can run a locator. Never replay an evaluation that may have mutated it.
+    await this.until(() => this.gone || this.account.refusal.reason !== undefined ||
+      this.lastFailure > mark || (this.lastCommit > mark && this.lastLoad > this.lastCommit));
     this.available();
+    if (this.lastFailure > this.lastCommit || this.lastLoad <= this.lastCommit) throw new BrowserDriverError("browser_session_failed");
   }
 
   async snapshot() {

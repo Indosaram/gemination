@@ -31,10 +31,51 @@ function displayed(element: Element): boolean {
     !(element.getAttribute("style") ?? "").split(";").some(rule => rule.trim() === "width: 0");
 }
 
+// Chrome's innerText line layout: br contributes a line break among its
+// siblings, block elements break lines, and paragraphs/headings add a blank
+// line around themselves. Empty blocks do not add a line.
+const blockElements: Record<string, true> = {
+  address: true, article: true, aside: true, blockquote: true, dd: true, div: true, dl: true, dt: true, fieldset: true,
+  figcaption: true, figure: true, footer: true, form: true, h1: true, h2: true, h3: true, h4: true, h5: true, h6: true,
+  header: true, hr: true, li: true, main: true, nav: true, ol: true, p: true, pre: true, section: true, table: true,
+  tbody: true, td: true, tfoot: true, th: true, thead: true, tr: true, ul: true,
+};
+const spacedBlocks: Record<string, true> = { h1: true, h2: true, h3: true, h4: true, h5: true, h6: true, p: true };
+
 function shownText(node: Node): string {
   if (node.nodeType === 3) return node.textContent ?? "";
   if (node.nodeType !== 1 || (node as Element).matches(unrendered)) return "";
-  return Array.from(node.childNodes, shownText).join("");
+  return shownInnerText(node as Element);
+}
+
+function shownInnerText(element: Element): string {
+  const parts: { readonly text: string; readonly block: boolean; readonly spaced: boolean }[] = [];
+  for (const child of Array.from(element.childNodes)) {
+    if (child.nodeType === 3) {
+      parts.push({ text: child.textContent ?? "", block: false, spaced: false });
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const node = child as Element;
+    if (node.matches(unrendered)) continue;
+    if (node.localName === "br") {
+      parts.push({ text: "\n", block: false, spaced: false });
+      continue;
+    }
+    const tag = node.localName.toLowerCase();
+    const block = blockElements[tag] === true;
+    const text = shownInnerText(node);
+    if (block && text === "") continue;
+    parts.push({ text, block, spaced: block && spacedBlocks[tag] === true });
+  }
+  let out = "";
+  let previous: { readonly block: boolean; readonly spaced: boolean } | undefined;
+  for (const part of parts) {
+    if (previous && (previous.block || part.block)) out += "\n".repeat(previous.spaced || part.spaced ? 2 : 1);
+    out += part.text;
+    previous = part;
+  }
+  return out;
 }
 
 // Chrome's innerHTML: attribute values escape & " U+00A0 < >, text escapes
