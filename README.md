@@ -380,6 +380,8 @@ Gemination은 요청용 탭을 1280×900으로 열고 화면에 보이는 Google
 
 Gemini의 새 입력 폼에서도 전송 버튼을 확인한 뒤, 보낸 질문 바로 다음에 있는 완료된 답변의 본문만 읽습니다. 새 폼에 이전 초안이 남아 있으면 덮어쓰지 않고 `409 conversation_mismatch`로 멈춥니다. 먼저 Gemini에서 이전 질문이 전송됐는지 확인하세요.
 
+여러 줄을 보낼 때는 줄바꿈을 보존합니다. 전송 직전에 입력 내용이 바뀌면 보내지 않습니다. 답변이 늦게 나타나도 같은 질문을 다시 보내지 않고 완료를 기다립니다.
+
 `response_format`은 `text`, `json_object`, `json_schema`를 받으며 완료된 JSON 답과 함수 인자를 검증합니다. 잘못된 스키마와 지원하지 않는 키워드는 전송 전에 400으로 거절합니다. 기본 타입·범위·객체·배열 제약에 더해 `anyOf`, `oneOf`, `allOf`, `not`, 제한된 로컬 `$ref`, Go RE2 `pattern`, `uniqueItems`를 지원합니다. `format`, 외부/재귀 참조 등은 지원하지 않습니다. `strict: true`는 객체 루트와 모든 객체의 `additionalProperties: false`, 전체 속성을 포함하는 `required`를 요구합니다. 선택적인 값은 nullable로 표현하세요. 검증에 실패한 완료 출력은 502로 끝나며, strict 함수 묶음은 일부만 전달하지 않습니다. 세부 규칙과 마이그레이션은 [Provider 계약](docs/provider-contract.md)을 확인하세요.
 
 **하네스 연결 계약:** 인증된 `GET /v1/capabilities`가 브라우저 백엔드의 실제 지원 범위를 반환합니다. 함수 호출 ID는 제공한 전체 이력에서 고유해야 합니다. assistant의 호출 묶음 다음에는 각 ID의 결과를 하나씩 빠짐없이 연속해서 보내세요. 결과 순서는 자유롭고 빈 문자열도 허용합니다. 불완전한 묶음과 중복 ID는 전송 전에 400으로 거절합니다.

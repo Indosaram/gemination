@@ -366,6 +366,8 @@ Once the server is up, check the model with `omp models gemination` and select i
 
 Gemination also supports Gemini’s form layout. It reads only the completed answer immediately following the submitted question. If the form already contains a draft, Gemination preserves it and stops with `409 conversation_mismatch`. Check Gemini for the previous question before sending again.
 
+Line breaks are preserved in multiline prompts. If the draft changes before submission, Gemination stops without sending. It waits for a late answer to finish without sending the prompt again.
+
 `response_format` accepts `text`, `json_object`, and `json_schema`; completed JSON replies and function arguments are validated. Malformed schemas and unsupported keywords return 400 before dispatch. Alongside basic type, range, object, and array constraints, supported assertions include `anyOf`, `oneOf`, `allOf`, `not`, bounded local `$ref`, Go RE2 `pattern`, and `uniqueItems`. `format` and remote/recursive references are unsupported. `strict: true` requires an object root, `additionalProperties: false` on every object, and all properties in `required`; use nullable values for optional data. Invalid completed output returns 502, and an invalid strict tool batch never delivers only its valid siblings. See the [provider contract](docs/provider-contract.md) for exact rules and migration.
 
 **Harness contract:** authenticated `GET /v1/capabilities` describes the browser backend's actual support. Call IDs must be unique across the supplied history. Every assistant call batch must be followed by exactly one result per ID in a contiguous, complete batch. Result order is free and empty text is valid. Incomplete batches and duplicate IDs return 400 before dispatch.
