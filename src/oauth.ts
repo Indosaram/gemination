@@ -21,6 +21,7 @@ const MAX_PENDING_CONSENTS = 64;
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REFRESH_ROTATION_GRACE_MS = 30 * 1000;
+const ACCESS_TOKEN_ROTATION_GRACE_MS = 60 * 1000;
 const MAX_REFRESH_GRACE_ENTRIES = 128;
 const MAX_REDIRECT_URIS = 32;
 const MAX_REDIRECT_URI_LEN = 2048;
@@ -217,6 +218,7 @@ type RefreshGraceEntry = {
   readonly resource?: string;
   readonly expiresAt: number;
   readonly newRefreshHash: string;
+  readonly previousAccessHash?: string;
   readonly payload: RefreshGracePayload;
 };
 
@@ -1519,10 +1521,16 @@ export class OAuthServer {
         }
       }
 
-      // Rotate refresh token and revoke paired access token.
+      // Rotate refresh token and shorten the paired access token to a brief grace
+      // window so concurrent in-flight MCP requests using the just-rotated bearer
+      // token do not fail with 401 before the client propagates the new token.
       record.revoked = true;
-      if (record.pairedAccessHash && this.state.tokens[record.pairedAccessHash]) {
-        this.state.tokens[record.pairedAccessHash]!.revoked = true;
+      const previousAccessHash = record.pairedAccessHash;
+      if (previousAccessHash && this.state.tokens[previousAccessHash]) {
+        const paired = this.state.tokens[previousAccessHash]!;
+        if (!paired.revoked && paired.expiresAt > now) {
+          paired.expiresAt = Math.min(paired.expiresAt, now + ACCESS_TOKEN_ROTATION_GRACE_MS);
+        }
       }
       delete this.state.tokens[refreshHash];
 
@@ -1543,6 +1551,7 @@ export class OAuthServer {
         resource: record.resource,
         expiresAt: now + REFRESH_ROTATION_GRACE_MS,
         newRefreshHash: sha256Hex(issued.refreshToken),
+        previousAccessHash,
         payload,
       });
       this.recordEvent("token_refreshed", `${record.clientId} 토큰 갱신됨`, record.resource, record.clientId);
@@ -1580,8 +1589,12 @@ export class OAuthServer {
           if (
             grace.newRefreshHash === hash ||
             sha256Hex(grace.payload.access_token) === hash ||
+            grace.previousAccessHash === hash ||
             (record.kind === "refresh" && grace.clientId === record.clientId && grace.newRefreshHash === hash)
           ) {
+            if (grace.previousAccessHash && this.state.tokens[grace.previousAccessHash]) {
+              this.state.tokens[grace.previousAccessHash]!.revoked = true;
+            }
             this.refreshGrace.delete(graceKey);
           }
         }
