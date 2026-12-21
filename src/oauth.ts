@@ -1336,6 +1336,7 @@ export class OAuthServer {
     clientId: string,
     scopes: string[],
     resource: string | undefined,
+    previousAccessHash?: string,
   ): { accessToken: string; refreshToken: string; expiresIn: number } {
     const now = Date.now();
     const accessToken = `gma_${randomToken(32)}`;
@@ -1351,6 +1352,7 @@ export class OAuthServer {
       resource,
       expiresAt: now + ACCESS_TOKEN_TTL_MS,
       revoked: false,
+      previousAccessHash,
     };
     this.state.tokens[refreshHash] = {
       tokenHash: refreshHash,
@@ -1521,9 +1523,9 @@ export class OAuthServer {
         }
       }
 
-      // Rotate refresh token and shorten the paired access token to a brief grace
-      // window so concurrent in-flight MCP requests using the just-rotated bearer
-      // token do not fail with 401 before the client propagates the new token.
+      // Rotate the refresh token and shorten the paired access token to a brief
+      // grace window so requests sent with the just-rotated bearer token can
+      // finish while the client propagates the new token.
       record.revoked = true;
       const previousAccessHash = record.pairedAccessHash;
       if (previousAccessHash && this.state.tokens[previousAccessHash]) {
@@ -1534,7 +1536,7 @@ export class OAuthServer {
       }
       delete this.state.tokens[refreshHash];
 
-      const issued = this.issueTokenPair(record.clientId, record.scopes, record.resource);
+      const issued = this.issueTokenPair(record.clientId, record.scopes, record.resource, previousAccessHash);
       const payload: RefreshGracePayload = {
         access_token: issued.accessToken,
         token_type: "Bearer",
@@ -1575,10 +1577,23 @@ export class OAuthServer {
         const record = this.state.tokens[hash];
         if (!record) return;
 
+        const revokeAccessChain = (accessHash: string, seen = new Set<string>()): void => {
+          if (seen.has(accessHash)) return;
+          seen.add(accessHash);
+          const access = this.state.tokens[accessHash];
+          if (!access || access.kind !== "access") return;
+          access.revoked = true;
+          if (access.previousAccessHash) {
+            revokeAccessChain(access.previousAccessHash, seen);
+          }
+        };
+
         record.revoked = true;
-        const pairedAccess = record.pairedAccessHash && this.state.tokens[record.pairedAccessHash];
-        if (pairedAccess) pairedAccess.revoked = true;
+        if (record.kind === "refresh" && record.pairedAccessHash) {
+          revokeAccessChain(record.pairedAccessHash);
+        }
         if (record.kind === "access") {
+          revokeAccessChain(hash);
           for (const candidate of Object.values(this.state.tokens)) {
             if (candidate.pairedAccessHash === hash) {
               candidate.revoked = true;
@@ -1592,8 +1607,8 @@ export class OAuthServer {
             grace.previousAccessHash === hash ||
             (record.kind === "refresh" && grace.clientId === record.clientId && grace.newRefreshHash === hash)
           ) {
-            if (grace.previousAccessHash && this.state.tokens[grace.previousAccessHash]) {
-              this.state.tokens[grace.previousAccessHash]!.revoked = true;
+            if (grace.previousAccessHash) {
+              revokeAccessChain(grace.previousAccessHash);
             }
             this.refreshGrace.delete(graceKey);
           }

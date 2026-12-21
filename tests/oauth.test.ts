@@ -871,4 +871,55 @@ describe("OAuthServer shared state and DCR active session protection", () => {
       Date.now = realDateNow;
     }
   });
+
+  test("revokes the previous grace access token after an OAuthServer restart", async () => {
+    const cfg = { ...defaultConfig(), roots: [configDir] };
+    const runRotation = async (revokedToken: "access" | "refresh") => {
+      const clientId = await registerClient(oauth, `Restart Grace ${revokedToken}`);
+      const tokens = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+      const rotatedRes = await requestRefresh(oauth, clientId, tokens.refresh_token);
+      expect(rotatedRes.status).toBe(200);
+      const rotated = (await rotatedRes.json()) as { access_token: string; refresh_token: string };
+
+      // A new OAuthServer loses the in-memory refreshGrace map but reloads persisted token links.
+      const restarted = new OAuthServer(configDir, cfg);
+      const token = revokedToken === "access" ? rotated.access_token : rotated.refresh_token;
+      const revokeRes = await restarted.handleRevoke(
+        new Request(`${BASE_URL}/oauth/revoke`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token }).toString(),
+        }),
+      );
+      expect(revokeRes.status).toBe(200);
+      expect(restarted.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(false);
+    };
+
+    await runRotation("access");
+    await runRotation("refresh");
+  });
+
+  test("revokes every predecessor after repeated refresh rotation", async () => {
+    const clientId = await registerClient(oauth, "Repeated Grace Gemini");
+    const initial = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+    const firstResponse = await requestRefresh(oauth, clientId, initial.refresh_token);
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as { access_token: string; refresh_token: string };
+    const secondResponse = await requestRefresh(oauth, clientId, first.refresh_token);
+    expect(secondResponse.status).toBe(200);
+    const second = (await secondResponse.json()) as { access_token: string; refresh_token: string };
+
+    const restarted = new OAuthServer(configDir, { ...defaultConfig(), roots: [configDir] });
+    const revokeRes = await restarted.handleRevoke(
+      new Request(`${BASE_URL}/oauth/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: second.refresh_token }).toString(),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(restarted.verifyBearerToken(`Bearer ${initial.access_token}`, BASE_URL).ok).toBe(false);
+    expect(restarted.verifyBearerToken(`Bearer ${first.access_token}`, BASE_URL).ok).toBe(false);
+    expect(restarted.verifyBearerToken(`Bearer ${second.access_token}`, BASE_URL).ok).toBe(false);
+  });
 });
