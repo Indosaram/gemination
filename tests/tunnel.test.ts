@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -14,6 +14,7 @@ import {
   extractTailscaleFunnelUrl,
   findTailscaleBinary,
   hasTailscaleFunnelRoute,
+  inspectTailscaleFunnelRouteAsync,
   inspectTailscaleStatus,
   parseTailscaleStatusJson,
   startCloudflaredQuickTunnel,
@@ -123,6 +124,30 @@ describe("Tailscale status & URL helpers", () => {
       AllowFunnel: { "node.ts.net:443": false },
     });
     expect(hasTailscaleFunnelRoute(serveOnlyJson, 443, 3847)).toBe(false);
+  });
+
+  test("inspectTailscaleFunnelRouteAsync reports an unreadable status as unknown, not as a missing route", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-route-status-"));
+    tempDirs.push(dir);
+    const modeFile = join(dir, "mode");
+    const binary = makeTempScript("tailscale-serve-status",
+      `const modeFile = ${JSON.stringify(modeFile)};\n` + String.raw`
+import { readFileSync } from 'node:fs';
+if (process.argv.slice(2).join(' ') !== 'serve status --json') process.exit(4);
+const mode = readFileSync(modeFile, 'utf8');
+if (mode === 'fail') process.exit(1);
+if (mode === 'garbage') console.log('Tailscale.CLIError error 3');
+if (mode === 'empty') console.log('{}');
+if (mode === 'route') console.log(JSON.stringify({Foreground:{s:{Web:{'node.ts.net:443':{Handlers:{'/':{Proxy:'http://127.0.0.1:3847'}}}},AllowFunnel:{'node.ts.net:443':true}}}}));
+`);
+    const inspect = (mode: string) => {
+      writeFileSync(modeFile, mode, "utf8");
+      return inspectTailscaleFunnelRouteAsync(443, 3847, binary);
+    };
+    expect(await inspect("fail")).toMatchObject({ checked: false, active: false });
+    expect(await inspect("garbage")).toMatchObject({ checked: false, active: false });
+    expect(await inspect("empty")).toMatchObject({ checked: true, active: false });
+    expect(await inspect("route")).toMatchObject({ checked: true, active: true });
   });
 
   test("startTailscaleFunnel waits through transient NoState until Running", async () => {
@@ -596,7 +621,7 @@ describe("TunnelController watchdog", () => {
   }
 
   test("restarts when Funnel route vanishes and ignores degraded-but-alive probes", async () => {
-    let startCount = 0;
+    let restartCount = 0;
     let probeCount = 0;
     let routeActive = true;
     let threeProbesResolve: (() => void) | null = null;
@@ -621,14 +646,16 @@ describe("TunnelController watchdog", () => {
         restartCooldownMs: 0,
       },
       deps: {
-        startTailscaleFunnel: async () => {
-          startCount += 1;
-          if (startCount === 2) {
+        startTailscaleFunnel: async () => ({
+          provider: "tailscale",
+          publicUrl: "https://wd.tailnet.ts.net",
+          stop: async () => {},
+          restart: async () => {
+            restartCount += 1;
             routeActive = true;
             reconnectedResolve?.();
-          }
-          return { provider: "tailscale", publicUrl: "https://wd.tailnet.ts.net", stop: async () => {} };
-        },
+          },
+        }),
         probePublicEndpoint: async () => {
           probeCount += 1;
           if (probeCount >= 3) threeProbesResolve?.();
@@ -647,20 +674,21 @@ describe("TunnelController watchdog", () => {
       threeProbes,
       new Promise((_, reject) => setTimeout(() => reject(new Error("probe timeout")), 2_000)),
     ]);
-    expect(startCount).toBe(1);
+    expect(restartCount).toBe(0);
 
     routeActive = false;
     await Promise.race([
       reconnected,
       new Promise((_, reject) => setTimeout(() => reject(new Error("route reconnect timeout")), 2_000)),
     ]);
-    expect(startCount).toBe(2);
+    expect(restartCount).toBe(1);
     await controller.stop();
   });
 
   test("restarts after consecutive probe failures only when local /healthz is healthy", async () => {
-    let startCount = 0;
+    let restartCount = 0;
     let localHealthy = false;
+    let probeHealthy = false;
     let probeCount = 0;
     let sawSkipResolve: (() => void) | null = null;
     const sawSkip = new Promise<void>((resolve) => {
@@ -684,14 +712,21 @@ describe("TunnelController watchdog", () => {
         restartCooldownMs: 0,
       },
       deps: {
-        startTailscaleFunnel: async () => {
-          startCount += 1;
-          if (startCount === 2) reconnectedResolve?.();
-          return { provider: "tailscale", publicUrl: "https://wd2.tailnet.ts.net", stop: async () => {} };
-        },
+        startTailscaleFunnel: async () => ({
+          provider: "tailscale",
+          publicUrl: "https://wd2.tailnet.ts.net",
+          stop: async () => {},
+          restart: async () => {
+            restartCount += 1;
+            probeHealthy = true;
+            reconnectedResolve?.();
+          },
+        }),
         probePublicEndpoint: async () => {
           probeCount += 1;
-          return { ok: false, latencyMs: 0, detail: "timeout" };
+          return probeHealthy
+            ? { ok: true, status: 200, latencyMs: 1, detail: "ok" }
+            : { ok: false, latencyMs: 0, detail: "timeout" };
         },
         inspectTailscaleFunnelRoute: async () => ({ checked: true, active: true, detail: "ok" }),
         checkLocalHealthy: async () => {
@@ -709,7 +744,7 @@ describe("TunnelController watchdog", () => {
       sawSkip,
       new Promise((_, reject) => setTimeout(() => reject(new Error("skip timeout")), 2_000)),
     ]);
-    expect(startCount).toBe(1);
+    expect(restartCount).toBe(0);
     expect(probeCount).toBeGreaterThanOrEqual(2);
 
     localHealthy = true;
@@ -717,7 +752,83 @@ describe("TunnelController watchdog", () => {
       reconnected,
       new Promise((_, reject) => setTimeout(() => reject(new Error("probe reconnect timeout")), 2_000)),
     ]);
-    expect(startCount).toBe(2);
+    expect(restartCount).toBe(1);
     await controller.stop();
   });
+
+  // The watchdog ends a session whose public probes keep failing. The first
+  // reopen then fails because Tailscale is stopped. The tunnel must still come
+  // back, and the watchdog must keep probing afterwards. This runs the real
+  // reconnect loop against a fixture process, so it waits on that loop's own
+  // backoff by awaiting the state change, not a fixed delay.
+  test("recovers after a watchdog restart whose first reopen fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemination-wd-recover-"));
+    tempDirs.push(dir);
+    const file = join(dir, "calls");
+    const binary = makeTempScript("funnel-wd-recover",
+      `const file = ${JSON.stringify(file)};\n` + String.raw`
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const [command, ...args] = process.argv.slice(2);
+const previous = existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : [];
+appendFileSync(file, [command, ...args].join(' ') + '\n');
+if (command === 'status') {
+  const stopped = previous.filter(s => s === 'status --json').length === 1;
+  console.log(JSON.stringify({BackendState:stopped?'Stopped':'Running',Self:{DNSName:'test.tail999.ts.net.'}}));
+} else if (command === 'funnel') {
+  console.log('https://test.tail999.ts.net:8443/');
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+  setInterval(() => {}, 1000);
+} else process.exit(4);
+`);
+    const serverHandle = makeStubServerHandle();
+    const states: string[] = [];
+    let probeHealthy = false;
+    const restored = Promise.withResolvers<void>();
+    const probedAfterRestore = Promise.withResolvers<void>();
+    const controller = new TunnelController({
+      config: defaultConfig(),
+      configDir: dir,
+      serverHandle: serverHandle as never,
+      watchdog: {
+        enabled: true,
+        probeIntervalMs: 50,
+        consecutiveFailureLimit: 2,
+        restartCooldownMs: 60_000,
+      },
+      onStateChange(snap) {
+        if (states.at(-1) !== snap.state) states.push(snap.state);
+        if (snap.state === "error") restored.reject(new Error(`tunnel ended in error: ${snap.error}`));
+        if (states.length === 4 && snap.state === "connected") {
+          probeHealthy = true;
+          restored.resolve();
+        }
+      },
+      deps: {
+        startTailscaleFunnel: (localUrl, options) => startTailscaleFunnel(localUrl, { ...options, binary }),
+        probePublicEndpoint: async () => {
+          if (!probeHealthy) return { ok: false, latencyMs: 0, detail: "timeout" };
+          probedAfterRestore.resolve();
+          return { ok: true, status: 200, latencyMs: 1, detail: "ok" };
+        },
+        inspectTailscaleFunnelRoute: async () => ({ checked: true, active: true, detail: "ok" }),
+        checkLocalHealthy: async () => true,
+      },
+    });
+    const log = () => readFileSync(file, "utf8").trim().split("\n");
+    const status = "status --json";
+    const launch = "funnel --https=8443 " + serverHandle.localBaseUrl;
+    const url = "https://test.tail999.ts.net:8443";
+    try {
+      const snap = await controller.start({ mode: "tailscale", httpsPort: 8443, skipProbe: true, persist: false });
+      expect(snap.publicUrl).toBe(url);
+      await restored.promise;
+      await probedAfterRestore.promise;
+      expect(states).toEqual(["starting", "connected", "starting", "connected"]);
+      expect(serverHandle.getPublicBaseUrl()).toBe(url);
+      expect(log()).toEqual([status, launch, status, status, launch]);
+    } finally {
+      await controller.stop();
+    }
+  }, 15_000);
 });

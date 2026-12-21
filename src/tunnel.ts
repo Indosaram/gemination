@@ -14,6 +14,14 @@ export interface TunnelHandle {
   stop: () => Promise<void>;
 }
 
+export interface TailscaleFunnelHandle extends TunnelHandle {
+  /**
+   * Ends only the current foreground session. The handle reopens it by itself
+   * and keeps retrying until that succeeds or `stop` is called.
+   */
+  restart: () => Promise<void>;
+}
+
 export interface QuickTunnelOptions {
   binary?: string;
   timeoutMs?: number;
@@ -498,7 +506,7 @@ export interface TailscaleFunnelOptions {
 export async function startTailscaleFunnel(
   localUrl: string,
   options: TailscaleFunnelOptions = {},
-): Promise<TunnelHandle> {
+): Promise<TailscaleFunnelHandle> {
   if (options.signal?.aborted) {
     throw new Error("Tunnel startup aborted");
   }
@@ -518,8 +526,8 @@ export async function startTailscaleFunnel(
   const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
   const open = (expectedUrl?: string) => openForegroundFunnel(localUrl, binary, httpsPort, options, signal, expectedUrl);
   const first = await open();
+  let current = first;
   const serving = (async () => {
-    let current = first;
     let retryMs = 1_000;
     for (;;) {
       const since = performance.now();
@@ -549,12 +557,14 @@ export async function startTailscaleFunnel(
       lifetime.abort();
       return serving;
     },
+    restart: () => current.stop(),
   };
 }
 
 interface ForegroundFunnel {
   publicUrl: string;
   exited: Promise<number>;
+  stop: () => Promise<void>;
 }
 
 async function openForegroundFunnel(
@@ -681,7 +691,7 @@ async function openForegroundFunnel(
         }
         settled = true;
         clearTimeout(timer);
-        resolve({ publicUrl: funnelUrl, exited: proc.exited });
+        resolve({ publicUrl: funnelUrl, exited: proc.exited, stop });
       }
     };
 
@@ -799,10 +809,18 @@ export async function inspectTailscaleFunnelRouteAsync(
       new Response(proc.stdout).arrayBuffer(),
       proc.exited,
     ]);
+    // A status call that fails or prints something unreadable says nothing
+    // about the route, so report it as unknown, not as a missing route.
     if (exitCode !== 0) {
-      return { checked: true, active: false, detail: `serve status 종료 코드 ${exitCode}` };
+      return { checked: false, active: false, detail: `serve status 종료 코드 ${exitCode}` };
     }
-    const active = hasTailscaleFunnelRoute(Buffer.from(stdoutBuf).toString("utf8"), httpsPort, localPort);
+    const rawJson = Buffer.from(stdoutBuf).toString("utf8");
+    try {
+      JSON.parse(rawJson);
+    } catch {
+      return { checked: false, active: false, detail: "serve status 출력을 해석할 수 없음" };
+    }
+    const active = hasTailscaleFunnelRoute(rawJson, httpsPort, localPort);
     return {
       checked: true,
       active,
@@ -812,7 +830,7 @@ export async function inspectTailscaleFunnelRouteAsync(
     };
   } catch (err) {
     return {
-      checked: true,
+      checked: false,
       active: false,
       detail: err instanceof Error ? err.message : String(err),
     };

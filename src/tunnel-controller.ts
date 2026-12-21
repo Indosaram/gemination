@@ -8,6 +8,7 @@ import {
   startCloudflaredQuickTunnel,
   startTailscaleFunnel,
   type PublicProbeResult,
+  type TailscaleFunnelHandle,
   type TunnelHandle,
 } from "./tunnel.ts";
 import { normalizeCustomPublicUrl } from "./tunnel-selector.ts";
@@ -120,8 +121,7 @@ export class TunnelController {
   }
 
   private startTailscaleWatchdog(
-    params: StartManagedTunnelParams,
-    publicUrl: string,
+    handle: TailscaleFunnelHandle,
     httpsPort: TailscaleFunnelPort,
     myEpoch: number,
   ): void {
@@ -145,17 +145,9 @@ export class TunnelController {
       console.error(`[${new Date().toISOString()}] [tunnel-watchdog] Tailscale Funnel 재시작: ${reason}`);
       this.consecutiveProbeFailures = 0;
       this.lastRestartAt = Date.now();
-      const nextEpoch = ++this.epoch;
-      this.clearWatchdogTimer();
-      this.activeAbortController?.abort();
-      this.activeAbortController = null;
-      const run = this.transition.then(() =>
-        this.performStart(
-          { ...params, persist: false, skipPinRotate: true, openEnableUrl: false },
-          nextEpoch,
-        ),
-      );
-      this.transition = run.catch(() => this.getSnapshot());
+      // End only the current session. The handle reopens it and keeps retrying,
+      // so a reopen that fails cannot leave the tunnel without recovery.
+      void handle.restart();
     };
 
     this.probeTimer = setInterval(() => {
@@ -175,7 +167,7 @@ export class TunnelController {
           triggerRestart(route.detail);
           return;
         }
-        const result = await this.probeEndpoint(publicUrl, {
+        const result = await this.probeEndpoint(handle.publicUrl, {
           maxAttempts: 1,
           timeoutMs,
           skipDnsWait: true,
@@ -425,7 +417,7 @@ export class TunnelController {
         return this.getSnapshot();
       }
       if (connectionChanged) {
-        this.startTailscaleWatchdog(params, handle.publicUrl, httpsPort, myEpoch);
+        this.startTailscaleWatchdog(handle, httpsPort, myEpoch);
         return this.getSnapshot();
       }
       const snap: TunnelControllerSnapshot = {
@@ -435,7 +427,7 @@ export class TunnelController {
         probeStatus,
       };
       this.publish(snap);
-      this.startTailscaleWatchdog(params, handle.publicUrl, httpsPort, myEpoch);
+      this.startTailscaleWatchdog(handle, httpsPort, myEpoch);
       return snap;
     } catch (err) {
       if (isCancelled()) {
