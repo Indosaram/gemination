@@ -1456,6 +1456,9 @@ console.log("written");`;
           parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action } }));
         expect(await inspect("status")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("sample.txt") });
         expect(await inspect("diff")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("+after change") });
+        expect(
+          parseToolJson(await client.callTool({ name: "git_inspect", arguments: { action: "diff", path: join(repo, "sample.txt") } })),
+        ).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("+after change") });
         expect(existsSync(marker)).toBe(false);
       } finally {
         await close();

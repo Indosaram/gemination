@@ -13,6 +13,7 @@ import {
   extractTailscaleEnableUrl,
   extractTailscaleFunnelUrl,
   findTailscaleBinary,
+  hasTailscaleFunnelRoute,
   inspectTailscaleStatus,
   parseTailscaleStatusJson,
   startCloudflaredQuickTunnel,
@@ -93,6 +94,75 @@ describe("Tailscale status & URL helpers", () => {
   test("findTailscaleBinary honors TAILSCALE_BIN override", () => {
     const fakeBin = makeTempScript("fake-tailscale", "process.exit(0);\n");
     expect(findTailscaleBinary({ TAILSCALE_BIN: fakeBin })).toBe(fakeBin);
+  });
+
+  test("findTailscaleBinary prefers PATH CLI over macOS app bundle on darwin", () => {
+    const pathBin = makeTempScript("tailscale", "process.exit(0);\n");
+    const appBin = makeTempScript("app-tailscale", "process.exit(0);\n");
+    expect(findTailscaleBinary({ PATH: dirname(pathBin) }, "darwin", appBin)).toBe(pathBin);
+    expect(findTailscaleBinary({ PATH: "" }, "darwin", appBin)).toBe(appBin);
+    expect(findTailscaleBinary({ TAILSCALE_BIN: appBin, PATH: dirname(pathBin) }, "darwin", appBin)).toBe(appBin);
+  });
+
+  test("hasTailscaleFunnelRoute checks both top-level and Foreground entries", () => {
+    const foregroundJson = JSON.stringify({
+      Web: { "node.ts.net:4173": { Handlers: { "/": { Proxy: "http://127.0.0.1:4173" } } } },
+      Foreground: {
+        abc: {
+          Web: { "node.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:3847" } } } },
+          AllowFunnel: { "node.ts.net:443": true },
+        },
+      },
+    });
+    expect(hasTailscaleFunnelRoute(foregroundJson, 443, 3847)).toBe(true);
+    expect(hasTailscaleFunnelRoute(foregroundJson, 443, 9999)).toBe(false);
+    expect(hasTailscaleFunnelRoute(foregroundJson, 8443, 3847)).toBe(false);
+
+    const serveOnlyJson = JSON.stringify({
+      Web: { "node.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:3847" } } } },
+      AllowFunnel: { "node.ts.net:443": false },
+    });
+    expect(hasTailscaleFunnelRoute(serveOnlyJson, 443, 3847)).toBe(false);
+  });
+
+  test("startTailscaleFunnel waits through transient NoState until Running", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "gemination-ts-wait-"));
+    tempDirs.push(stateDir);
+    const countFile = join(stateDir, "count");
+    const fakeTailscale = makeTempScript(
+      "tailscale-wait-ready",
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const cmd = process.argv[2];
+if (cmd === "status") {
+  const n = existsSync(${JSON.stringify(countFile)}) ? Number(readFileSync(${JSON.stringify(countFile)}, "utf8")) : 0;
+  writeFileSync(${JSON.stringify(countFile)}, String(n + 1), "utf8");
+  if (n < 2) {
+    console.log('{"BackendState":"NoState"}');
+  } else {
+    console.log('{"BackendState":"Running","Self":{"DNSName":"ready-mac.tail999.ts.net.","CapMap":{"https":[]}}}');
+  }
+  process.exit(0);
+}
+if (cmd === "funnel") {
+  console.log("https://ready-mac.tail999.ts.net/");
+  process.on("SIGINT", () => process.exit(0));
+  process.on("SIGTERM", () => process.exit(0));
+  setInterval(() => {}, 1000);
+}
+`,
+    );
+
+    const notices: string[] = [];
+    const handle = await startTailscaleFunnel("http://127.0.0.1:3847", {
+      binary: fakeTailscale,
+      waitForReadyMs: 5_000,
+      readyPollIntervalMs: 50,
+      timeoutMs: 5_000,
+      onNotice: (msg) => notices.push(msg),
+    });
+    expect(handle.publicUrl).toBe("https://ready-mac.tail999.ts.net");
+    expect(notices.some((n) => n.includes("준비 대기"))).toBe(true);
+    await handle.stop();
   });
 
   test("TS_SOCKET is one global argument for sync and async status and funnel", async () => {
@@ -502,5 +572,152 @@ process.exit(1);
     expect(report.cfgPath).toBeTruthy();
     expect(existsSync(report.cfgPath!)).toBe(false);
     expect(existsSync(dirname(report.cfgPath!))).toBe(false);
+  });
+});
+
+describe("TunnelController watchdog", () => {
+  function makeStubServerHandle() {
+    let publicBaseUrl = "http://127.0.0.1:3847";
+    return {
+      localBaseUrl: "http://127.0.0.1:3847",
+      studioBaseUrl: "http://127.0.0.1:3848",
+      port: 3847,
+      setPublicBaseUrl(url: string) {
+        publicBaseUrl = url;
+      },
+      getPublicBaseUrl() {
+        return publicBaseUrl;
+      },
+      setRuntimeMeta() {},
+      rotatePin() {
+        return "000000";
+      },
+    };
+  }
+
+  test("restarts when Funnel route vanishes and ignores degraded-but-alive probes", async () => {
+    let startCount = 0;
+    let probeCount = 0;
+    let routeActive = true;
+    let threeProbesResolve: (() => void) | null = null;
+    const threeProbes = new Promise<void>((resolve) => {
+      threeProbesResolve = resolve;
+    });
+    let reconnectedResolve: (() => void) | null = null;
+    const reconnected = new Promise<void>((resolve) => {
+      reconnectedResolve = resolve;
+    });
+
+    const cfgDir = mkdtempSync(join(tmpdir(), "gemination-wd-route-"));
+    tempDirs.push(cfgDir);
+    const controller = new TunnelController({
+      config: defaultConfig(),
+      configDir: cfgDir,
+      serverHandle: makeStubServerHandle() as never,
+      watchdog: {
+        enabled: true,
+        probeIntervalMs: 50,
+        consecutiveFailureLimit: 2,
+        restartCooldownMs: 0,
+      },
+      deps: {
+        startTailscaleFunnel: async () => {
+          startCount += 1;
+          if (startCount === 2) {
+            routeActive = true;
+            reconnectedResolve?.();
+          }
+          return { provider: "tailscale", publicUrl: "https://wd.tailnet.ts.net", stop: async () => {} };
+        },
+        probePublicEndpoint: async () => {
+          probeCount += 1;
+          if (probeCount >= 3) threeProbesResolve?.();
+          return { ok: true, status: 200, latencyMs: 100, degraded: true, detail: "partial" };
+        },
+        inspectTailscaleFunnelRoute: async () => ({
+          checked: true,
+          active: routeActive,
+          detail: routeActive ? "ok" : "missing",
+        }),
+      },
+    });
+
+    await controller.start({ mode: "tailscale", skipProbe: true, persist: false });
+    await Promise.race([
+      threeProbes,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("probe timeout")), 2_000)),
+    ]);
+    expect(startCount).toBe(1);
+
+    routeActive = false;
+    await Promise.race([
+      reconnected,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("route reconnect timeout")), 2_000)),
+    ]);
+    expect(startCount).toBe(2);
+    await controller.stop();
+  });
+
+  test("restarts after consecutive probe failures only when local /healthz is healthy", async () => {
+    let startCount = 0;
+    let localHealthy = false;
+    let probeCount = 0;
+    let sawSkipResolve: (() => void) | null = null;
+    const sawSkip = new Promise<void>((resolve) => {
+      sawSkipResolve = resolve;
+    });
+    let reconnectedResolve: (() => void) | null = null;
+    const reconnected = new Promise<void>((resolve) => {
+      reconnectedResolve = resolve;
+    });
+
+    const cfgDir = mkdtempSync(join(tmpdir(), "gemination-wd-probe-"));
+    tempDirs.push(cfgDir);
+    const controller = new TunnelController({
+      config: defaultConfig(),
+      configDir: cfgDir,
+      serverHandle: makeStubServerHandle() as never,
+      watchdog: {
+        enabled: true,
+        probeIntervalMs: 50,
+        consecutiveFailureLimit: 2,
+        restartCooldownMs: 0,
+      },
+      deps: {
+        startTailscaleFunnel: async () => {
+          startCount += 1;
+          if (startCount === 2) reconnectedResolve?.();
+          return { provider: "tailscale", publicUrl: "https://wd2.tailnet.ts.net", stop: async () => {} };
+        },
+        probePublicEndpoint: async () => {
+          probeCount += 1;
+          return { ok: false, latencyMs: 0, detail: "timeout" };
+        },
+        inspectTailscaleFunnelRoute: async () => ({ checked: true, active: true, detail: "ok" }),
+        checkLocalHealthy: async () => {
+          if (!localHealthy) {
+            sawSkipResolve?.();
+            return false;
+          }
+          return true;
+        },
+      },
+    });
+
+    await controller.start({ mode: "tailscale", skipProbe: true, persist: false });
+    await Promise.race([
+      sawSkip,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("skip timeout")), 2_000)),
+    ]);
+    expect(startCount).toBe(1);
+    expect(probeCount).toBeGreaterThanOrEqual(2);
+
+    localHealthy = true;
+    await Promise.race([
+      reconnected,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("probe reconnect timeout")), 2_000)),
+    ]);
+    expect(startCount).toBe(2);
+    await controller.stop();
   });
 });

@@ -39,6 +39,7 @@ describe("service keepAwake & --no-load", () => {
     expect(plistTrue).toContain("<string>--no-prompt</string>");
     expect(plistTrue).toContain("<string>--tunnel</string>");
     expect(plistTrue).toContain("<string>tailscale</string>");
+    expect(plistTrue).toContain("<key>ThrottleInterval</key>\n    <integer>5</integer>");
     expect(plistTrue).not.toContain("--no-caffeinate");
 
     const plistDefault = renderLaunchAgentPlist({
