@@ -1214,10 +1214,21 @@ export function createGeminationMcpServer(
     },
     ({ path, action, limit, staged }) =>
       runTool("git_inspect", `git ${action} ${path ?? "."}`, async () => {
-        const repoDir = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
+        const repoPath = resolveSafePath(path ?? ctx.defaultCwd, ctx.config.roots, ctx.defaultCwd, {
           readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
+        let repoDir = repoPath;
+        try {
+          if (statSync(repoPath).isFile()) {
+            repoDir = dirname(repoPath);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return errorResult(`Path does not exist: ${repoPath}`);
+          }
+          throw err;
+        }
         const git = await openWorkspaceGit(repoDir, ctx, 15_000);
         if (!git) return errorResult("No Git working tree is available in the requested folder");
         const result = await git.read({ action, limit, staged });

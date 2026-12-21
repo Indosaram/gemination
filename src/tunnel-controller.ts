@@ -3,10 +3,12 @@ import type { GeminationHttpServerHandle } from "./http-server.ts";
 import { openInBrowser } from "./setup-wizard.ts";
 import {
   extractTailscaleEnableUrl,
+  inspectTailscaleFunnelRouteAsync,
   probePublicEndpoint,
   startCloudflaredQuickTunnel,
   startTailscaleFunnel,
   type PublicProbeResult,
+  type TailscaleFunnelHandle,
   type TunnelHandle,
 } from "./tunnel.ts";
 import { normalizeCustomPublicUrl } from "./tunnel-selector.ts";
@@ -27,10 +29,47 @@ export interface StartManagedTunnelParams {
   mode: TunnelMode;
   publicUrl?: string;
   httpsPort?: TailscaleFunnelPort;
+  waitForReadyMs?: number;
   skipProbe?: boolean;
   persist?: boolean;
   openEnableUrl?: boolean;
   skipPinRotate?: boolean;
+}
+
+export interface TunnelWatchdogOptions {
+  enabled?: boolean;
+  probeIntervalMs?: number;
+  probeTimeoutMs?: number;
+  consecutiveFailureLimit?: number;
+  restartCooldownMs?: number;
+}
+
+export interface TunnelControllerDeps {
+  startTailscaleFunnel?: typeof startTailscaleFunnel;
+  probePublicEndpoint?: typeof probePublicEndpoint;
+  inspectTailscaleFunnelRoute?: typeof inspectTailscaleFunnelRouteAsync;
+  checkLocalHealthy?: (localBaseUrl: string) => Promise<boolean>;
+}
+
+const DEFAULT_PROBE_INTERVAL_MS = 30_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 6_000;
+const DEFAULT_CONSECUTIVE_FAILURE_LIMIT = 3;
+const DEFAULT_RESTART_COOLDOWN_MS = 120_000;
+
+async function defaultCheckLocalHealthy(localBaseUrl: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const res = await fetch(`${localBaseUrl.replace(/\/+$/, "")}/healthz`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    return res.status === 200;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class TunnelController {
@@ -42,12 +81,22 @@ export class TunnelController {
   });
   private epoch = 0;
   private snapshot: TunnelControllerSnapshot;
+  private probeTimer: ReturnType<typeof setInterval> | null = null;
+  private probeInFlight = false;
+  private consecutiveProbeFailures = 0;
+  private lastRestartAt = 0;
+  private readonly startTailscale: typeof startTailscaleFunnel;
+  private readonly probeEndpoint: typeof probePublicEndpoint;
+  private readonly inspectFunnelRoute: typeof inspectTailscaleFunnelRouteAsync;
+  private readonly checkLocalHealthy: (localBaseUrl: string) => Promise<boolean>;
 
   constructor(
     private readonly options: {
       config: GeminationConfig;
       configDir: string;
       serverHandle: GeminationHttpServerHandle;
+      watchdog?: TunnelWatchdogOptions;
+      deps?: TunnelControllerDeps;
       onPersistConfig?: () => void;
       onStateChange?: (snap: TunnelControllerSnapshot) => void;
     },
@@ -57,6 +106,107 @@ export class TunnelController {
       mode: options.config.tunnelMode ?? (options.config.publicUrl ? "custom" : "none"),
       publicUrl: options.config.publicUrl,
     };
+    this.startTailscale = options.deps?.startTailscaleFunnel ?? startTailscaleFunnel;
+    this.probeEndpoint = options.deps?.probePublicEndpoint ?? probePublicEndpoint;
+    this.inspectFunnelRoute = options.deps?.inspectTailscaleFunnelRoute ?? inspectTailscaleFunnelRouteAsync;
+    this.checkLocalHealthy = options.deps?.checkLocalHealthy ?? defaultCheckLocalHealthy;
+  }
+
+  private clearWatchdogTimer(): void {
+    if (this.probeTimer) {
+      clearInterval(this.probeTimer);
+      this.probeTimer = null;
+    }
+    this.probeInFlight = false;
+  }
+
+  private startTailscaleWatchdog(
+    handle: TailscaleFunnelHandle,
+    httpsPort: TailscaleFunnelPort,
+    myEpoch: number,
+  ): void {
+    if (!this.options.watchdog?.enabled || myEpoch !== this.epoch) return;
+    this.clearWatchdogTimer();
+    const intervalMs = Math.max(50, this.options.watchdog.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS);
+    const timeoutMs = Math.max(200, this.options.watchdog.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS);
+    const failureLimit = Math.max(1, this.options.watchdog.consecutiveFailureLimit ?? DEFAULT_CONSECUTIVE_FAILURE_LIMIT);
+    const cooldownMs = Math.max(0, this.options.watchdog.restartCooldownMs ?? DEFAULT_RESTART_COOLDOWN_MS);
+    const localPort = this.options.serverHandle.port;
+
+    const triggerRestart = (reason: string): void => {
+      if (myEpoch !== this.epoch) return;
+      const elapsed = Date.now() - this.lastRestartAt;
+      if (this.lastRestartAt > 0 && elapsed < cooldownMs) {
+        console.error(
+          `[${new Date().toISOString()}] [tunnel-watchdog] 재시작 쿨다운 중 (${Math.ceil((cooldownMs - elapsed) / 1000)}초 남음)`,
+        );
+        return;
+      }
+      console.error(`[${new Date().toISOString()}] [tunnel-watchdog] Tailscale Funnel 재시작: ${reason}`);
+      this.consecutiveProbeFailures = 0;
+      this.lastRestartAt = Date.now();
+      // End only the current session. The handle reopens it and keeps retrying,
+      // so a reopen that fails cannot leave the tunnel without recovery.
+      void handle.restart();
+    };
+
+    this.probeTimer = setInterval(() => {
+      if (
+        myEpoch !== this.epoch
+        || !this.activeHandle
+        || this.snapshot.state !== "connected"
+        || this.probeInFlight
+      ) {
+        return;
+      }
+      this.probeInFlight = true;
+      void (async () => {
+        const route = await this.inspectFunnelRoute(httpsPort, localPort);
+        if (myEpoch !== this.epoch) return;
+        if (route.checked && !route.active) {
+          triggerRestart(route.detail);
+          return;
+        }
+        const result = await this.probeEndpoint(handle.publicUrl, {
+          maxAttempts: 1,
+          timeoutMs,
+          skipDnsWait: true,
+        });
+        if (myEpoch !== this.epoch) return;
+        if (result.ok) {
+          if (result.degraded) {
+            console.error(`[${new Date().toISOString()}] [tunnel-watchdog] 부분 저하 감지: ${result.detail}`);
+          }
+          this.consecutiveProbeFailures = 0;
+          this.publish({ ...this.snapshot, probeStatus: result });
+          return;
+        }
+        this.consecutiveProbeFailures += 1;
+        console.error(
+          `[${new Date().toISOString()}] [tunnel-watchdog] 프로브 실패 ${this.consecutiveProbeFailures}/${failureLimit}: ${result.detail}`,
+        );
+        this.publish({ ...this.snapshot, probeStatus: result });
+        if (this.consecutiveProbeFailures < failureLimit) return;
+        const localOk = await this.checkLocalHealthy(this.options.serverHandle.localBaseUrl);
+        if (myEpoch !== this.epoch) return;
+        if (!localOk) {
+          console.error(
+            `[${new Date().toISOString()}] [tunnel-watchdog] 로컬 서버(/healthz)도 비정상이라 터널 재시작을 건너뜁니다.`,
+          );
+          return;
+        }
+        triggerRestart(`연속 ${failureLimit}회 프로브 실패 (${result.detail})`);
+      })()
+        .catch((err) => {
+          if (myEpoch !== this.epoch) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[${new Date().toISOString()}] [tunnel-watchdog] 프로브 예외: ${msg}`);
+        })
+        .finally(() => {
+          if (myEpoch === this.epoch) this.probeInFlight = false;
+        });
+    }, intervalMs);
+    this.probeTimer.unref?.();
   }
 
   private persistConfig(): void {
@@ -90,6 +240,8 @@ export class TunnelController {
 
   async start(params: StartManagedTunnelParams): Promise<TunnelControllerSnapshot> {
     const myEpoch = ++this.epoch;
+    this.clearWatchdogTimer();
+    this.consecutiveProbeFailures = 0;
     this.activeAbortController?.abort();
     this.activeAbortController = null;
     const run = this.transition.then(() => this.performStart(params, myEpoch));
@@ -99,6 +251,8 @@ export class TunnelController {
 
   async stop(): Promise<TunnelControllerSnapshot> {
     const myEpoch = ++this.epoch;
+    this.clearWatchdogTimer();
+    this.consecutiveProbeFailures = 0;
     this.activeAbortController?.abort();
     this.activeAbortController = null;
     // Immediately tear down any active handle even if an earlier transition is shutting down.
@@ -170,7 +324,7 @@ export class TunnelController {
           this.options.config.publicUrl = norm.url;
           this.persistConfig();
         }
-        const probeStatus = params.skipProbe ? undefined : await probePublicEndpoint(norm.url);
+        const probeStatus = params.skipProbe ? undefined : await this.probeEndpoint(norm.url);
         if (isCancelled()) return this.getSnapshot();
         const snap: TunnelControllerSnapshot = {
           state: "connected",
@@ -200,7 +354,7 @@ export class TunnelController {
           this.options.config.publicUrl = undefined;
           this.persistConfig();
         }
-        const probeStatus = params.skipProbe ? undefined : await probePublicEndpoint(handle.publicUrl);
+        const probeStatus = params.skipProbe ? undefined : await this.probeEndpoint(handle.publicUrl);
         if (isCancelled()) {
           await this.stopActiveHandleOnly();
           return this.getSnapshot();
@@ -217,8 +371,9 @@ export class TunnelController {
 
       // Ignore a stale initial probe if its foreground session was lost.
       let connectionChanged = false;
-      const handle = await startTailscaleFunnel(this.options.serverHandle.localBaseUrl, {
+      const handle = await this.startTailscale(this.options.serverHandle.localBaseUrl, {
         httpsPort,
+        waitForReadyMs: params.waitForReadyMs,
         signal: abortController.signal,
         onConnectionChange: (publicUrl) => {
           if (isCancelled()) return;
@@ -256,12 +411,15 @@ export class TunnelController {
         this.options.config.publicUrl = undefined;
         this.persistConfig();
       }
-      const probeStatus = params.skipProbe ? undefined : await probePublicEndpoint(handle.publicUrl);
+      const probeStatus = params.skipProbe ? undefined : await this.probeEndpoint(handle.publicUrl);
       if (isCancelled()) {
         await this.stopActiveHandleOnly();
         return this.getSnapshot();
       }
-      if (connectionChanged) return this.getSnapshot();
+      if (connectionChanged) {
+        this.startTailscaleWatchdog(handle, httpsPort, myEpoch);
+        return this.getSnapshot();
+      }
       const snap: TunnelControllerSnapshot = {
         state: "connected",
         mode: "tailscale",
@@ -269,6 +427,7 @@ export class TunnelController {
         probeStatus,
       };
       this.publish(snap);
+      this.startTailscaleWatchdog(handle, httpsPort, myEpoch);
       return snap;
     } catch (err) {
       if (isCancelled()) {

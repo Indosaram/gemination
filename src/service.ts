@@ -196,6 +196,8 @@ ${envXml}
     </dict>
     <key>RunAtLoad</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
     <key>KeepAlive</key>
     <dict>
       <key>SuccessfulExit</key>
@@ -359,22 +361,41 @@ export function installBackgroundService(options: InstallLaunchAgentOptions): La
     const domain = getGuiDomain();
 
     if (!skipCtrl) {
-      Bun.spawnSync(["launchctl", "bootout", `${domain}/${label}`], {
+      const target = `${domain}/${label}`;
+      Bun.spawnSync(["launchctl", "bootout", target], {
         stdout: "pipe",
         stderr: "pipe",
       });
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const probe = Bun.spawnSync(["launchctl", "print", target], {
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        if (probe.exitCode !== 0) break;
+        Bun.sleepSync(100);
+      }
     }
 
     writeFileSync(plistPath, renderLaunchAgentPlist(options), "utf8");
 
     if (!skipCtrl) {
-      const boot = Bun.spawnSync(["launchctl", "bootstrap", domain, plistPath], {
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (boot.exitCode !== 0) {
-        const errText = Buffer.from(boot.stderr).toString("utf8").trim();
-        throw new Error(`launchctl bootstrap 실패: ${errText || `exit ${boot.exitCode}`}`);
+      let lastErr = "";
+      let bootstrapped = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const boot = Bun.spawnSync(["launchctl", "bootstrap", domain, plistPath], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        if (boot.exitCode === 0) {
+          bootstrapped = true;
+          break;
+        }
+        lastErr = Buffer.from(boot.stderr).toString("utf8").trim() || `exit ${boot.exitCode}`;
+        Bun.sleepSync(300 * (attempt + 1));
+      }
+      if (!bootstrapped) {
+        throw new Error(`launchctl bootstrap 실패: ${lastErr}`);
       }
       Bun.spawnSync(["launchctl", "kickstart", "-k", `${domain}/${label}`], {
         stdout: "pipe",

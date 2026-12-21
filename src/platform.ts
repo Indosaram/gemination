@@ -1,4 +1,33 @@
+import { dlopen, FFIType } from "bun:ffi";
 import { existsSync } from "node:fs";
+
+// macOS SDK <sys/resource.h>
+const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3;
+const IOPOL_SCOPE_PROCESS = 0;
+const IOPOL_MATERIALIZE_DATALESS_FILES_ON = 2;
+
+export function allowDatalessMaterialization(
+  platform: SupportedPlatform = process.platform,
+): boolean {
+  if (platform !== "darwin") return false;
+  try {
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      setiopolicy_np: {
+        args: [FFIType.i32, FFIType.i32, FFIType.i32],
+        returns: FFIType.i32,
+      },
+    });
+    return (
+      libc.symbols.setiopolicy_np(
+        IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+        IOPOL_SCOPE_PROCESS,
+        IOPOL_MATERIALIZE_DATALESS_FILES_ON,
+      ) === 0
+    );
+  } catch {
+    return false;
+  }
+}
 
 export type SupportedPlatform = "darwin" | "win32" | "linux" | string;
 

@@ -54,7 +54,7 @@ import { ProcessManager } from "./process-manager.ts";
 import { runProviderCommand } from "./provider.ts";
 import { is2CliCommand, run2CliCommand } from "./cli-2cli.ts";
 import { attachRuntimeHotkeys } from "./runtime-keys.ts";
-import { getPlatformUiMeta, getTunnelInstallHint, tryCopyToClipboard } from "./platform.ts";
+import { allowDatalessMaterialization, getPlatformUiMeta, getTunnelInstallHint, tryCopyToClipboard } from "./platform.ts";
 import { AuditLogger } from "./security.ts";
 import {
   getBackgroundServiceStatus,
@@ -1025,6 +1025,7 @@ function runServiceCommand(parsed: ParsedArgs): void {
 }
 
 async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = {}): Promise<void> {
+  allowDatalessMaterialization();
   const configDir = resolveConfigDir({ configDir: parsed.configDir, profile: parsed.profile });
   const hasConfig = existsSync(getConfigPath(configDir));
   const hasState = existsSync(join(configDir, "state.json"));
@@ -1176,10 +1177,12 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
     },
   });
 
+  const isServiceMode = process.env.GEMINATION_SERVICE_MODE === "1";
   const tunnelController = new TunnelController({
     config: runtimeConfig,
     configDir,
     serverHandle,
+    watchdog: { enabled: isServiceMode },
     onPersistConfig: () => saveConfig({ ...runtimeConfig, port: persistedPort }, configDir),
     onStateChange: (snap) => {
       lockHandle.update({
@@ -1227,6 +1230,7 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
       mode: plan.mode,
       publicUrl: plan.mode === "custom" ? plan.publicUrl : undefined,
       httpsPort: plan.mode === "tailscale" ? plan.httpsPort : undefined,
+      waitForReadyMs: plan.mode === "tailscale" ? (isServiceMode ? 60_000 : 15_000) : undefined,
       skipProbe: parsed.noProbe,
       persist: false,
       openEnableUrl: Boolean(process.stdin.isTTY),
@@ -1254,7 +1258,6 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
     options.copyMcpUrl && !parsed.noCopy && process.env.CI !== "1" && process.env.CI !== "true"
       ? tryCopyToClipboard(mcpUrl)
       : false;
-  const isServiceMode = process.env.GEMINATION_SERVICE_MODE === "1";
 
   console.log("");
   console.log("============================================================");

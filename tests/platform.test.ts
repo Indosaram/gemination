@@ -1,5 +1,7 @@
+import { dlopen, FFIType } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import {
+  allowDatalessMaterialization,
   getGitNullHooksPath,
   getPlatformUiMeta,
   getTunnelInstallHint,
@@ -144,6 +146,18 @@ describe("platform abstraction", () => {
           }
         }
       }
+    }
+  });
+
+  test("allowDatalessMaterialization sets VFS dataless policy on darwin and no-ops elsewhere", () => {
+    expect(allowDatalessMaterialization("linux")).toBe(false);
+    expect(allowDatalessMaterialization("win32")).toBe(false);
+    if (process.platform === "darwin") {
+      expect(allowDatalessMaterialization("darwin")).toBe(true);
+      const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+        getiopolicy_np: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      });
+      expect(libc.symbols.getiopolicy_np(3, 0)).toBe(2);
     }
   });
 });
