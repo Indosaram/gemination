@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -17,6 +18,7 @@ import {
   inspectTailscaleFunnelRouteAsync,
   inspectTailscaleStatus,
   parseTailscaleStatusJson,
+  probeHttpsViaIp,
   startCloudflaredQuickTunnel,
   startTailscaleFunnel,
   type TailscaleStatusInfo,
@@ -831,4 +833,37 @@ if (command === 'status') {
       await controller.stop();
     }
   }, 15_000);
+});
+
+describe("probeHttpsViaIp", () => {
+  test("enforces hard wall-clock timeout when a peer accepts TCP and stalls TLS", async () => {
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected TCP address");
+    }
+
+    try {
+      const started = Date.now();
+      const result = await probeHttpsViaIp(
+        "127.0.0.1",
+        new URL(`https://example.tailnet.ts.net:${addr.port}`),
+        "/.well-known/oauth-protected-resource/mcp",
+        150,
+      );
+      const elapsed = Date.now() - started;
+
+      expect(result.ok).toBe(false);
+      expect(result.detail).toMatch(/^127\.0\.0\.1=TIMEOUT\(\d+ms\)$/);
+      expect(elapsed).toBeLessThan(1_500);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
