@@ -877,7 +877,7 @@ async function resolvePublicIpv4Records(hostname: string): Promise<string[]> {
   return [];
 }
 
-function probeHttpsViaIp(
+export function probeHttpsViaIp(
   ip: string,
   parsed: URL,
   probePath: string,
@@ -887,9 +887,14 @@ function probeHttpsViaIp(
   const port = parsed.port ? Number(parsed.port) : 443;
   return new Promise<PublicIpProbeEntry>((resolve) => {
     let settled = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (entry: PublicIpProbeEntry): void => {
       if (settled) return;
       settled = true;
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
       resolve(entry);
     };
 
@@ -903,6 +908,7 @@ function probeHttpsViaIp(
         headers: {
           Host: parsed.host,
           Accept: "application/json",
+          Connection: "close",
         },
         timeout: timeoutMs,
       },
@@ -910,6 +916,10 @@ function probeHttpsViaIp(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => {
           if (chunks.length < 16) chunks.push(chunk);
+        });
+        res.on("error", (err) => {
+          const latencyMs = Date.now() - started;
+          finish({ ip, ok: false, latencyMs, detail: `${ip}=${err.message}` });
         });
         res.on("end", () => {
           const latencyMs = Date.now() - started;
@@ -932,6 +942,16 @@ function probeHttpsViaIp(
         });
       },
     );
+    deadlineTimer = setTimeout(() => {
+      const latencyMs = Date.now() - started;
+      finish({ ip, ok: false, latencyMs, detail: `${ip}=TIMEOUT(${latencyMs}ms)` });
+      try {
+        req.destroy(new Error(`timeout after ${timeoutMs}ms`));
+      } catch {
+        // Ignore cleanup errors after settling.
+      }
+    }, timeoutMs);
+    deadlineTimer.unref?.();
     req.on("timeout", () => {
       req.destroy(new Error(`timeout after ${timeoutMs}ms`));
     });

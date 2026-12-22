@@ -199,10 +199,7 @@ ${envXml}
     <key>ThrottleInterval</key>
     <integer>5</integer>
     <key>KeepAlive</key>
-    <dict>
-      <key>SuccessfulExit</key>
-      <false/>
-    </dict>
+    <true/>
     <key>StandardOutPath</key>
     <string>${escapeXml(stdoutLog)}</string>
     <key>StandardErrorPath</key>
