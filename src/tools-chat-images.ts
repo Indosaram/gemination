@@ -13,6 +13,7 @@ import {
   type ChatImageExtractorOptions,
   type DetectedImageFormat,
   type ExtractedChatImage,
+  type SkippedChatImage,
 } from "./chat-image-validation.ts";
 import { resolveSafePath, SecurityError } from "./security.ts";
 import type { UndoToolDeps } from "./tools-undo.ts";
@@ -29,6 +30,7 @@ export {
   type ChatImageExtractorOptions,
   type DetectedImageFormat,
   type ExtractedChatImage,
+  type SkippedChatImage,
 };
 
 export interface ChatImagesToolDeps extends UndoToolDeps {
@@ -154,16 +156,21 @@ export function registerChatImagesTool(deps: ChatImagesToolDeps): void {
               height: img.height,
               srcHost: img.srcHost,
             })),
+            ...(extracted.skipped && extracted.skipped.length > 0 ? { skipped: extracted.skipped } : {}),
           });
         }
 
         if (extracted.images.length === 0) {
+          if (extracted.skipped && extracted.skipped.length > 0) {
+            const detail = extracted.skipped.map((s) => s.reason).join("; ");
+            return errorResult(`Failed to extract images from ${extracted.resolvedUrl}: ${detail}`);
+          }
           return errorResult(
             `No generated images (>= ${min_dimension}px) found at ${extracted.resolvedUrl}. Confirm the conversation is signed in and has finished rendering images.`,
           );
         }
 
-        const { saved, skipped } = saveExtractedChatImages({
+        const { saved, skipped: storeSkipped } = saveExtractedChatImages({
           ctx,
           maxEditableBytes,
           isProtectedGitMetadataPath,
@@ -173,9 +180,15 @@ export function registerChatImagesTool(deps: ChatImagesToolDeps): void {
           overwrite,
           auditReceipt,
         });
+        const storeSkippedIndices = new Set(storeSkipped.map((s) => s.index));
+        const extraSkipped = (extracted.skipped ?? []).filter((s) => !storeSkippedIndices.has(s.index));
+        const skipped = [...extraSkipped, ...storeSkipped];
 
         if (saved.length === 0) {
-          return errorResult("Found image elements in conversation, but none returned valid downloadable image bytes.");
+          const detail = skipped.map((s) => `[#${s.index}] ${s.reason}`).join("; ");
+          return errorResult(
+            `Found image elements in conversation, but none returned valid downloadable image bytes${detail ? `: ${detail}` : "."}`,
+          );
         }
 
         return jsonResult({
