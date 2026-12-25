@@ -833,6 +833,202 @@ if (command === 'status') {
       await controller.stop();
     }
   }, 15_000);
+
+  test("deduplicates repeated degraded logs within 10m and logs recovery once on healthy probe", async () => {
+    let fakeNow = Date.parse("2026-12-25T00:00:00.000Z");
+    const logs: string[] = [];
+    let probeIndex = 0;
+    const allProbesDone = Promise.withResolvers<void>();
+
+    const cfgDir = mkdtempSync(join(tmpdir(), "gemination-wd-dedup-"));
+    tempDirs.push(cfgDir);
+
+    const controller = new TunnelController({
+      config: defaultConfig(),
+      configDir: cfgDir,
+      serverHandle: makeStubServerHandle() as never,
+      watchdog: {
+        enabled: true,
+        probeIntervalMs: 50,
+        degradedLogIntervalMs: 10 * 60 * 1000,
+      },
+      onStateChange(snap) {
+        if (snap.probeStatus && probeIndex >= 12) {
+          allProbesDone.resolve();
+        }
+      },
+      deps: {
+        now: () => fakeNow,
+        logError: (msg) => logs.push(msg),
+        startTailscaleFunnel: async () => ({
+          provider: "tailscale",
+          publicUrl: "https://dedup.tailnet.ts.net",
+          stop: async () => {},
+          restart: async () => {},
+        }),
+        inspectTailscaleFunnelRoute: async () => ({ checked: true, active: true, detail: "ok" }),
+        probePublicEndpoint: async () => {
+          probeIndex += 1;
+          fakeNow += 30_000; // 30s per probe -> 10 probes = 5 minutes (< 10m)
+          if (probeIndex <= 10) {
+            return {
+              ok: true,
+              status: 200,
+              latencyMs: 40 + probeIndex,
+              degraded: true,
+              detail: `외부 접속 부분 정상 (198.51.100.1=200(${40 + probeIndex}ms), 198.51.100.2=TIMEOUT(6000ms))`,
+              targets: [
+                { ip: "198.51.100.1", ok: true, status: 200, latencyMs: 40 + probeIndex, detail: "198.51.100.1=200" },
+                { ip: "198.51.100.2", ok: false, latencyMs: 6000, detail: "198.51.100.2=TIMEOUT(6000ms)" },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            latencyMs: 25,
+            degraded: false,
+            detail: "외부 접속 확인됨 (198.51.100.1=200(25ms), 198.51.100.2=200(30ms))",
+            targets: [
+              { ip: "198.51.100.1", ok: true, status: 200, latencyMs: 25, detail: "198.51.100.1=200" },
+              { ip: "198.51.100.2", ok: true, status: 200, latencyMs: 30, detail: "198.51.100.2=200" },
+            ],
+          };
+        },
+      },
+    });
+
+    try {
+      await controller.start({ mode: "tailscale", skipProbe: true, persist: false });
+      await Promise.race([
+        allProbesDone.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("dedup probe timeout")), 3_000)),
+      ]);
+      // Stop immediately so no extra probes fire after #12.
+      await controller.stop();
+
+      const degradedLogs = logs.filter((line) => line.includes("[tunnel-watchdog] 부분 저하 감지:"));
+      const recoveryLogs = logs.filter((line) => line.includes("[tunnel-watchdog] 부분 저하 복구됨:"));
+      expect(degradedLogs).toHaveLength(1);
+      expect(recoveryLogs).toHaveLength(1);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  test("emits a fresh degraded warning immediately when failing edge IP set changes or after 10m interval", async () => {
+    let fakeNow = Date.parse("2026-12-25T01:00:00.000Z");
+    const logs: string[] = [];
+    let probeIndex = 0;
+    const allProbesDone = Promise.withResolvers<void>();
+
+    const cfgDir = mkdtempSync(join(tmpdir(), "gemination-wd-ipchange-"));
+    tempDirs.push(cfgDir);
+
+    const controller = new TunnelController({
+      config: defaultConfig(),
+      configDir: cfgDir,
+      serverHandle: makeStubServerHandle() as never,
+      watchdog: {
+        enabled: true,
+        probeIntervalMs: 50,
+        degradedLogIntervalMs: 10 * 60 * 1000,
+      },
+      onStateChange(snap) {
+        if (snap.probeStatus && probeIndex >= 4) {
+          allProbesDone.resolve();
+        }
+      },
+      deps: {
+        now: () => fakeNow,
+        logError: (msg) => logs.push(msg),
+        startTailscaleFunnel: async () => ({
+          provider: "tailscale",
+          publicUrl: "https://ipchange.tailnet.ts.net",
+          stop: async () => {},
+          restart: async () => {},
+        }),
+        inspectTailscaleFunnelRoute: async () => ({ checked: true, active: true, detail: "ok" }),
+        probePublicEndpoint: async () => {
+          probeIndex += 1;
+          if (probeIndex === 1) {
+            // t = 0: failing IP 198.51.100.2 -> log #1
+            return {
+              ok: true,
+              status: 200,
+              latencyMs: 30,
+              degraded: true,
+              detail: "edge 198.51.100.2 down",
+              targets: [
+                { ip: "198.51.100.1", ok: true, status: 200, latencyMs: 30, detail: "ok" },
+                { ip: "198.51.100.2", ok: false, latencyMs: 6000, detail: "timeout" },
+              ],
+            };
+          }
+          if (probeIndex === 2) {
+            // t = +60s: same failing IP -> suppressed
+            fakeNow += 60_000;
+            return {
+              ok: true,
+              status: 200,
+              latencyMs: 35,
+              degraded: true,
+              detail: "edge 198.51.100.2 still down",
+              targets: [
+                { ip: "198.51.100.1", ok: true, status: 200, latencyMs: 35, detail: "ok" },
+                { ip: "198.51.100.2", ok: false, latencyMs: 6000, detail: "timeout" },
+              ],
+            };
+          }
+          if (probeIndex === 3) {
+            // t = +120s: failing IP set changes to 203.0.113.9 -> log #2 immediately
+            fakeNow += 60_000;
+            return {
+              ok: true,
+              status: 200,
+              latencyMs: 35,
+              degraded: true,
+              detail: "edge 203.0.113.9 down",
+              targets: [
+                { ip: "198.51.100.1", ok: true, status: 200, latencyMs: 35, detail: "ok" },
+                { ip: "203.0.113.9", ok: false, latencyMs: 6000, detail: "timeout" },
+              ],
+            };
+          }
+          // t = +120s + 10m: same failing IP 203.0.113.9 after 10m -> log #3
+          fakeNow += 10 * 60 * 1000;
+          return {
+            ok: true,
+            status: 200,
+            latencyMs: 35,
+            degraded: true,
+            detail: "edge 203.0.113.9 down after 10m",
+            targets: [
+              { ip: "198.51.100.1", ok: true, status: 200, latencyMs: 35, detail: "ok" },
+              { ip: "203.0.113.9", ok: false, latencyMs: 6000, detail: "timeout" },
+            ],
+          };
+        },
+      },
+    });
+
+    try {
+      await controller.start({ mode: "tailscale", skipProbe: true, persist: false });
+      await Promise.race([
+        allProbesDone.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("ipchange probe timeout")), 3_000)),
+      ]);
+      await controller.stop();
+
+      const degradedLogs = logs.filter((line) => line.includes("[tunnel-watchdog] 부분 저하 감지:"));
+      expect(degradedLogs).toHaveLength(3);
+      expect(degradedLogs[0]).toContain("edge 198.51.100.2 down");
+      expect(degradedLogs[1]).toContain("edge 203.0.113.9 down");
+      expect(degradedLogs[2]).toContain("edge 203.0.113.9 down after 10m");
+    } finally {
+      await controller.stop();
+    }
+  });
 });
 
 describe("probeHttpsViaIp", () => {
