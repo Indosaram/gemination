@@ -47,7 +47,11 @@ export function saveExtractedChatImages(options: SaveChatImagesOptions): {
   withFileReceiptWriter(ctx.configDir, (recordFileReceipt) => {
     for (const [i, img] of images.entries()) {
       if (!img.base64) {
-        skipped.push({ index: img.index, alt: img.alt, reason: "Image bytes could not be fetched from browser session" });
+        skipped.push({
+          index: img.index,
+          alt: img.alt,
+          reason: img.skipReason ?? "Image bytes could not be fetched from browser session",
+        });
         continue;
       }
       const bytes = decodeBase64Image(img.base64);
