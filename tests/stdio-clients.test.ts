@@ -273,6 +273,94 @@ describe("Local MCP clients registry (src/mcp-clients.ts)", () => {
     expect(after.mcpServers.gemination).toBeUndefined();
     expect(after.mcpServers.rea).toBeDefined();
   });
+
+  test("resolves aliases and OS paths for claude-code, codex, and opencode", () => {
+    expect(resolveLocalMcpClientId("claude")).toBe("claude-code");
+    expect(resolveLocalMcpClientId("claude-code")).toBe("claude-code");
+    expect(resolveLocalMcpClientId("codex")).toBe("codex");
+    expect(resolveLocalMcpClientId("opencode")).toBe("opencode");
+
+    expect(
+      getClientConfigPath("claude-code", { homeDir: "/Users/alice", env: {} }),
+    ).toBe(join("/Users/alice", ".claude.json"));
+    expect(
+      getClientConfigPath("claude-code", { homeDir: "/Users/alice", env: { CLAUDE_CONFIG_DIR: "/srv/claude" } }),
+    ).toBe(join("/srv/claude", ".claude.json"));
+    expect(
+      getClientConfigPath("codex", { homeDir: "/home/alice", env: {} }),
+    ).toBe(join("/home/alice", ".codex", "config.toml"));
+    expect(
+      getClientConfigPath("codex", { homeDir: "/home/alice", env: { CODEX_HOME: "/srv/codex" } }),
+    ).toBe(join("/srv/codex", "config.toml"));
+    expect(
+      getClientConfigPath("opencode", { homeDir: "/home/alice", platform: "linux", env: {} }),
+    ).toBe(join("/home/alice", ".config", "opencode", "opencode.json"));
+    expect(
+      getClientConfigPath("opencode", {
+        homeDir: "C:\\Users\\alice",
+        platform: "win32",
+        env: { APPDATA: "C:\\Users\\alice\\AppData\\Roaming" },
+      }),
+    ).toBe(join("C:\\Users\\alice\\AppData\\Roaming", "opencode", "opencode.json"));
+  });
+
+  test("registers and unregisters claude-code, opencode, and managed codex TOML safely", () => {
+    const dir = makeTempDir("gemination-new-clients-");
+    const claudeCfg = join(dir, ".claude.json");
+    writeFileSync(claudeCfg, JSON.stringify({ mcpServers: { sibling: { command: "echo", args: [] } } }), "utf8");
+    registerLocalClient("claude-code", process.cwd(), dir, { overridePath: claudeCfg, bunPath: "/custom/bun" });
+    const claudeJson = JSON.parse(readFileSync(claudeCfg, "utf8")) as {
+      mcpServers: Record<string, { type?: string; command?: string; args?: string[] }>;
+    };
+    expect(claudeJson.mcpServers.gemination?.type).toBe("stdio");
+    expect(claudeJson.mcpServers.gemination?.command).toBe("/custom/bun");
+    expect(claudeJson.mcpServers.sibling?.command).toBe("echo");
+
+    const opencodeCfg = join(dir, "opencode.json");
+    writeFileSync(opencodeCfg, JSON.stringify({ mcp: { other: { type: "local", command: ["echo"] } } }), "utf8");
+    registerLocalClient("opencode", process.cwd(), dir, { overridePath: opencodeCfg, bunPath: "/custom/bun" });
+    const ocJson = JSON.parse(readFileSync(opencodeCfg, "utf8")) as {
+      mcp: Record<string, { type?: string; command?: string[]; enabled?: boolean }>;
+    };
+    expect(ocJson.mcp.gemination?.type).toBe("local");
+    expect(ocJson.mcp.gemination?.enabled).toBe(true);
+    expect(ocJson.mcp.gemination?.command?.[0]).toBe("/custom/bun");
+    expect(ocJson.mcp.gemination?.command).toContain("stdio");
+    expect(ocJson.mcp.other?.type).toBe("local");
+
+    const codexToml = join(dir, "config.toml");
+    writeFileSync(codexToml, 'model = "gpt-5"\n', "utf8");
+    registerLocalClient("codex", process.cwd(), dir, { overridePath: codexToml, bunPath: "/custom/bun" });
+    const codexRaw = readFileSync(codexToml, "utf8");
+    expect(codexRaw).toContain('model = "gpt-5"');
+    expect(codexRaw).toContain("# >>> gemination-mcp begin >>>");
+    expect(codexRaw).toContain("[mcp_servers.gemination]");
+
+    const detected = detectLocalClients(process.cwd(), dir, {
+      bunPath: "/custom/bun",
+      overrides: { "claude-code": claudeCfg, opencode: opencodeCfg, codex: codexToml },
+    });
+    for (const id of ["claude-code", "opencode", "codex"] as const) {
+      const status = detected.clients.find((c) => c.id === id);
+      expect(status?.registered).toBe(true);
+      expect(status?.upToDate).toBe(true);
+    }
+
+    expect(unregisterLocalClient("claude-code", { overridePath: claudeCfg }).removed).toBe(true);
+    expect(unregisterLocalClient("opencode", { overridePath: opencodeCfg }).removed).toBe(true);
+    expect(unregisterLocalClient("codex", { overridePath: codexToml }).removed).toBe(true);
+    const codexAfter = readFileSync(codexToml, "utf8");
+    expect(codexAfter).toContain('model = "gpt-5"');
+    expect(codexAfter).not.toContain("[mcp_servers.gemination]");
+
+    // Refuse mutating an unmanaged [mcp_servers.gemination] section in config.toml.
+    const unmanagedToml = join(dir, "unmanaged.toml");
+    writeFileSync(unmanagedToml, '[mcp_servers.gemination]\ncommand = "custom"\n', "utf8");
+    expect(() =>
+      registerLocalClient("codex", process.cwd(), dir, { overridePath: unmanagedToml }),
+    ).toThrow("관리 블록 밖");
+    expect(() => unregisterLocalClient("codex", { overridePath: unmanagedToml })).toThrow("관리 블록 밖");
+  });
 });
 
 describe("MCP stdio transport end-to-end", () => {
@@ -318,7 +406,7 @@ describe("MCP stdio transport end-to-end", () => {
     }
   }, 30_000);
 
-  test("serves the 12 local tools plus account rotation over stdio without OAuth or tunnel", async () => {
+  test("serves the local tools plus account rotation over stdio without OAuth or tunnel", async () => {
     const ws = realpathSync(makeTempDir("gemination-stdio-ws-"));
     const outside = realpathSync(makeTempDir("gemination-stdio-out-"));
     const cfgDir = makeTempDir("gemination-stdio-cfg-");
@@ -345,6 +433,7 @@ describe("MCP stdio transport end-to-end", () => {
       for (const required of [
         "local_info",
         "read_file",
+        "read_image",
         "write_file",
         "edit_file",
         "undo_file",
@@ -367,7 +456,7 @@ describe("MCP stdio transport end-to-end", () => {
         expect(names).toContain(required);
       }
       // The original local tools keep their contracts; rotation adds tools, it does not replace any.
-      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(17);
+      expect(names.filter((name) => !name.startsWith("accounts_") && name !== "work_context")).toHaveLength(18);
 
       const info = await client.callTool({ name: "local_info", arguments: {} });
       expect(info.isError).not.toBe(true);

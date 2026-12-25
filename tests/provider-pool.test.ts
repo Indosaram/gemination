@@ -135,6 +135,103 @@ test("profile aliases and nested directories are rejected before any profile is 
   expect(() => prepareProviderPool(config, root)).toThrow("distinct, non-nested");
 });
 
+const abkit = (id: string, extra = {}) => ({ id, email: id + "@example.test", browser: "abkit", executable: process.execPath, ...extra });
+
+test("ABKit members share one pool data dir with a named profile each, claimed only when serving", async () => {
+  const config = await parse(manifest({ accounts: [abkit("alpha"), abkit("beta", { profile: "second" }), account("gamma")] }));
+  const dataDir = join(root, "provider", "pools", "work", "abkit-data");
+  const pool = prepareProviderPool(config, root, {}, { GEMINATION_ABKIT_PROFILE: "unrelated", GEMINATION_ABKIT_DATA_DIR: join(root, "unrelated") });
+  const [alpha, beta, gamma] = pool.bootstrap.accounts;
+  expect(alpha).toMatchObject({ driverPath: join(repo, "src", "abkit-driver.ts"), binding: { GEMINATION_GOOGLE_ACCOUNT: "alpha@example.test",
+    GEMINATION_BROWSER: "abkit", GEMINATION_ABKIT_BIN: process.execPath, GEMINATION_ABKIT_DATA_DIR: dataDir, GEMINATION_ABKIT_PROFILE: "alpha" } });
+  expect(beta?.binding).toMatchObject({ GEMINATION_ABKIT_DATA_DIR: dataDir, GEMINATION_ABKIT_PROFILE: "second" });
+  expect(gamma?.driverPath).toBe(join(repo, "src", "chromium-driver.ts"));
+  for (const member of [alpha!, beta!]) {
+    expect(Object.keys(member.binding).filter(name => /CHROME|ASIDE_BIN|ASIDE_PROFILE|BROWSER_PROFILE_DIR|HEADLESS|PROXY/.test(name))).toEqual([]);
+  }
+  expect(existsSync(join(root, "provider"))).toBe(false);
+  prepareProviderPool(config, root, { claimProfiles: true }, {});
+  expect(readFileSync(join(dataDir, ".gemination-browser-v1"), "utf8")).toBe(dataDir + "\nabkit\n");
+}, 30_000);
+
+test.each([
+  manifest({ accounts: [abkit("alpha", { proxy: "office" })], proxies: { office: { server: "http://proxy.invalid:8080" } } }),
+  manifest({ accounts: [abkit("alpha", { headless: true })] }),
+  manifest({ accounts: [abkit("alpha", { profileDir: "/tmp/chromium-profile" })] }),
+  manifest({ accounts: [abkit("alpha", { asideProfile: "aside" })] }),
+  manifest({ accounts: [abkit("alpha", { profile: "../escape" })] }),
+  manifest({ accounts: [abkit("alpha", { profile: "a/b" })] }),
+  manifest({ accounts: [abkit("alpha", { dataDir: "relative" })] }),
+  manifest({ accounts: [abkit("alpha", { browser: "webkit" })] }),
+])("rejects an ABKit member with another browser's settings or an unsafe name %#", async value => {
+  await expect(parse(value)).rejects.toThrow();
+});
+
+test("ABKit members must use distinct profiles in one data dir", async () => {
+  await expect(parse(manifest({ accounts: [abkit("alpha", { profile: "beta" }), abkit("beta")] }))).rejects.toThrow("distinct ABKit profiles");
+  const shared = join(root, "shared");
+  mkdirSync(shared);
+  const linked = join(root, "linked");
+  symlinkSync(shared, linked, process.platform === "win32" ? "junction" : "dir");
+  const aliases = await parse(manifest({ accounts: [abkit("alpha", { dataDir: shared, profile: "same" }), abkit("beta", { dataDir: linked, profile: "same" })] }));
+  expect(() => prepareProviderPool(aliases, root)).toThrow("distinct ABKit profiles");
+  const variants = await parse(manifest({ accounts: [abkit("alpha", { profile: "Same" }), abkit("beta", { profile: "same" })] }));
+  // A profile is a folder in the data dir, so a case variant is the same profile where folder names ignore case.
+  if (process.platform === "linux") expect(prepareProviderPool(variants, root).members).toHaveLength(2);
+  else expect(() => prepareProviderPool(variants, root)).toThrow("distinct ABKit profiles");
+  // A disabled member owns its profile too: its login selects only itself.
+  const disabled = await parse(manifest({ accounts: [abkit("alpha"),
+    abkit("beta", { enabled: false, dataDir: join(root, "provider", "pools", "work", "abkit-data"), profile: "alpha" })] }));
+  expect(() => prepareProviderPool(disabled, root, { accountId: "beta" })).toThrow("distinct ABKit profiles");
+  expect(() => prepareProviderPool(disabled, root)).toThrow("distinct ABKit profiles");
+});
+
+test("an ABKit data dir may not overlap a Chromium profile or another ABKit data dir", async () => {
+  const profile = join(root, "chromium");
+  for (const dataDir of [profile, join(profile, "abkit"), root]) {
+    const config = await parse(manifest({ accounts: [account("alpha", { profileDir: profile }), abkit("beta", { dataDir })] }));
+    expect(() => prepareProviderPool(config, root, { claimProfiles: true })).toThrow("distinct, non-nested");
+  }
+  const nested = await parse(manifest({ accounts: [abkit("alpha", { dataDir: join(root, "one") }), abkit("beta", { dataDir: join(root, "one", "two") })] }));
+  expect(() => prepareProviderPool(nested, root, { claimProfiles: true })).toThrow("distinct, non-nested");
+  expect(existsSync(profile)).toBe(false);
+});
+
+test("an ABKit member needs an installed ABKit host", async () => {
+  const config = await parse(manifest({ accounts: [abkit("alpha", { executable: join(root, "missing", "ABHost") })] }));
+  expect(() => prepareProviderPool(config, root, {}, {})).toThrow("ABKit");
+  const fallback = await parse(manifest({ accounts: [{ id: "alpha", email: "alpha@example.test", browser: "abkit" }] }));
+  expect(() => prepareProviderPool(fallback, root, {}, { HOME: root, USERPROFILE: root })).toThrow("ABKit");
+});
+
+test("pool serve claims the ABKit data dir and hands its members to the ABKit driver", () => {
+  const directory = join(root, "provider");
+  mkdirSync(directory, { mode: 0o700 });
+  const report = join(root, "startup.json");
+  makeMockCli(directory, browserFilename, `
+    require("node:fs").writeFileSync(${JSON.stringify(report)}, await Bun.stdin.text());
+  `);
+  const path = writeConfig(manifest({ accounts: [abkit("alpha"), abkit("beta")] }));
+  const validated = command(["validate", "--pool", path]);
+  expect({ code: validated.exitCode, stderr: validated.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+  const dataDir = join(root, "provider", "pools", "work", "abkit-data");
+  expect(existsSync(dataDir)).toBe(false);
+  const served = command(["serve", "--pool", path, "--port", "8197"], { GEMINATION_PROVIDER_API_KEY: "test-api-key" });
+  expect({ code: served.exitCode, stderr: served.stderr.toString() }).toEqual({ code: 0, stderr: "" });
+  const bootstrap = JSON.parse(readFileSync(report, "utf8"));
+  expect(bootstrap.accounts.map((member: { driverPath: string }) => member.driverPath)).toEqual([join(repo, "src", "abkit-driver.ts"), join(repo, "src", "abkit-driver.ts")]);
+  expect(bootstrap.accounts.map((member: { binding: Record<string, string> }) => member.binding.GEMINATION_ABKIT_PROFILE)).toEqual(["alpha", "beta"]);
+  expect(readFileSync(join(dataDir, ".gemination-browser-v1"), "utf8")).toBe(dataDir + "\nabkit\n");
+}, 60_000);
+
+test("an ABKit pool login without an interactive desktop is refused before its data dir is made", () => {
+  const path = writeConfig(manifest({ accounts: [abkit("alpha")] }));
+  const result = command(["login", "--pool", path, "--account", "alpha"], { CI: "true" });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toMatch(/interactive desktop|only on macOS/);
+  expect(existsSync(join(root, "provider"))).toBe(false);
+});
+
 test("a missing secret fails before profile creation, with a redacted diagnostic", async () => {
   const config = await parse(manifest({
     proxies: { office: { server: "http://proxy.invalid", usernameEnv: "POOL_USER", passwordEnv: "POOL_PASS" } },

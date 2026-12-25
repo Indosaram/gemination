@@ -116,6 +116,8 @@ Newly generated approval codes accept Korean two-set input, full-width character
 
 Set `TAILSCALE_BIN` to the CLI executable and `TS_SOCKET` to a custom tailscaled socket path. Both status checks and Funnel use that socket.
 
+If `tailscaled` restarts after connection, Gemination automatically reopens its Funnel on the same address and port. Studio shows the tunnel as starting during recovery. Stopping the tunnel or switching modes cancels retries and closes only the connection Gemination started.
+
 If Tailscale is already installed and signed in, you can get a free fixed HTTPS address (`https://<device>.<tailnet>.ts.net`) without a personal domain.
 
 1. Install and sign in to Tailscale on your OS (macOS / Windows / Linux).
@@ -240,6 +242,26 @@ bun run core:test                                 # Rust core unit tests
 bun run core:bench                                # account selection/cooldown/context hot-path benchmark
 ```
 
+### 2cli direct invocation (`gemi` / `gemination ask|repl|status`)
+
+Call the local provider gateway (`http://127.0.0.1:8083/v1`) or the Gemini Agent track (`http://127.0.0.1:8084/v1`) directly from scripts or a terminal ([skill guide](skills/gemination-cli/SKILL.md)).
+
+```sh
+bun run install-cli --json                        # Install ~/.local/bin/gemi and gemination shims
+export GEMINATION_PROVIDER_API_KEY="your-key"     # Gemini Web: or --key-file / ~/.config/gemination/provider.key
+gemi status --json                                # Gemini Web: query /v1/capabilities, /v1/models, /v1/pool
+gemi ask --json "Summarize current work"          # One-shot prompt (auto Idempotency-Key)
+git diff | gemi ask -f src/cli.ts --json "Review" # Combine stdin + -f file attachment
+gemi ask -s my-work -a work --json "Continue"     # Pin session/account and save with -o
+gemi repl -m gemini-web                           # Gemini Web REPL (/model, /account, /session, /new, /status)
+
+export GEMINATION_AGENTS_API_KEY="agent-key"      # Gemini Agent: or --key-file / ~/.config/gemination/agents.key
+gemi status --agent --json                        # Gemini Agent: query /v1/capabilities, /v1/models
+gemi ask --agent --json "Summarize workspace"     # One-shot Gemini Agent call (model gemini-agents, port 8084)
+gemi ask -m gemini-agents:my-agent --json "Next"  # Model prefix also selects the Agent track
+gemi repl --agent                                 # Gemini Agent REPL (/new clears local history)
+```
+
 ### Web multi-account rotation
 
 When one Google account hits a limit or a block, it moves on to the next one. One account = one config profile
@@ -321,6 +343,8 @@ The gateway drives the dedicated browser only during a request, over a CDP (Chro
 
 For a default install the executable is found automatically. If you installed it on an external disk or a custom path, put the full path of the macOS app binary `ego lite.app/Contents/MacOS/ego lite` or the Windows `Citro Labs\ego lite\Application\ego.exe` in `GEMINATION_CHROME_BIN`. Do not specify `ego-browser`, which is a separate command rather than the app binary. There is no ego lite app for Linux. See [the release notes for the actual app verification scope](docs/release-notes-chromium.md).
 
+**ABKit:** `GEMINATION_BROWSER=abkit` uses [ABKit](https://github.com/stencil-hq/abkit), the WebKit host omp and Tern install at `~/.o2/lib/abkit` (protocol revision 2 or later; `curl -fsSL https://stencil.so/abkit.sh | sh`). It applies to `provider serve` and `provider login` only; Studio and account windows open Chromium-family browsers. `--browser-bin` (`GEMINATION_ABKIT_BIN`) names its `ABHost`, `--browser-profile-dir` (`GEMINATION_ABKIT_DATA_DIR`) its data dir (default: `abkit-data` in the config folder), and `GEMINATION_ABKIT_PROFILE` the profile in it (default `gemination`). The data dir passes the same privacy checks as a dedicated profile. Proxy, headless and Chromium profile settings are refused. On macOS, `provider login --browser abkit` shows Google's sign-in page, with the address filled in, in ABKit's ABView window. Passkeys are unavailable there, so sign in with a password or phone confirmation and close the window. In a pool, each account uses its own profile in one shared data dir ([pool guide](docs/provider-pool.md)).
+
 ### Use a Gemini Web account signed in through Aside
 
 Sign in to Gemini Web in Aside, then find the profile ID to use in `aside host profiles --host local`. Go 1.23 or later is required. If Aside or Go is not on `PATH`, set the absolute path of the executable in `GEMINATION_ASIDE_BIN` or `GEMINATION_GO_BINARY`.
@@ -336,7 +360,13 @@ bun run provider serve
 
 Replace the account value with your own, and set the same value of the API key in both the server and the client environment. In PowerShell set it with `$env:NAME = 'value'`. If you use `--config-dir` or Gemination's `--profile`, give the same option to the build and the run.
 
+Gemination opens request tabs at 1280×900 and checks the email in the visible Google account menu. It recognizes the account link at the bottom left even when the top button is hidden. If it cannot verify the account or the visible addresses disagree, it stops before sending. In protected mode, a new chat also needs a visible conversation list to confirm where the message will go.
+
 Once the server is up, check the model with `omp models gemination` and select it with `omp --model gemination/gemini-web`. Without extra configuration, `gemini-web` uses the model selected in Aside's Gemini Web. It supports text and function calling, and `stream: true` sends SSE after the web response finishes. If `browser_failed` is returned, check the profile and signed-in account in Aside. If a Gemini response does not finish in time it returns 504 `browser_timeout`. Browser-session failures (`browser_failed`, `browser_timeout`, `browser_canceled`, `invalid_browser_tool_reply`, and 429 `browser_busy` while processing) carry `X-Should-Retry: false`, so the client does not resend automatically, because the prompt may already have been sent.
+
+Gemination also supports Gemini’s form layout. It reads only the completed answer immediately following the submitted question. If the form already contains a draft, Gemination preserves it and stops with `409 conversation_mismatch`. Check Gemini for the previous question before sending again.
+
+Line breaks are preserved in multiline prompts. If the draft changes before submission, Gemination stops without sending. It waits for a late answer to finish without sending the prompt again.
 
 `response_format` accepts `text`, `json_object`, and `json_schema`; completed JSON replies and function arguments are validated. Malformed schemas and unsupported keywords return 400 before dispatch. Alongside basic type, range, object, and array constraints, supported assertions include `anyOf`, `oneOf`, `allOf`, `not`, bounded local `$ref`, Go RE2 `pattern`, and `uniqueItems`. `format` and remote/recursive references are unsupported. `strict: true` requires an object root, `additionalProperties: false` on every object, and all properties in `required`; use nullable values for optional data. Invalid completed output returns 502, and an invalid strict tool batch never delivers only its valid siblings. See the [provider contract](docs/provider-contract.md) for exact rules and migration.
 
@@ -360,6 +390,8 @@ Before running `bun run provider serve` you can adjust both budgets with `GEMINA
 
 Set `GEMINATION_BROWSER_TIMEOUT_MS` to an integer from 30000 to 1800000 milliseconds per request. The default is 120000. Chromium reserves five seconds for shutdown. Aside also caps the driver at 115 seconds. After updating, run `bun run provider build-browser` and restart the gateway.
 
+The mode menu has up to 15 seconds within the remaining request time. If a click times out or Gemini shows its Periodic Table, the driver can recheck the account and chat address and retry opening the menu once. This does not resend the prompt. Look for `PickerTimeout` on the single-request driver’s standard error for button state.
+
 Tool requests never use the automatic resend. For other requests the driver keeps waiting if the submitted question, streamed answer, thinking text or a progress indicator in the response area is visible. Use `Idempotency-Key` to prevent a resend even when the server accepts a prompt without showing any progress.
 
 **Resending without a key:** A new conversation opens one new tab at that account's chat home (`https://gemini.google.com/u/<number>/app`). Because Gemini sometimes receives a prompt but does not start answering, if 40 seconds have passed since sending and the minimum send interval has elapsed while the tab address has no chat ID, no response element, and more than 45 seconds remain before the deadline, it may resend once as a new chat. It re-checks the first chat right before opening the new tab and right before closing the first tab. If a chat ID or a response element appeared, it reads the answer from the first chat. If the shared cooldown started and the first chat is still stuck, it closes that chat and returns 429 with the existing deadline. Since it was already sent, the selected mode is not restored. If less than 30 seconds remain right before the resend it ends with 504 `browser_timeout`. A single driver run sends to Gemini at most twice. Account verification, answer waiting and answer reading use only the address and DOM of the tab it opened. At the end the driver writes the number of tabs opened up to sending the prompt to stderr as `navigations=<n>`. A cleanup tab opened to restore a selection does not count. The gateway discards driver stderr, so check it when running the driver directly.
@@ -379,7 +411,7 @@ To read and write files from OMP, run `omp --model gemination/gemini-web --tools
 
 When a tool result comes back, the gateway compares it with the previous call and the request record. The saved conversation's account, answer count and last answer body must all match before it sends the new result to that conversation. If the conversation changed it stops before sending. If the mode menu could not be verified on the first request, or the call record expired, it starts a new conversation from the full record of the next request.
 
-**Error retries without a key and with the legacy OMP adapter:** If Gemini Web shows only its own error sentence (`I encountered an error doing what you asked. Could you try again?` or `Sorry, something went wrong. Please try your request again.`) with no function call, it returns 502 `gemini_error_reply` (type `upstream_error`). No tool was run, so the client can resend the same request. The gateway does not resend on its own. If the sentence is part of a longer answer or comes together with a function call, it is handled normally. The gateway counts the number of consecutive error-sentence turns; it returns to 0 on a normal answer. After the first error sentence the next send waits until `GEMINATION_ERROR_REPLY_RETRY_DELAY` (default `15s`, 0 or more) has passed after that turn ends, and it does not resend as a new chat. The consecutive `GEMINATION_ERROR_REPLY_LIMIT`th error sentence (default `2`, 1 or more), and an error sentence in a turn the driver already resent as a new chat, carry `X-Should-Retry: false`. Once the limit is reached, for `GEMINATION_ERROR_REPLY_COOLDOWN` (default `15m`, greater than 0) every request is answered immediately with 429 `gemini_error_cooldown` (type `rate_limit_error`), `Retry-After` (remaining seconds) and `X-Should-Retry: false`, without sending to Gemini. Legacy OMP defaults to six HTTP transport attempts, but higher-level recovery may start another attempt group. The managed extension separately stops automatic regeneration of keyed requests. Durations use the Go format (`15s`, `15m`), and an invalid value prevents the gateway from starting. This state lives only in memory and is cleared when the gateway restarts.
+**Error retries without a key and with the legacy OMP adapter:** If Gemini Web shows only its own error sentence (`I encountered an error doing what you asked. Could you try again?`, `Sorry, something went wrong. Please try your request again.`, `I seem to be encountering an error. Can I try something else for you?` or `I'm having a hard time fulfilling your request. Can I help you with something else instead?`) with no function call, it returns 502 `gemini_error_reply` (type `upstream_error`). No tool was run, so the client can resend the same request. The gateway does not resend on its own. If the sentence is part of a longer answer or comes together with a function call, it is handled normally. The gateway counts the number of consecutive error-sentence turns; it returns to 0 on a normal answer. After the first error sentence the next send waits until `GEMINATION_ERROR_REPLY_RETRY_DELAY` (default `15s`, 0 or more) has passed after that turn ends, and it does not resend as a new chat. The consecutive `GEMINATION_ERROR_REPLY_LIMIT`th error sentence (default `2`, 1 or more), and an error sentence in a turn the driver already resent as a new chat, carry `X-Should-Retry: false`. Gemini also uses the `I'm having a hard time…` sentence to decline a request, so that sentence carries `X-Should-Retry: false` from its first turn. Once the limit is reached, for `GEMINATION_ERROR_REPLY_COOLDOWN` (default `15m`, greater than 0) every request is answered immediately with 429 `gemini_error_cooldown` (type `rate_limit_error`), `Retry-After` (remaining seconds) and `X-Should-Retry: false`, without sending to Gemini. Legacy OMP defaults to six HTTP transport attempts, but higher-level recovery may start another attempt group. The managed extension separately stops automatic regeneration of keyed requests. Durations use the Go format (`15s`, `15m`), and an invalid value prevents the gateway from starting. This state lives only in memory and is cleared when the gateway restarts.
 
 If Google considers this network's traffic abnormal and shows the `/sorry/` page (CAPTCHA) instead of Gemini, or shows a CAPTCHA in the Gemini screen, the driver stops before sending the prompt and does not touch the CAPTCHA. Because this page is usually triggered per network (public IP) rather than per account, the gateway records one network cooldown that ignores account·slot, for `GEMINATION_GOOGLE_SORRY_COOLDOWN` (default `60m`, greater than 0), and returns 429 `google_sorry_cooldown` (type `rate_limit_error`), `Retry-After` and `X-Should-Retry: false`. During the cooldown every gateway on this computer that uses the same state directory answers with the same 429 without opening Gemini under any account, and switching to another slot makes no difference. The record is kept on disk (`$XDG_STATE_HOME/gemination/google-cooldown/network`, or `~/.local/state/gemination/google-cooldown/network`), so it survives a gateway restart, and it contains no account address or profile. If the record cannot be read it treats the cooldown as active, and a gateway that cannot write it still honours the cooldown in memory. The gateway does not solve or bypass the CAPTCHA and does not change IP, use a proxy, or switch accounts. Do not retry before the cooldown ends.
 
@@ -397,9 +429,25 @@ Because Gemini Web strips the language label of code blocks, the gateway creates
 
 Running `bun run provider serve` without a browser binding (`GEMINATION_BROWSER`, `GEMINATION_ASIDE_PROFILE`, `GEMINATION_GOOGLE_ACCOUNT`) starts the default `gemini-web2api-go` v4.33.0 gateway. On the first run it downloads the binary for your OS and CPU and verifies its SHA-256 before every run. Accounts and the database are kept in the Gemination config folder's `provider/`. To use the account registration screen at `http://127.0.0.1:8083/admin`, set `GEMINATION_PROVIDER_ADMIN_TOKEN` to a value different from the API key before starting; if omitted, a random admin token is generated on each run. Once registration is done, select an ID from the model list. [Upstream release](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT notice](providers/gemini-web2api-go/LICENSE)
 
-### Client connection
+### Client connection (Tri-Protocol + 1-Command `connect` / `launch` / `relay`)
 
-In an OpenAI-compatible client, enter Base URL `http://127.0.0.1:8083/v1` and the value you set in `GEMINATION_PROVIDER_API_KEY`. The model listing and chat paths are `/v1/models` and `/v1/chat/completions` respectively.
+The browser gateway (`gemination provider build-browser && gemination provider serve`) serves **OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), and Gemini/Vertex (`/v1beta/models*`, `/v1beta1/projects/.../models/*`)** without touching personal browser Keychains/Cookies, without allowing `?key=` URL query authentication, and without writing plaintext API keys to client configs.
+
+```sh
+# Preview or write managed client entries (no plaintext API keys written)
+bun run provider connect
+bun run provider connect codex --write
+bun run provider connect opencode --write
+
+# Launch clients cleanly without mutating global credentials
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude --model gemini-web
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+
+# Install quota-saving async Gemini Web MCP + subagent relay (Antigravity & Claude Code)
+bun run provider relay install --target all
+```
 
 ```sh
 curl --fail --silent --show-error \
@@ -408,6 +456,30 @@ curl --fail --silent --show-error \
 ```
 
 `bun run provider omp` installs `extensions/gemination-provider.js` into the active OMP agent folder. OMP loads this extension at its normal startup, and if `GEMINATION_PROVIDER_API_KEY` is present in OMP's runtime environment it finds and registers the gateway's models. If a compatible `providers.gemination` entry already exists in the OMP model file it uses it as-is and does not modify the file. OMP may move `models.json` to `models.yml`, so check whichever of the two actually exists. If you use another local port, pass the same `--port` to `provider serve` and `provider omp`. To change the address registered via the extension, move the managed extension file out of the `extensions` folder and run the registration again. If you registered via the model file, edit that file's `providers.gemination.baseUrl`. An existing HTTPS gateway can be registered with `bun run provider omp https://gateway.example/v1`. Connect the MCP tools with `bun run connect omp` below.
+
+---
+
+## Gemini Agent track
+
+Alongside the Gemini Web browser gateway and `/v1/agents` / `/v1/interactions`, Gemination exposes an OpenAI-compatible track for Google managed agents.
+
+```sh
+export GEMINI_API_KEY=...
+export GEMINATION_AGENTS_ALLOW_PAID=1
+export GEMINATION_AGENTS_API_KEY="$(openssl rand -hex 24)"
+export GEMINATION_AGENT_ID=antigravity-preview-09-2026
+bun run src/cli.ts agents serve --port 8084 --local-mcp
+```
+
+- `POST /v1/chat/completions` — `model: gemini-agents` or `gemini-agents:<agent-id>` (`gemini-agent` alias accepted), `Idempotency-Key` replay/dedup, `: waiting` keepalive SSE stream
+- `POST /v1/responses` · `GET /v1/responses/<id>` · `POST /v1/responses/<id>/cancel` — OpenAI Responses API text `input`/`instructions`, keepalive + SSE events, idempotent replay, retrieval, and cancellation
+- `GET /v1/capabilities` · `/v1/models` — Bot Hub contract check and model list
+- `GEMINATION_AGENT_TOOLS_FILE` — configure `google_search`, `url_context`, `code_execution`, and `mcp_server` tools
+- `GEMINATION_AGENTS_LOCAL_MCP=1` or `--local-mcp` — exposes Gemination's 20 local MCP tools as `gemination_local` using the live tunnel URL from `gemination.lock` or `config.publicUrl`, reusing a 1-hour `gma_` OAuth token (hashes only in `state.json`, invalidated by `revoke`), with prompt-injection boundaries, workspace jail, Secret Shield, and audit logs. `agents serve` also supports `--key-file`, `--config-dir`, `--profile`, and `<configDir>/agents.key`.
+- `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — bidirectional Bot Hub peer thread and delegation tools
+- **Gemini Agent 2CLI**: `gemi status --agent`, `gemi ask --agent`, `gemi repl --agent`, `gemi ask -m gemini-agents:<id>` (default port `8084`, `GEMINATION_AGENTS_API_KEY` or `agents.key`)
+
+See [docs/agent-track.md](docs/agent-track.md) for full details and Bot Hub setup.
 
 ---
 

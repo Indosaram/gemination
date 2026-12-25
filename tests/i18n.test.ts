@@ -187,4 +187,15 @@ describe("Studio i18n runtime", () => {
       expect([key, stripPlaceholders(entry("ko", key)).trim().length > 0]).toEqual([key, true]);
     }
   });
+
+  test("Studio HTML renders topbar Star button and dismissible Star prompt", () => {
+    const html = renderDashboardHtml("0000");
+    expect(html).toContain('id="topbarStarLink"');
+    expect(html).toContain('id="starPromptPopup"');
+    expect(html).toContain("https://github.com/remorser58/gemination");
+    for (const locale of I18N.locales) {
+      I18N.setLocale(locale);
+      expect(I18N.t("starPopup.cta").length).toBeGreaterThan(0);
+    }
+  });
 });

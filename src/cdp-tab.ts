@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { CdpPipe } from "./cdp-pipe.ts";
-import { ChromiumLocator } from "./cdp-locator.ts";
+import { PageLocator } from "./cdp-locator.ts";
 import { BrowserDriverError } from "./page-driver.ts";
 
 const frame = z.object({ id: z.string(), parentId: z.string().optional(), loaderId: z.string().optional(), url: z.string(), urlFragment: z.string().optional() });
@@ -10,7 +10,7 @@ const accessibilityNodes = z.object({ nodes: z.array(z.object({ ignored: z.boole
 export type Role = { readonly role: string; readonly name: RegExp };
 // A signed-out Gemini landing page need not redirect to accounts.google.com.
 // Never click the sign-in control or attempt to answer a verification prompt.
-function needsLogin() {
+export function needsLogin() {
   const visible = (node: Element) => !node.closest('[inert], [aria-hidden="true"]') && getComputedStyle(node).visibility === "visible" && [...node.getClientRects()].some(r => r.width > 0 && r.height > 0);
   if ([...document.querySelectorAll('iframe[src^="https://accounts.google.com/"][src*="challenge"]')].some(visible)) return true;
   return !document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]') &&
@@ -18,7 +18,36 @@ function needsLogin() {
 }
 // Terminal across all owned tabs, including while another tab is cleaning up.
 export type Refusal = { reason?: "google_sorry" | "browser_login_required" };
-type BrowserAccount = { readonly email: string; readonly refusal: Refusal };
+export type BrowserAccount = { readonly email: string; readonly refusal: Refusal };
+
+// An address a tab shows latches Google's unusual-traffic page or its sign-in.
+export function observeRefusal(account: BrowserAccount, href: string) {
+  const url = URL.parse(href);
+  if (!url) return;
+  if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) account.refusal.reason = "google_sorry";
+  else if (url.hostname === "accounts.google.com") account.refusal.reason ??= "browser_login_required";
+}
+
+export function throwOnRefusal({ refusal: { reason } }: BrowserAccount) {
+  if (reason) throw new BrowserDriverError(reason, reason === "google_sorry" ? 75 : 77);
+}
+
+// What the page wrapper answers: another origin, a sign-in screen, or the value.
+const pageAnswer = z.object({
+  value: z.unknown().optional(), loginRequired: z.literal(true).optional(), mismatch: z.literal(true).optional(),
+  ambiguous: z.literal(true).optional(),
+});
+// A sign-in screen latches its refusal, then the tab's own check reports it.
+export function pageValue(answer: unknown, account: BrowserAccount, available: () => void): unknown {
+  const read = pageAnswer.parse(answer);
+  if (read.mismatch) throw new BrowserDriverError("account_mismatch");
+  if (read.ambiguous) throw new BrowserDriverError("ambiguous_browser_control");
+  if (read.loginRequired) {
+    account.refusal.reason ??= "browser_login_required";
+    available();
+  }
+  return read.value;
+}
 
 export class ChromiumTab {
   private address = "about:blank";
@@ -57,21 +86,17 @@ export class ChromiumTab {
   }
   private observe(href: string) {
     this.address = href;
-    const url = URL.parse(href);
-    if (!url) return;
-    if (/^(?:www\.)?google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith("/sorry")) this.account.refusal.reason = "google_sorry";
-    else if (url.hostname === "accounts.google.com") this.account.refusal.reason ??= "browser_login_required";
+    observeRefusal(this.account, href);
   }
   private available() {
     if (this.closed) throw new BrowserDriverError("browser_session_failed");
-    const { reason } = this.account.refusal;
-    if (reason) throw new BrowserDriverError(reason, reason === "google_sorry" ? 75 : 77);
+    throwOnRefusal(this.account);
   }
   send(method: string, params: object = {}) { return this.pipe.send(method, params, this.session); }
   on(method: string, listener: (params: unknown) => void) { return this.pipe.on(this.session, method, listener); }
   url() { return this.address; }
-  locator(css: string) { return new ChromiumLocator(this, [css]); }
-  getByRole(role: string, options: { readonly name: RegExp }) { return new ChromiumLocator(this, [], { role, name: options.name }); }
+  locator(css: string) { return new PageLocator(this, [css]); }
+  getByRole(role: string, options: { readonly name: RegExp }) { return new PageLocator(this, [], { role, name: options.name }); }
   async navigate(url: string) {
     this.available();
     const before = (await this.mainFrame()).loaderId;
@@ -121,10 +146,7 @@ export class ChromiumTab {
         arguments: [{ value: arg }, element ? { objectId: element } : { value: null }], awaitPromise: true, returnByValue: true, userGesture: true,
       }));
       if (result.exceptionDetails) throw new BrowserDriverError("browser_session_failed");
-      const read = z.object({ value: z.unknown().optional(), loginRequired: z.literal(true).optional(), mismatch: z.literal(true).optional() }).parse(result.result.value);
-      if (read.mismatch) throw new BrowserDriverError("account_mismatch");
-      if (read.loginRequired) { this.account.refusal.reason ??= "browser_login_required"; this.available(); }
-      return read.value;
+      return pageValue(result.result.value, this.account, () => this.available());
     } finally {
       if (element && !this.closed) await this.send("Runtime.releaseObject", { objectId: element });
     }

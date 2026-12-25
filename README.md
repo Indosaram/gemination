@@ -2,6 +2,10 @@
 
 # Gemination (제미네이션) — Gemini Web → Local PC MCP 커넥터
 
+<p align="center">
+  <a href="https://gemini.google/overview/"><img src="gemini.webp" alt="Google Gemini의 다채로운 별 모양 로고" width="80%"></a>
+</p>
+
 Gemination connects Gemini Web and local MCP clients to an authorized workspace, with a Studio UI, OAuth-protected HTTP transport, stdio integration, and an OpenAI-compatible model gateway.
 
 **Gemination(제미네이션)**은 [gemini.google.com](https://gemini.google.com)의 **공식 MCP 커넥터(Custom Connector)**를 통해 웹 채팅창에서 내 로컬 PC(**macOS · Windows · Linux**)의 파일, 검색, Git, 셸 명령, 백그라운드 프로세스를 제어할 수 있게 해주는 로컬 MCP 서버입니다.
@@ -116,6 +120,8 @@ bun run gui
 
 `TAILSCALE_BIN`으로 CLI 실행 파일을 지정하고 `TS_SOCKET`으로 기본값과 다른 tailscaled 소켓 경로를 지정할 수 있습니다. 상태 조회와 Funnel이 같은 소켓을 사용합니다.
 
+연결 후 `tailscaled`가 재시작되면 Gemination은 같은 주소와 포트에서 Funnel을 자동으로 다시 엽니다. 재연결 중에는 Studio에 시작 중으로 표시됩니다. 터널을 중지하거나 다른 방식으로 전환하면 재시도를 취소하고 Gemination이 연 연결만 닫습니다.
+
 Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무료 고정 HTTPS 주소(`https://<내장비>.<tailnet>.ts.net`)를 받을 수 있습니다.
 
 1. 사용 중인 OS(macOS / Windows / Linux)에 Tailscale을 설치 및 로그인합니다.
@@ -210,6 +216,9 @@ Tailscale이 이미 설치/로그인되어 있다면 개인 도메인 없이 무
 ```sh
 bun run gui                                       # Gemination Studio GUI + 로컬 MCP 1클릭 연동 + Chrome 로그인
 bun run connect gemini-cli                        # 한국 리전용 Gemini CLI stdio MCP 자동 등록 (터널 불필요)
+bun run connect claude                            # Claude Code (~/.claude.json) stdio MCP 자동 등록
+bun run connect codex                             # Codex CLI (~/.codex/config.toml 관리 블록) stdio MCP 자동 등록
+bun run connect opencode                          # OpenCode (~/.config/opencode/opencode.json) stdio MCP 자동 등록
 bun run connect agy                               # Google Antigravity stdio MCP 자동 등록 (~/.gemini/config/mcp_config.json, 재시작 필요)
 bun run connect omp                               # Oh My Pi (omp) stdio MCP 자동 등록 (~/.omp/agent/mcp.json)
 bun run connect claude-desktop                    # Claude Desktop stdio MCP 자동 등록
@@ -238,6 +247,26 @@ bun run core:build                                # Rust rotation-core 사이드
                                                   # 업데이트 후 사이드카 프로토콜 오류가 나면 다시 실행하고, GEMINATION_ROTATION_CORE를 쓴다면 새 경로로 바꾼 뒤 재시작
 bun run core:test                                 # Rust 코어 단위 테스트
 bun run core:bench                                # 계정 선택/쿨다운/컨텍스트 핫패스 벤치마크
+```
+
+### 2cli 직접 호출 (`gemi` / `gemination ask|repl|status`)
+
+로컬 프로바이더 게이트웨이(`http://127.0.0.1:8083/v1`)와 Gemini Agent 트랙(`http://127.0.0.1:8084/v1`)을 스크립트나 터미널에서 바로 호출할 수 있습니다([스킬 문서](skills/gemination-cli/SKILL.md)).
+
+```sh
+bun run install-cli --json                        # ~/.local/bin/gemi 및 gemination 셸 래퍼 설치
+export GEMINATION_PROVIDER_API_KEY="your-key"     # Gemini Web: 또는 --key-file / ~/.config/gemination/provider.key
+gemi status --json                                # Gemini Web: /v1/capabilities, /v1/models, /v1/pool 조회
+gemi ask --json "현재 작업 요약해줘"              # 단발 질의 (Idempotency-Key 자동 부여)
+git diff | gemi ask -f src/cli.ts --json "리뷰"   # stdin + -f 파일 첨부 조합
+gemi ask -s my-work -a work --json "이어서 답변"  # 세션/계정 핀 지정 + -o 파일 저장 가능
+gemi repl -m gemini-web                           # Gemini Web 대화형 REPL (/model, /account, /session, /new, /status)
+
+export GEMINATION_AGENTS_API_KEY="agent-key"     # Gemini Agent: 또는 --key-file / ~/.config/gemination/agents.key
+gemi status --agent --json                        # Gemini Agent: /v1/capabilities, /v1/models 조회
+gemi ask --agent --json "작업 폴더를 정리해줘"     # Gemini Agent 단발 질의 (모델은 gemini-agents, 기본 포트 8084)
+gemi ask -m gemini-agents:my-agent --json "이어서"  # 모델 접두사로도 Agent 트랙 자동 선택
+gemi repl --agent                                # Gemini Agent 대화형 REPL (/new는 이력만 초기화)
 ```
 
 ### 웹 다계정 로테이션
@@ -328,6 +357,8 @@ Windows에서는 Windows가 실제로 여는 폴더를 기준으로 확인합니
 
 기본 설치라면 실행 파일을 자동으로 찾습니다. 외장 디스크나 사용자 지정 경로에 설치했다면 `GEMINATION_CHROME_BIN`에 macOS 앱 본체 `ego lite.app/Contents/MacOS/ego lite` 또는 Windows의 `Citro Labs\ego lite\Application\ego.exe` 전체 경로를 넣으세요. `ego-browser`는 앱 본체가 아니라 별도 명령이므로 지정하지 마세요. Linux용 ego lite 앱은 없습니다. [릴리스 노트에서 실제 앱 검증 범위](docs/release-notes-chromium.md)를 확인할 수 있습니다.
 
+**ABKit:** omp·Tern이 `~/.o2/lib/abkit`에 설치하는 WebKit 호스트 [ABKit](https://github.com/stencil-hq/abkit)(프로토콜 revision 2 이상, `curl -fsSL https://stencil.so/abkit.sh | sh`)를 `GEMINATION_BROWSER=abkit`으로 씁니다. `provider serve`·`provider login` 전용이며, Studio와 계정 창은 Chromium 계열만 엽니다. `--browser-bin`(`GEMINATION_ABKIT_BIN`)은 `ABHost` 경로, `--browser-profile-dir`(`GEMINATION_ABKIT_DATA_DIR`)은 데이터 폴더(기본: 설정 폴더의 `abkit-data`), `GEMINATION_ABKIT_PROFILE`은 그 안의 프로필 이름(기본 `gemination`)입니다. 데이터 폴더는 전용 프로필과 같은 권한 확인을 거칩니다. 프록시·헤드리스·Chromium 프로필 설정은 받지 않습니다. macOS에서 `provider login --browser abkit`은 ABKit의 ABView 창에 Google 로그인 화면을 이메일이 채워진 채로 띄웁니다. 패스키는 쓸 수 없으니 비밀번호나 휴대폰 확인으로 로그인하고 창을 닫으세요. 풀에서는 계정마다 같은 데이터 폴더 안의 다른 프로필을 씁니다([풀 가이드](docs/provider-pool.md)).
+
 ### Aside에서 로그인한 Gemini Web 계정 사용
 
 Aside에서 Gemini Web에 로그인한 뒤 `aside host profiles --host local`에서 사용할 프로필 ID를 확인하세요. Go 1.23 이상이 필요합니다. Aside나 Go가 `PATH`에 없으면 `GEMINATION_ASIDE_BIN` 또는 `GEMINATION_GO_BINARY`에 실행 파일의 절대 경로를 지정하세요.
@@ -343,7 +374,13 @@ bun run provider serve
 
 계정 값은 본인의 것으로 바꾸고, API 키는 서버와 클라이언트 실행 환경에 같은 값을 설정하세요. PowerShell에서는 `$env:변수명 = '값'`으로 설정합니다. `--config-dir` 또는 Gemination의 `--profile`을 사용한다면 빌드와 실행에 같은 옵션을 주세요.
 
+Gemination은 요청용 탭을 1280×900으로 열고 화면에 보이는 Google 계정 메뉴에서 이메일을 확인합니다. 상단 버튼이 숨겨져 있어도 왼쪽 아래 계정 링크를 인식합니다. 계정을 확인할 수 없거나 표시된 이메일이 서로 다르면 전송하지 않습니다. 보호 모드에서 새 대화를 시작할 때는 메시지가 전송될 위치를 확인할 수 있도록 대화 목록도 보여야 합니다.
+
 서버가 뜨면 `omp models gemination`에서 모델을 확인하고 `omp --model gemination/gemini-web`으로 선택하세요. 별도 설정이 없으면 `gemini-web`은 Aside의 Gemini Web에서 선택한 모델을 사용합니다. 텍스트와 함수 호출을 지원하며, `stream: true`는 웹 응답이 완료된 뒤 SSE를 보냅니다. `browser_failed`가 반환되면 Aside에서 프로필과 로그인 계정을 확인하세요. Gemini 응답이 시간 안에 끝나지 않으면 504 `browser_timeout`을 반환합니다. 브라우저 세션이 실패한 응답(`browser_failed`, `browser_timeout`, `browser_canceled`, `invalid_browser_tool_reply`, 처리 중일 때의 429 `browser_busy`)에는 `X-Should-Retry: false`를 붙입니다. 프롬프트가 이미 전송됐을 수 있으므로 클라이언트가 자동으로 다시 보내지 않게 하려는 것입니다.
+
+Gemini의 새 입력 폼에서도 전송 버튼을 확인한 뒤, 보낸 질문 바로 다음에 있는 완료된 답변의 본문만 읽습니다. 새 폼에 이전 초안이 남아 있으면 덮어쓰지 않고 `409 conversation_mismatch`로 멈춥니다. 먼저 Gemini에서 이전 질문이 전송됐는지 확인하세요.
+
+여러 줄을 보낼 때는 줄바꿈을 보존합니다. 전송 직전에 입력 내용이 바뀌면 보내지 않습니다. 답변이 늦게 나타나도 같은 질문을 다시 보내지 않고 완료를 기다립니다.
 
 `response_format`은 `text`, `json_object`, `json_schema`를 받으며 완료된 JSON 답과 함수 인자를 검증합니다. 잘못된 스키마와 지원하지 않는 키워드는 전송 전에 400으로 거절합니다. 기본 타입·범위·객체·배열 제약에 더해 `anyOf`, `oneOf`, `allOf`, `not`, 제한된 로컬 `$ref`, Go RE2 `pattern`, `uniqueItems`를 지원합니다. `format`, 외부/재귀 참조 등은 지원하지 않습니다. `strict: true`는 객체 루트와 모든 객체의 `additionalProperties: false`, 전체 속성을 포함하는 `required`를 요구합니다. 선택적인 값은 nullable로 표현하세요. 검증에 실패한 완료 출력은 502로 끝나며, strict 함수 묶음은 일부만 전달하지 않습니다. 세부 규칙과 마이그레이션은 [Provider 계약](docs/provider-contract.md)을 확인하세요.
 
@@ -367,6 +404,8 @@ Aside 게이트웨이는 모든 모델의 `max_model_len`과 `max_output_tokens`
 
 `GEMINATION_BROWSER_TIMEOUT_MS`로 요청별 브라우저 제한 시간을 설정합니다. 밀리초 단위 정수 30000~1800000을 받으며 기본값은 120000입니다. Chromium은 종료 시간 5초를 제외한 나머지를 사용하고 Aside는 최대 115초입니다. 업데이트 후 `bun run provider build-browser`로 다시 빌드하고 게이트웨이를 재시작하세요.
 
+모델 선택 메뉴가 늦게 열리면 남은 요청 시간 안에서 최대 15초 동안 메뉴 열기를 시도합니다. 버튼 클릭이 시간 초과되거나 Gemini 주기율표가 나타나면 계정과 대화 주소를 다시 확인하고 메뉴 열기만 한 번 더 시도할 수 있습니다. 이 과정에서 프롬프트를 다시 보내지 않습니다. 일반 드라이버의 표준 오류에서 `PickerTimeout`으로 버튼 상태를 확인할 수 있습니다.
+
 도구 호출을 포함한 요청은 자동 재전송하지 않습니다. 일반 요청도 제출한 질문, 생성 중인 답변이나 생각 텍스트, 응답 영역의 진행 표시가 보이면 첫 채팅에서 기다립니다. 서버가 수락하고도 화면에 아무 표시가 없을 때의 중복을 피하려면 `Idempotency-Key`를 지정하세요.
 
 **키가 없는 요청의 재전송:** 새 대화는 그 계정의 채팅 첫 화면(`https://gemini.google.com/u/<번호>/app`)으로 새 탭 하나를 엽니다. Gemini가 프롬프트를 받고도 답을 시작하지 않는 일이 있어, 보낸 지 40초와 최소 전송 간격이 모두 지난 뒤 탭 주소에 채팅 ID가 없고 응답 요소도 없으며 마감까지 45초 이상 남으면 새 채팅으로 한 번 다시 보낼 수 있습니다. 새 탭을 열기 직전과 첫 탭을 닫기 직전에 첫 채팅을 다시 확인합니다. 채팅 ID나 응답 요소가 생겼으면 첫 채팅에서 답을 읽습니다. 공유 쿨다운이 시작된 경우 첫 채팅이 여전히 멈춰 있으면 그 채팅을 닫고 기존 기한으로 429를 반환합니다. 이미 보낸 뒤라 선택한 모드는 되돌리지 않습니다. 다시 보내기 직전에 30초 이상 남지 않았으면 504 `browser_timeout`으로 끝냅니다. 한 번의 드라이버 실행이 Gemini에 보내는 것은 최대 2번입니다. 계정 확인, 답 대기, 답 읽기는 연 탭의 주소와 DOM만 씁니다. 드라이버는 끝날 때 프롬프트를 보내기까지 연 탭 수를 stderr에 `navigations=<n>`으로 씁니다. 선택을 되돌리려고 여는 정리 탭은 이 수에 들어가지 않습니다. 정해진 실패 사유가 아닌 오류로 끝나 `browser_session_failed`를 쓸 때는 그 앞 줄에 `failure={"step":…,"name":…,"message":…}`를 씁니다. 멈춘 단계(예: `verify_account`, `wait_for_editor`, `fill_prompt`)와 원래 오류의 이름, 문구 앞 500자이고, 문구에는 페이지 내용이 들어갈 수 있습니다. `conversation_mismatch`로 끝날 때도 그 앞 줄에 `failure={"step":…,"name":"Error","message":"conversation_mismatch","check":…}`를 씁니다. `check`는 어긋난 비교의 이름(예: `turn_replaced`, `turn_text_differs`, `chat_moved_away`, `history_hash`)이고 페이지 내용은 담지 않습니다. 게이트웨이는 드라이버 stderr를 버리므로 드라이버를 직접 실행할 때 확인할 수 있습니다.
@@ -386,7 +425,7 @@ OMP에서 파일을 읽고 쓰려면 작업 폴더에서 `omp --model gemination
 
 도구 결과가 돌아오면 게이트웨이는 직전 호출과 요청 기록을 대조합니다. 저장된 대화의 계정, 답변 수, 마지막 답변 본문까지 일치해야 그 대화에 새 결과를 보냅니다. 대화가 달라졌으면 전송 전에 중단합니다. 첫 요청에서 모드 메뉴를 확인할 수 없거나 호출 기록이 만료된 경우에는 다음 요청의 전체 기록으로 새 대화를 시작합니다.
 
-**키가 없는 요청과 기존 OMP 어댑터의 오류 재시도:** Gemini Web이 답 대신 자체 오류 문장(`I encountered an error doing what you asked. Could you try again?` 또는 `Sorry, something went wrong. Please try your request again.`)만 보이고 함수 호출이 없으면 502 `gemini_error_reply`(type `upstream_error`)를 반환합니다. 도구는 실행되지 않았으므로 클라이언트가 같은 요청을 다시 보내면 됩니다. 게이트웨이는 스스로 다시 보내지 않습니다. 문장이 더 긴 답의 일부이거나 함수 호출과 함께 오면 평소처럼 처리합니다. 연속된 오류 문장 턴 수는 게이트웨이가 셉니다. 정상 답이 오면 0으로 돌아갑니다. 첫 오류 문장 뒤 다음 전송은 그 턴이 끝난 뒤 `GEMINATION_ERROR_REPLY_RETRY_DELAY`(기본 `15s`, 0 이상)가 지날 때까지 기다리고, 새 채팅으로 다시 보내지 않습니다. 연속 `GEMINATION_ERROR_REPLY_LIMIT`(기본 `2`, 1 이상)번째 오류 문장과, 드라이버가 이미 새 채팅으로 다시 보낸 턴의 오류 문장에는 `X-Should-Retry: false`를 붙입니다. 한도에 닿으면 그때부터 `GEMINATION_ERROR_REPLY_COOLDOWN`(기본 `15m`, 0보다 큼) 동안 모든 요청에 Gemini로 보내지 않고 바로 429 `gemini_error_cooldown`(type `rate_limit_error`)과 `Retry-After`(남은 초), `X-Should-Retry: false`를 돌려줍니다. 기존 OMP의 기본 HTTP 전송 시도 예산은 6회지만 상위 복구 계층이 새 시도 묶음을 시작할 수 있습니다. managed 확장은 keyed 요청의 자동 재생성을 별도로 차단합니다. 기간은 Go 형식(`15s`, `15m`)으로 쓰고, 값이 잘못되면 게이트웨이가 시작하지 않습니다. 이 상태는 메모리에만 있어 게이트웨이를 다시 시작하면 지워집니다.
+**키가 없는 요청과 기존 OMP 어댑터의 오류 재시도:** Gemini Web이 답 대신 자체 오류 문장(`I encountered an error doing what you asked. Could you try again?`, `Sorry, something went wrong. Please try your request again.`, `I seem to be encountering an error. Can I try something else for you?`, `I'm having a hard time fulfilling your request. Can I help you with something else instead?` 중 하나)만 보이고 함수 호출이 없으면 502 `gemini_error_reply`(type `upstream_error`)를 반환합니다. 도구는 실행되지 않았으므로 클라이언트가 같은 요청을 다시 보내면 됩니다. 게이트웨이는 스스로 다시 보내지 않습니다. 문장이 더 긴 답의 일부이거나 함수 호출과 함께 오면 평소처럼 처리합니다. 연속된 오류 문장 턴 수는 게이트웨이가 셉니다. 정상 답이 오면 0으로 돌아갑니다. 첫 오류 문장 뒤 다음 전송은 그 턴이 끝난 뒤 `GEMINATION_ERROR_REPLY_RETRY_DELAY`(기본 `15s`, 0 이상)가 지날 때까지 기다리고, 새 채팅으로 다시 보내지 않습니다. 연속 `GEMINATION_ERROR_REPLY_LIMIT`(기본 `2`, 1 이상)번째 오류 문장과, 드라이버가 이미 새 채팅으로 다시 보낸 턴의 오류 문장에는 `X-Should-Retry: false`를 붙입니다. `I'm having a hard time…` 문장은 Gemini가 요청을 거절할 때도 쓰므로 첫 턴부터 `X-Should-Retry: false`를 붙입니다. 한도에 닿으면 그때부터 `GEMINATION_ERROR_REPLY_COOLDOWN`(기본 `15m`, 0보다 큼) 동안 모든 요청에 Gemini로 보내지 않고 바로 429 `gemini_error_cooldown`(type `rate_limit_error`)과 `Retry-After`(남은 초), `X-Should-Retry: false`를 돌려줍니다. 기존 OMP의 기본 HTTP 전송 시도 예산은 6회지만 상위 복구 계층이 새 시도 묶음을 시작할 수 있습니다. managed 확장은 keyed 요청의 자동 재생성을 별도로 차단합니다. 기간은 Go 형식(`15s`, `15m`)으로 쓰고, 값이 잘못되면 게이트웨이가 시작하지 않습니다. 이 상태는 메모리에만 있어 게이트웨이를 다시 시작하면 지워집니다.
 
 Google이 이 네트워크의 트래픽을 비정상으로 보고 Gemini 대신 `/sorry/` 페이지(보안 문자 확인)를 띄우거나 Gemini 화면에 보안 문자 확인을 표시하면, 드라이버는 프롬프트를 보내기 전에 멈추고 보안 문자에는 손대지 않습니다. 이 페이지는 보통 계정이 아니라 네트워크(공인 IP) 단위로 걸리므로, 게이트웨이는 계정·슬롯을 가리지 않는 네트워크 쿨다운 하나를 `GEMINATION_GOOGLE_SORRY_COOLDOWN`(기본 `60m`, 0보다 큼) 동안 기록하고 429 `google_sorry_cooldown`(type `rate_limit_error`)과 `Retry-After`, `X-Should-Retry: false`를 돌려줍니다. 쿨다운 동안에는 같은 상태 디렉터리를 쓰는 이 컴퓨터의 모든 게이트웨이가 어떤 계정으로도 Gemini를 열지 않고 같은 429로 답합니다. 다른 슬롯으로 바꿔 보내도 마찬가지입니다. 기록은 디스크(`$XDG_STATE_HOME/gemination/google-cooldown/network`, 없으면 `~/.local/state/gemination/google-cooldown/network`)에 남으므로 게이트웨이를 다시 시작해도 유지되고, 계정 주소나 프로필은 담지 않습니다. 기록을 읽을 수 없으면 쿨다운이 걸린 것으로 보고, 기록을 쓰지 못해도 그 게이트웨이는 메모리에서 쿨다운을 지킵니다. 게이트웨이는 보안 문자를 풀거나 우회하지 않고, IP 변경·프록시·계정 바꾸기도 하지 않습니다. 쿨다운이 끝나기 전에 다시 시도하지 마세요.
 
@@ -404,9 +443,25 @@ Gemini Web은 코드 블록의 언어 표시를 지우므로 게이트웨이는 
 
 브라우저 바인딩(`GEMINATION_BROWSER`, `GEMINATION_ASIDE_PROFILE`, `GEMINATION_GOOGLE_ACCOUNT`) 없이 `bun run provider serve`를 실행하면 기본 `gemini-web2api-go` v4.33.0 게이트웨이를 시작합니다. 첫 실행에 OS와 CPU에 맞는 바이너리를 받고 실행 전마다 SHA-256을 검증합니다. 계정과 데이터베이스는 Gemination 설정 폴더의 `provider/`에 보관합니다. 계정 등록 화면 `http://127.0.0.1:8083/admin`을 쓰려면 실행 전에 `GEMINATION_PROVIDER_ADMIN_TOKEN`에 API 키와 다른 값을 설정하세요. 생략하면 실행마다 임의의 관리 토큰을 생성합니다. 등록을 마치면 모델 목록에 나온 ID를 선택하세요. [Upstream 릴리스](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 고지](providers/gemini-web2api-go/LICENSE)
 
-### 클라이언트 연결
+### 클라이언트 연결 (3중 프로토콜 + 원커맨드 `connect` / `launch` / `relay`)
 
-OpenAI 호환 클라이언트에 Base URL `http://127.0.0.1:8083/v1`과 `GEMINATION_PROVIDER_API_KEY`에 설정한 값을 입력하세요. 모델 조회와 채팅 경로는 각각 `/v1/models`, `/v1/chat/completions`입니다.
+브라우저 게이트웨이(`gemination provider build-browser && gemination provider serve`)는 단일 엔드포인트에서 **OpenAI(`/v1/chat/completions`, `/v1/responses`), Anthropic(`/v1/messages`, `/v1/messages/count_tokens`), Gemini/Vertex(`/v1beta/models/*`, `/v1beta1/projects/.../models/*`)** 를 동시에 제공합니다(OS 키체인·개인 브라우저 쿠키 복호화 미사용, Gemini `?key=` 쿼리 인증 차단, 설정 파일에 평문 API 키 미기록).
+
+```sh
+# 1. 상태/설정 스니펫 확인 또는 관리 블록 기록 (평문 키 미기록)
+bun run provider connect                          # 연결 안내 및 모델 목록 확인
+bun run provider connect codex --write            # ~/.codex/config.toml 관리 블록 등록 (env_key 참조)
+bun run provider connect opencode --write         # ~/.config/opencode/opencode.json 등록 ({env:GEMINATION_PROVIDER_API_KEY})
+
+# 2. 기존 로그인 설정을 오염시키지 않는 격리 실행 (launch)
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude --model gemini-web
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+
+# 3. Antigravity / Claude Code 쿼터 절약 비동기 Gemini Web 릴레이 플러그인 설치
+bun run provider relay install --target all       # Antigravity gemination-relay + Claude haiku 릴레이 설치
+```
 
 ```sh
 curl --fail --silent --show-error \
@@ -415,6 +470,30 @@ curl --fail --silent --show-error \
 ```
 
 `bun run provider omp`는 활성 OMP 에이전트 폴더에 `extensions/gemination-provider.js`를 설치합니다. OMP는 평소 시작할 때 이 확장을 불러오고, OMP 실행 환경에 `GEMINATION_PROVIDER_API_KEY`가 있으면 게이트웨이의 모델을 찾아 등록합니다. 호환되는 `providers.gemination` 항목이 OMP 모델 파일에 이미 있으면 그대로 사용하고 파일을 고치지 않습니다. OMP는 `models.json`을 `models.yml`로 옮길 수 있으니 둘 중 실제로 있는 파일을 확인하세요. 다른 로컬 포트를 사용하면 `provider serve`와 `provider omp`에 같은 `--port`를 지정하세요. 확장으로 등록한 주소를 바꾸려면 관리되는 확장 파일을 `extensions` 폴더 밖으로 옮긴 뒤 등록을 다시 실행하세요. 모델 파일로 등록한 경우에는 그 파일의 `providers.gemination.baseUrl`을 고치세요. 기존 HTTPS 게이트웨이는 `bun run provider omp https://gateway.example/v1`로 등록할 수 있습니다. MCP 도구는 아래의 `bun run connect omp`로 연결합니다.
+
+---
+
+## Gemini Agent 트랙
+
+기존 Gemini Web 브라우저 게이트웨이와 `/v1/agents`·`/v1/interactions` 관리형 에이전트 API를 유지하면서, Google 관리형 Gemini Agent를 OpenAI 호환 트랙으로도 실행할 수 있습니다.
+
+```sh
+export GEMINI_API_KEY=...
+export GEMINATION_AGENTS_ALLOW_PAID=1
+export GEMINATION_AGENTS_API_KEY="$(openssl rand -hex 24)"
+export GEMINATION_AGENT_ID=antigravity-preview-09-2026
+bun run src/cli.ts agents serve --port 8084 --local-mcp
+```
+
+- `POST /v1/chat/completions` — `model: gemini-agents` 또는 `gemini-agents:<agent-id>` (이전 `gemini-agent`는 별칭으로 허용), `Idempotency-Key` 재생·중복 방지, `: waiting` keepalive SSE 스트림
+- `POST /v1/responses` · `GET /v1/responses/<id>` · `POST /v1/responses/<id>/cancel` — OpenAI Responses API 텍스트 입력(`input`), `instructions`, `: waiting` keepalive + SSE 이벤트(`response.output_text.delta` 등), `Idempotency-Key` 재생, 응답 조회·취소. 이전 응답 이어쓰기는 전체 대화를 `input`에 담는 방식만 지원
+- `GET /v1/capabilities`·`/v1/models` — Bot Hub 계약 검증과 모델 목록
+- `GEMINATION_AGENT_TOOLS_FILE` — `google_search`, `url_context`, `code_execution`, `mcp_server` 도구 설정
+- `GEMINATION_AGENTS_LOCAL_MCP=1` 또는 `--local-mcp` — 현재 Gemination의 로컬 MCP 도구 20종(파일·검색·Git·셸·프로세스·실행 취소·라이프사이클 등)을 `gemination_local` `mcp_server`로 에이전트에 제공. `gemination serve`로 공개 터널(`tailscale`·`quick`는 `gemination.lock` 자동 감지, `custom`은 `publicUrl` 사용)이 열려 있어야 하며, 1시간 수명의 `gma_` OAuth 토큰을 재사용하고 상태 파일에는 해시만 저장합니다(`revoke` 시 즉시 무효화·재발급). 기존 workspace jail·Secret Shield·프롬프트 인젝션 경계(신뢰 불가 도구 출력 래핑 + 시스템 가드레일)·감사 로그·`revoke`가 그대로 적용됩니다. `GEMINATION_AGENTS_LOCAL_MCP=0`으로 끌 수 있고 `GEMINATION_AGENTS_LOCAL_MCP_URL`로 URL을 덮어쓸 수 있습니다. `agents run`·`agents mcp-stdio`도 같은 설정과 `--local-mcp`를 지원하며, `agents serve`는 `--key-file`·`--config-dir`·`--profile` 및 `<configDir>/agents.key`를 지원합니다.
+- `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — Bot Hub 원격 MCP 도구로 봇간 스레드·위임 양방향 통신
+- **Gemini Agent 2CLI**: `gemi status --agent`, `gemi ask --agent`, `gemi repl --agent`, `gemi ask -m gemini-agents:<id>` (기본 포트 8084, `GEMINATION_AGENTS_API_KEY` 또는 `agents.key`). OMP 웹 게이트웨이와 CLI의 기본 모델 이름은 Gemini Web `gemini-web`, Gemini Agent `gemini-agents`입니다.
+
+자세한 설정과 Bot Hub 연결은 [Gemini Agent 트랙](docs/agent-track.md)을 참고하세요.
 
 ---
 

@@ -55,6 +55,8 @@ export interface TokenRecord {
   expiresAt: number;
   revoked: boolean;
   pairedAccessHash?: string;
+  // Set on a rotated access token so revocation still reaches its grace-window predecessor after restart.
+  previousAccessHash?: string;
 }
 
 export interface PersistedOAuthState {
@@ -132,4 +134,5 @@ export interface ToolContext {
     list(): ManagedProcessInfo[];
   };
   authInfo?: AuthInfo;
+  issueImageTicket?: (data: Buffer, mimeType: string) => { url: string; expiresAt: string } | null;
 }

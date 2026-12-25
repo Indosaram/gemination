@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { atomicWriteFile, ensureDirSecure } from "./config.ts";
 import type {
+  AuditEntry,
   AuthorizationCodeRecord,
   GeminationConfig,
   OAuthClientRecord,
@@ -19,6 +20,9 @@ const CONSENT_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_CONSENTS = 64;
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const REFRESH_ROTATION_GRACE_MS = 30 * 1000;
+const ACCESS_TOKEN_ROTATION_GRACE_MS = 60 * 1000;
+const MAX_REFRESH_GRACE_ENTRIES = 128;
 const MAX_REDIRECT_URIS = 32;
 const MAX_REDIRECT_URI_LEN = 2048;
 const MAX_DYNAMIC_CLIENTS = 64;
@@ -30,6 +34,8 @@ const PIN_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const DCR_RATE_LIMIT_MAX = 20;
 const DCR_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const ALLOWED_SCOPES = ["mcp:tools", "offline_access"];
+export const AGENT_MCP_CLIENT_ID = "gemination-agent-local";
+const MAX_AGENT_ACCESS_TOKENS = 256;
 
 const DEFAULT_REDIRECT_HOSTS = new Set([
   "oauth-redirect.googleusercontent.com",
@@ -195,8 +201,26 @@ export type OAuthLifecycleKind =
   | "cancelled"
   | "token_issued"
   | "token_refreshed"
+  | "token_refresh_grace"
   | "revoked"
   | "pin_rotated";
+
+type RefreshGracePayload = {
+  access_token: string;
+  token_type: "Bearer";
+  expires_in: number;
+  refresh_token: string;
+  scope: string;
+};
+
+type RefreshGraceEntry = {
+  readonly clientId: string;
+  readonly resource?: string;
+  readonly expiresAt: number;
+  readonly newRefreshHash: string;
+  readonly previousAccessHash?: string;
+  readonly payload: RefreshGracePayload;
+};
 
 export interface OAuthLifecycleEvent {
   ts: string;
@@ -268,7 +292,9 @@ export class OAuthServer {
   private consentSeq = 0;
   private lastPinRotationSeq = 0;
   private readonly lastConsentDecisions = new Map<string | undefined, { readonly kind: OAuthLifecycleKind; readonly seq: number }>();
+  private readonly refreshGrace = new Map<string, RefreshGraceEntry>();
   private onPinConsumed?: () => void;
+  private auditCallback?: (entry: Omit<AuditEntry, "ts">) => void;
 
   constructor(configDir: string, config: GeminationConfig) {
     ensureDirSecure(configDir);
@@ -281,11 +307,39 @@ export class OAuthServer {
     this.onPinConsumed = cb;
   }
 
+  setAuditLogger(cb: (entry: Omit<AuditEntry, "ts">) => void): void {
+    this.auditCallback = cb;
+  }
+
+  private emitAudit(
+    tool: string,
+    ok: boolean,
+    summary: string,
+    options?: { clientId?: string; error?: string },
+  ): void {
+    this.auditCallback?.({
+      tool,
+      clientId: options?.clientId,
+      ok,
+      durationMs: 0,
+      summary,
+      error: options?.error,
+    });
+  }
+
+  private pruneRefreshGrace(now: number): void {
+    for (const [key, entry] of this.refreshGrace) {
+      if (entry.expiresAt <= now) {
+        this.refreshGrace.delete(key);
+      }
+    }
+  }
+
   updateConfig(config: GeminationConfig): void {
     this.config = config;
   }
 
-  private recordEvent(kind: OAuthLifecycleKind, detail: string, resource?: string): void {
+  private recordEvent(kind: OAuthLifecycleKind, detail: string, resource?: string, clientId?: string): void {
     this.recentEvents.unshift({
       ts: new Date().toISOString(),
       kind,
@@ -300,6 +354,11 @@ export class OAuthServer {
     } else if (kind === "approved" || kind === "denied" || kind === "cancelled") {
       this.lastConsentDecisions.set(resource, { kind, seq: ++this.consentSeq });
     }
+    const ok = kind !== "denied" && kind !== "cancelled";
+    this.emitAudit(`oauth:${kind}`, ok, detail, {
+      clientId,
+      error: ok ? undefined : kind,
+    });
   }
 
   private pruneExpiredConsents(now: number): void {
@@ -472,6 +531,48 @@ export class OAuthServer {
     return found?.clientId;
   }
 
+  /**
+   * Issue an access token for a locally hosted MCP server called by a remote
+   * Gemini Agent. The plaintext token stays in the calling process only; state
+   * stores its hash and the same revocation path as ordinary OAuth tokens.
+   */
+  issueAgentMcpToken(mcpUrl: string, options: { ttlMs?: number } = {}): { token: string; expiresAt: number } {
+    const resource = normalizeResourceUri(mcpUrl);
+    const ttlMs = options.ttlMs ?? ACCESS_TOKEN_TTL_MS;
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error("Invalid agent MCP token lifetime");
+    const now = Date.now();
+    return this.withStateUpdate(() => {
+      if (!this.state.clients[AGENT_MCP_CLIENT_ID]) {
+        this.state.clients[AGENT_MCP_CLIENT_ID] = {
+          clientId: AGENT_MCP_CLIENT_ID,
+          clientName: "Gemini Agent (local MCP)",
+          redirectUris: [],
+          grantTypes: ["client_credentials"],
+          responseTypes: [],
+          tokenEndpointAuthMethod: "none",
+          createdAt: now,
+        };
+      }
+      const active = Object.entries(this.state.tokens)
+        .filter(([, record]) => record.clientId === AGENT_MCP_CLIENT_ID && record.kind === "access" && !record.revoked && record.expiresAt > now)
+        .sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+      while (active.length >= MAX_AGENT_ACCESS_TOKENS) {
+        const [hash, record] = active.shift()!;
+        record.revoked = true;
+        this.successfulMcpRequests.delete(hash);
+      }
+      const token = `gma_${randomToken(32)}`;
+      const tokenHash = sha256Hex(token);
+      const expiresAt = now + ttlMs;
+      this.state.tokens[tokenHash] = {
+        tokenHash, kind: "access", clientId: AGENT_MCP_CLIENT_ID,
+        scopes: ["mcp:tools"], resource, expiresAt, revoked: false,
+      };
+      this.persist();
+      return { token, expiresAt };
+    });
+  }
+
   recordSuccessfulMcpToolCall(authInfo: AuthInfo): void {
     const hash = sha256Hex(authInfo.token);
     const token = this.state.tokens[hash];
@@ -554,6 +655,7 @@ export class OAuthServer {
       this.persist();
       this.successfulMcpRequests.clear();
       this.authCodes.clear();
+      this.refreshGrace.clear();
       return count;
     });
     this.recordEvent("revoked", `모든 OAuth 토큰 ${count}건 폐기됨`);
@@ -1234,6 +1336,7 @@ export class OAuthServer {
     clientId: string,
     scopes: string[],
     resource: string | undefined,
+    previousAccessHash?: string,
   ): { accessToken: string; refreshToken: string; expiresIn: number } {
     const now = Date.now();
     const accessToken = `gma_${randomToken(32)}`;
@@ -1249,6 +1352,7 @@ export class OAuthServer {
       resource,
       expiresAt: now + ACCESS_TOKEN_TTL_MS,
       revoked: false,
+      previousAccessHash,
     };
     this.state.tokens[refreshHash] = {
       tokenHash: refreshHash,
@@ -1341,45 +1445,119 @@ export class OAuthServer {
     }
 
     if (grantType === "refresh_token") {
+      const now = Date.now();
+      this.pruneRefreshGrace(now);
       const refreshToken = fields.refresh_token;
       if (!refreshToken) {
+        this.emitAudit("oauth:token_error", false, "Missing refresh_token", { error: "invalid_request" });
         return oauthError("invalid_request", "Missing refresh_token", 400);
       }
       const refreshHash = sha256Hex(refreshToken);
       const record = this.state.tokens[refreshHash];
-      if (!record || record.kind !== "refresh" || record.revoked || record.expiresAt <= Date.now()) {
+      if (!record || record.kind !== "refresh" || record.revoked || record.expiresAt <= now) {
+        const grace = this.refreshGrace.get(refreshHash);
+        if (grace && grace.expiresAt > now) {
+          const clientAuth = this.authenticateTokenClient(req, fields, grace.clientId);
+          if (!clientAuth.ok) {
+            this.emitAudit("oauth:token_error", false, "Refresh grace client authentication failed", {
+              clientId: grace.clientId,
+              error: "invalid_client",
+            });
+            return clientAuth.response;
+          }
+          if (clientAuth.client.clientId !== grace.clientId) {
+            this.emitAudit("oauth:token_error", false, "Refresh grace token belongs to another client", {
+              clientId: clientAuth.client.clientId,
+              error: "invalid_grant",
+            });
+            return oauthError("invalid_grant", "Refresh token belongs to another client", 400);
+          }
+          if (fields.resource) {
+            const normalizedReqResource = normalizeResourceUri(fields.resource);
+            if (grace.resource && grace.resource !== normalizedReqResource) {
+              this.emitAudit("oauth:token_error", false, "Refresh grace resource mismatch", {
+                clientId: grace.clientId,
+                error: "invalid_target",
+              });
+              return oauthError("invalid_target", "Requested resource does not match token grant", 400);
+            }
+          }
+          const activeNew = this.state.tokens[grace.newRefreshHash];
+          if (activeNew && activeNew.kind === "refresh" && !activeNew.revoked && activeNew.expiresAt > now) {
+            this.recordEvent("token_refresh_grace", `${grace.clientId} 토큰 갱신 유예 재응답됨`, grace.resource, grace.clientId);
+            return jsonResponse(grace.payload);
+          }
+          this.refreshGrace.delete(refreshHash);
+        }
+        this.emitAudit("oauth:token_error", false, "Refresh token is invalid, expired, or revoked", {
+          clientId: record?.clientId,
+          error: "invalid_grant",
+        });
         return oauthError("invalid_grant", "Refresh token is invalid, expired, or revoked", 400);
       }
 
       const clientAuth = this.authenticateTokenClient(req, fields, record.clientId);
-      if (!clientAuth.ok) return clientAuth.response;
+      if (!clientAuth.ok) {
+        this.emitAudit("oauth:token_error", false, "Refresh token client authentication failed", {
+          clientId: record.clientId,
+          error: "invalid_client",
+        });
+        return clientAuth.response;
+      }
       if (clientAuth.client.clientId !== record.clientId) {
+        this.emitAudit("oauth:token_error", false, "Refresh token belongs to another client", {
+          clientId: clientAuth.client.clientId,
+          error: "invalid_grant",
+        });
         return oauthError("invalid_grant", "Refresh token belongs to another client", 400);
       }
 
       if (fields.resource) {
         const normalizedReqResource = normalizeResourceUri(fields.resource);
         if (record.resource && record.resource !== normalizedReqResource) {
+          this.emitAudit("oauth:token_error", false, "Requested resource does not match token grant", {
+            clientId: record.clientId,
+            error: "invalid_target",
+          });
           return oauthError("invalid_target", "Requested resource does not match token grant", 400);
         }
       }
 
-      // Rotate refresh token and revoke paired access token.
+      // Rotate the refresh token and shorten the paired access token to a brief
+      // grace window so requests sent with the just-rotated bearer token can
+      // finish while the client propagates the new token.
       record.revoked = true;
-      if (record.pairedAccessHash && this.state.tokens[record.pairedAccessHash]) {
-        this.state.tokens[record.pairedAccessHash]!.revoked = true;
+      const previousAccessHash = record.pairedAccessHash;
+      if (previousAccessHash && this.state.tokens[previousAccessHash]) {
+        const paired = this.state.tokens[previousAccessHash]!;
+        if (!paired.revoked && paired.expiresAt > now) {
+          paired.expiresAt = Math.min(paired.expiresAt, now + ACCESS_TOKEN_ROTATION_GRACE_MS);
+        }
       }
       delete this.state.tokens[refreshHash];
 
-      const issued = this.issueTokenPair(record.clientId, record.scopes, record.resource);
-      this.recordEvent("token_refreshed", `${record.clientId} 토큰 갱신됨`);
-      return jsonResponse({
+      const issued = this.issueTokenPair(record.clientId, record.scopes, record.resource, previousAccessHash);
+      const payload: RefreshGracePayload = {
         access_token: issued.accessToken,
         token_type: "Bearer",
         expires_in: issued.expiresIn,
         refresh_token: issued.refreshToken,
         scope: record.scopes.join(" "),
+      };
+      if (this.refreshGrace.size >= MAX_REFRESH_GRACE_ENTRIES) {
+        const oldestKey = this.refreshGrace.keys().next().value;
+        if (oldestKey) this.refreshGrace.delete(oldestKey);
+      }
+      this.refreshGrace.set(refreshHash, {
+        clientId: record.clientId,
+        resource: record.resource,
+        expiresAt: now + REFRESH_ROTATION_GRACE_MS,
+        newRefreshHash: sha256Hex(issued.refreshToken),
+        previousAccessHash,
+        payload,
       });
+      this.recordEvent("token_refreshed", `${record.clientId} 토큰 갱신됨`, record.resource, record.clientId);
+      return jsonResponse(payload);
     }
 
     return oauthError("unsupported_grant_type", `Unsupported grant_type: ${String(grantType)}`, 400);
@@ -1399,18 +1577,44 @@ export class OAuthServer {
         const record = this.state.tokens[hash];
         if (!record) return;
 
+        const revokeAccessChain = (accessHash: string, seen = new Set<string>()): void => {
+          if (seen.has(accessHash)) return;
+          seen.add(accessHash);
+          const access = this.state.tokens[accessHash];
+          if (!access || access.kind !== "access") return;
+          access.revoked = true;
+          if (access.previousAccessHash) {
+            revokeAccessChain(access.previousAccessHash, seen);
+          }
+        };
+
         record.revoked = true;
-        const pairedAccess = record.pairedAccessHash && this.state.tokens[record.pairedAccessHash];
-        if (pairedAccess) pairedAccess.revoked = true;
+        if (record.kind === "refresh" && record.pairedAccessHash) {
+          revokeAccessChain(record.pairedAccessHash);
+        }
         if (record.kind === "access") {
+          revokeAccessChain(hash);
           for (const candidate of Object.values(this.state.tokens)) {
             if (candidate.pairedAccessHash === hash) {
               candidate.revoked = true;
             }
           }
         }
+        for (const [graceKey, grace] of this.refreshGrace) {
+          if (
+            grace.newRefreshHash === hash ||
+            sha256Hex(grace.payload.access_token) === hash ||
+            grace.previousAccessHash === hash ||
+            (record.kind === "refresh" && grace.clientId === record.clientId && grace.newRefreshHash === hash)
+          ) {
+            if (grace.previousAccessHash) {
+              revokeAccessChain(grace.previousAccessHash);
+            }
+            this.refreshGrace.delete(graceKey);
+          }
+        }
         this.persist();
-        this.recordEvent("revoked", `${record.clientId} 토큰 폐기됨`);
+        this.recordEvent("revoked", `${record.clientId} 토큰 폐기됨`, record.resource, record.clientId);
       });
     }
     return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
@@ -1425,6 +1629,7 @@ export class OAuthServer {
     const baseChallenge = `Bearer realm="gemination", resource_metadata="${resourceMetadataUrl}"`;
 
     if (!authHeader || !authHeader.toLowerCase().startsWith("bearer ")) {
+      this.emitAudit("oauth:bearer_rejected", false, "Missing Bearer token", { error: "unauthorized" });
       return {
         ok: false,
         status: 401,
@@ -1436,6 +1641,7 @@ export class OAuthServer {
 
     const token = authHeader.slice(7).trim();
     if (!token) {
+      this.emitAudit("oauth:bearer_rejected", false, "Empty Bearer token", { error: "invalid_token" });
       return {
         ok: false,
         status: 401,
@@ -1448,6 +1654,10 @@ export class OAuthServer {
     this.syncState();
     const record = this.state.tokens[sha256Hex(token)];
     if (!record || record.kind !== "access" || record.revoked || record.expiresAt <= Date.now()) {
+      this.emitAudit("oauth:bearer_rejected", false, "Access token is invalid, expired, or revoked", {
+        clientId: record?.clientId,
+        error: "invalid_token",
+      });
       return {
         ok: false,
         status: 401,
@@ -1460,6 +1670,10 @@ export class OAuthServer {
     const expectedMcp = normalizeResourceUri(`${cleanBase}/mcp`);
     const expectedBase = normalizeResourceUri(cleanBase);
     if (record.resource && record.resource !== expectedMcp && record.resource !== expectedBase) {
+      this.emitAudit("oauth:bearer_rejected", false, "Access token audience does not match this MCP resource", {
+        clientId: record.clientId,
+        error: "invalid_token",
+      });
       return {
         ok: false,
         status: 401,

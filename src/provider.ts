@@ -1,16 +1,20 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { openAbkitLogin } from "./abkit-login.ts";
+import { abkitBinding, abkitDataDirectory, findAbkitHost, type AbkitBinding } from "./abkit-settings.ts";
 import { asideBinding, browserEnvironment, selectEnvironment } from "./aside-environment.ts";
 import { browserKind, type BrowserOptions, type ChromiumBinding, chromiumBinding, chromiumOptions, dedicatedDirectory, unsafeProfileLocation } from "./chromium-settings.ts";
 import { openBoundBrowserLogin, openGeminiLoginWindow } from "./browser-launcher.ts";
 import { browserProxyEnvironment } from "./browser-proxy.ts";
 import { parseProviderPoolStatus, prepareProviderPool, readProviderPool } from "./provider-pool.ts";
 import { ensureDirSecure, resolveConfigDir } from "./config.ts";
+import { apiRoot, defaultPort, runProviderConnect, runProviderLaunch } from "./provider-clients.ts";
+import { runProviderMcpStdio, runProviderRelayWorker } from "./provider-mcp.ts";
 import { ensureGatewayBinary, ProviderError } from "./provider-release.ts";
+import { runProviderRelayCommand } from "./provider-relay.ts";
 
-const defaultPort = 8083;
-const usage = "Usage: gemination provider serve [--pool <file> | --browser <kind>] [--port <port>] | validate --pool <file> | login [--pool <file> --account <id> | --browser <kind>] | pool-status [<base-url>] | build-browser | omp [<base-url>]";
+const usage = "Usage: gemination provider serve [--pool <file> | --browser <kind>] [--port <port>] | validate --pool <file> | login [--pool <file> --account <id> | --browser <kind>] | pool-status [<base-url>] | build-browser | omp [<base-url>] | connect [<target>] [--write|--remove] | launch <claude|codex|opencode|agy> [--model <id>] [--dry-run] [-- ...args] | mcp-stdio [<base-url>] | relay [status|install|uninstall|build]";
 const gatewaySource = join(import.meta.dir, "..", "providers", "gemini-web2api-go");
 const browserFilename = process.platform === "win32" ? "browser-gateway.exe" : "browser-gateway";
 const stockOsEnv = ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
@@ -24,8 +28,9 @@ const gatewaySettingsEnv = [
   "GEMINATION_MAX_PROMPT_BYTES", "GEMINATION_CONTEXT_COMPACTION",
   "GEMINATION_CONTINUATION_TTL", "GEMINATION_STREAM_KEEPALIVE",
 ] as const;
+const memoryCaptureEnv = ["OMATION_MEMORY_WRITER", "OMATION_MEMORY_CWD", "OMATION_MEMORY_AGENT_DIR", "CODEX_HOME", "OMO_AGENT_DIR"] as const;
 
-type BrowserBinding = ChromiumBinding | {
+type BrowserBinding = ChromiumBinding | AbkitBinding | {
   readonly GEMINATION_ASIDE_BIN: string;
   readonly GEMINATION_ASIDE_PROFILE: string;
   readonly GEMINATION_GOOGLE_ACCOUNT: string;
@@ -39,23 +44,44 @@ interface ProviderOptions extends BrowserOptions {
   readonly profile?: string;
   readonly pool?: string;
   readonly account?: string;
+  readonly write?: boolean;
+  readonly remove?: boolean;
+  readonly dryRun?: boolean;
+  readonly model?: string;
+  readonly target?: string;
+  readonly output?: string;
+  readonly noMcpMerge?: boolean;
+  readonly taskFile?: string;
+  readonly passthroughArgs?: readonly string[];
 }
 
-function apiRoot(value: string): string {
-  const url = URL.parse(value);
-  if (!url || url.username || url.password || url.search || url.hash) {
-    throw new ProviderError("Expected a provider URL without credentials, query, or fragment.");
+// ABKit takes its host as --browser-bin and its data dir as
+// --browser-profile-dir; the profile in it is GEMINATION_ABKIT_PROFILE.
+function readAbkitBinding(dir: string, options: BrowserOptions): AbkitBinding {
+  if (hasProxySettings(options) || options.browserHeadless !== undefined || process.env.GEMINATION_BROWSER_HEADLESS !== undefined ||
+      process.env.GEMINATION_BROWSER_PROFILE_DIR !== undefined || process.env.GEMINATION_ASIDE_PROFILE !== undefined) {
+    throw new ProviderError("ABKit takes --browser-bin, --browser-profile-dir (its data dir) and GEMINATION_ABKIT_PROFILE; proxy, headless, Aside and Chromium profile settings do not apply.");
   }
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
-    throw new ProviderError("Use HTTPS or a loopback HTTP address for the provider API key.");
+  const executable = findAbkitHost(options.browserBin ?? process.env.GEMINATION_ABKIT_BIN);
+  if (!executable) throw new ProviderError("Install ABKit (https://stencil.so/abkit.sh) or name its ABHost with --browser-bin / GEMINATION_ABKIT_BIN.");
+  const dataDir = options.browserProfileDir ?? process.env.GEMINATION_ABKIT_DATA_DIR ?? join(dir, "abkit-data");
+  const binding = abkitBinding.safeParse({
+    GEMINATION_BROWSER: "abkit", GEMINATION_ABKIT_BIN: resolve(executable), GEMINATION_ABKIT_DATA_DIR: dataDir,
+    GEMINATION_ABKIT_PROFILE: process.env.GEMINATION_ABKIT_PROFILE ?? "gemination",
+    GEMINATION_GOOGLE_ACCOUNT: process.env.GEMINATION_GOOGLE_ACCOUNT, GEMINATION_ASIDE_MODE_ID: process.env.GEMINATION_ASIDE_MODE_ID,
+    ...(unsafeProfileLocation() ? { GEMINATION_ALLOW_UNSAFE_PROFILE_LOCATION: "1" } : {}),
+  });
+  if (!binding.success) {
+    throw new ProviderError("Invalid ABKit binding. Set GEMINATION_GOOGLE_ACCOUNT to the account email, an absolute data dir, and a GEMINATION_ABKIT_PROFILE of letters, digits, _ and -.");
   }
-  const prefix = url.pathname.replace(/\/+$/, "");
-  if (prefix && !prefix.endsWith("/v1")) throw new ProviderError("Expected an OpenAI API base URL ending in /v1.");
-  return url.origin + (prefix || "/v1");
+  return binding.data;
 }
 
 function readBrowserBinding(dir: string, options: BrowserOptions): BrowserBinding | undefined {
+  if ((options.browser ?? process.env.GEMINATION_BROWSER) === "abkit") {
+    const binding = readAbkitBinding(dir, options);
+    return { ...binding, GEMINATION_ABKIT_DATA_DIR: abkitDataDirectory(binding.GEMINATION_ABKIT_DATA_DIR) };
+  }
   const kind = browserKind(options);
   const profile = process.env.GEMINATION_ASIDE_PROFILE;
   const account = process.env.GEMINATION_GOOGLE_ACCOUNT;
@@ -106,7 +132,8 @@ function checkPoolOptions(options: ProviderOptions): void {
   if (options.browser !== undefined || options.browserBin !== undefined || options.browserProfileDir !== undefined ||
       options.browserHeadless !== undefined || hasProxySettings(options) ||
       ["GEMINATION_BROWSER", "GEMINATION_CHROME_BIN", "GEMINATION_BROWSER_PROFILE_DIR", "GEMINATION_BROWSER_HEADLESS",
-        "GEMINATION_GOOGLE_ACCOUNT", "GEMINATION_ASIDE_PROFILE", "GEMINATION_ASIDE_BIN", "GEMINATION_ASIDE_MODE_ID"].some(name => process.env[name] !== undefined)) {
+        "GEMINATION_GOOGLE_ACCOUNT", "GEMINATION_ASIDE_PROFILE", "GEMINATION_ASIDE_BIN", "GEMINATION_ASIDE_MODE_ID",
+        "GEMINATION_ABKIT_BIN", "GEMINATION_ABKIT_DATA_DIR", "GEMINATION_ABKIT_PROFILE"].some(name => process.env[name] !== undefined)) {
     throw new ProviderError("A provider pool owns its account, browser and proxy bindings. Remove single-account flags and GEMINATION_BROWSER/ASIDE/GOOGLE_ACCOUNT settings.");
   }
 }
@@ -120,7 +147,8 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
   if (!browserGatewayIsExecutable(binary)) {
     throw new ProviderError("Browser gateway is missing or not executable. Run 'bun run provider build-browser' with the same config directory.");
   }
-  const driver = join(import.meta.dir, "GEMINATION_BROWSER" in binding ? "chromium-driver.ts" : "aside-driver.ts");
+  const driver = join(import.meta.dir, !("GEMINATION_BROWSER" in binding) ? "aside-driver.ts"
+    : binding.GEMINATION_BROWSER === "abkit" ? "abkit-driver.ts" : "chromium-driver.ts");
   if (!statSync(driver, { throwIfNoEntry: false })?.isFile()) {
     throw new ProviderError("Browser driver missing. Use a complete Gemination checkout.");
   }
@@ -131,6 +159,8 @@ function browserGateway(directory: string, port: number, binding: BrowserBinding
       ...browserEnvironment(),
       GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2",
       ...selectEnvironment(gatewaySettingsEnv),
+      ...selectEnvironment(memoryCaptureEnv),
+      GEMINATION_PROJECT_CWD: process.cwd(),
       ...binding,
       GEMINATION_DRIVER_BUN: process.execPath,
       GEMINATION_DRIVER_PATH: driver,
@@ -180,7 +210,8 @@ async function servePool(dir: string, port: number, filename: string, key: strin
   console.log(`Starting Gemination pool ${config.id} (${pool.members.length} accounts) on http://127.0.0.1:${port}/v1`);
   const child = Bun.spawn([binary, "--port", String(port)], {
     cwd: directory,
-    env: { ...browserEnvironment(), GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2", ...selectEnvironment(gatewaySettingsEnv), API_KEY: key,
+    env: { ...browserEnvironment(), GEMINATION_MAX_CONCURRENT_PER_ACCOUNT: "2", ...selectEnvironment(gatewaySettingsEnv),
+      ...selectEnvironment(memoryCaptureEnv), GEMINATION_PROJECT_CWD: process.cwd(), API_KEY: key,
       GEMINATION_POOL_BOOTSTRAP: "stdin", GEMINATION_DRIVER_BUN: process.execPath },
     stdin: "pipe", stdout: "ignore", stderr: "inherit",
   });
@@ -282,12 +313,129 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
   const [action, address, ...extra] = options.subArgs;
   const port = options.port ?? defaultPort;
   if (port < 1) throw new ProviderError("The provider requires a port between 1 and 65535.");
-  if (extra.length) throw new ProviderError(usage);
   const pool = options.pool ?? process.env.GEMINATION_PROVIDER_POOL;
   if (options.account !== undefined && (action !== "login" || pool === undefined)) throw new ProviderError("--account is supported only with provider login --pool.");
   if (options.pool !== undefined && !["serve", "login", "validate"].includes(action ?? "")) throw new ProviderError("--pool is supported with provider serve, login or validate.");
   if (hasProxySettings(options) && !["serve", "login"].includes(action ?? "") && (options.proxyServer !== undefined || options.proxyUsernameEnv !== undefined || options.proxyPasswordEnv !== undefined)) {
     throw new ProviderError("Proxy flags are supported with provider serve or login.");
+  }
+
+  if (action === "connect") {
+    const cleanRest = options.subArgs.slice(1).filter((token) => token !== "--remove");
+    if (
+      cleanRest.length > 2 ||
+      options.dryRun ||
+      options.model !== undefined ||
+      options.output !== undefined ||
+      options.noMcpMerge ||
+      options.taskFile !== undefined ||
+      (options.passthroughArgs?.length ?? 0) > 0
+    ) {
+      throw new ProviderError(usage);
+    }
+    const [arg1, arg2] = cleanRest;
+    const arg1IsUrl = typeof arg1 === "string" && /^https?:\/\//i.test(arg1);
+    const target = options.target ?? (arg1IsUrl ? "all" : arg1);
+    const baseUrlArg = arg1IsUrl ? arg1 : arg2;
+    if (arg1IsUrl && arg2 !== undefined) throw new ProviderError(usage);
+    await runProviderConnect({
+      target,
+      baseUrlArg,
+      port: options.port,
+      write: options.write,
+      remove: options.remove || options.subArgs.includes("--remove"),
+      configDir: options.configDir,
+    });
+    return;
+  }
+
+  if (action === "launch" || action === "wrap") {
+    if (
+      extra.length > 0 ||
+      options.write ||
+      options.remove ||
+      options.output !== undefined ||
+      options.noMcpMerge ||
+      options.taskFile !== undefined
+    ) {
+      throw new ProviderError(usage);
+    }
+    await runProviderLaunch({
+      target: options.target ?? address,
+      model: options.model,
+      dryRun: options.dryRun,
+      port: options.port,
+      configDir: options.configDir,
+      passthroughArgs: options.passthroughArgs,
+    });
+    return;
+  }
+
+  if (action === "mcp-stdio") {
+    if (
+      extra.length > 0 ||
+      options.write ||
+      options.remove ||
+      options.dryRun ||
+      options.model !== undefined ||
+      options.target !== undefined ||
+      options.output !== undefined ||
+      options.noMcpMerge ||
+      options.taskFile !== undefined ||
+      (options.passthroughArgs?.length ?? 0) > 0
+    ) {
+      throw new ProviderError(usage);
+    }
+    await runProviderMcpStdio({
+      baseUrlArg: address,
+      port: options.port,
+      configDir: options.configDir,
+    });
+    return;
+  }
+
+  if (action === "_relay-worker") {
+    if (address || extra.length > 0) throw new ProviderError(usage);
+    await runProviderRelayWorker({ taskFile: options.taskFile });
+    return;
+  }
+
+  if (action === "relay") {
+    if (
+      extra.length > 0 ||
+      options.write ||
+      options.remove ||
+      options.dryRun ||
+      options.model !== undefined ||
+      options.taskFile !== undefined ||
+      (options.passthroughArgs?.length ?? 0) > 0
+    ) {
+      throw new ProviderError(usage);
+    }
+    await runProviderRelayCommand({
+      action: address,
+      target: options.target,
+      output: options.output,
+      port: options.port,
+      configDir: options.configDir,
+      noMcpMerge: options.noMcpMerge,
+    });
+    return;
+  }
+
+  if (
+    extra.length ||
+    options.write ||
+    options.remove ||
+    options.dryRun ||
+    options.model !== undefined ||
+    options.target !== undefined ||
+    options.output !== undefined ||
+    options.noMcpMerge ||
+    options.taskFile !== undefined ||
+    (options.passthroughArgs?.length ?? 0) > 0
+  ) {
+    throw new ProviderError(usage);
   }
   switch (action) {
     case "serve":
@@ -302,9 +450,19 @@ export async function runProviderCommand(options: ProviderOptions): Promise<void
         if (!options.account) throw new ProviderError("Select a provider pool login with --account <id>.");
         const prepared = prepareProviderPool(await readProviderPool(pool), dir, { accountId: options.account });
         const member = prepared.members[0]!;
+        if (member.abkit) {
+          await openAbkitLogin(member.abkit, member.binding.GEMINATION_GOOGLE_ACCOUNT!);
+          break;
+        }
         if (!member.launch) throw new ProviderError("Pool login supports Chromium accounts. Sign into the configured Aside profile using Aside before serving.");
         console.log(`Opening pool account ${member.id}. Sign into its designated Google account, then close the dedicated browser window.`);
         await openBoundBrowserLogin(member.launch);
+        break;
+      }
+      if ((options.browser ?? process.env.GEMINATION_BROWSER) === "abkit") {
+        const binding = readAbkitBinding(dir, options);
+        await openAbkitLogin({ executable: binding.GEMINATION_ABKIT_BIN, dataDir: binding.GEMINATION_ABKIT_DATA_DIR, profile: binding.GEMINATION_ABKIT_PROFILE },
+          binding.GEMINATION_GOOGLE_ACCOUNT);
         break;
       }
       if (!browserKind(options)) throw new ProviderError("Choose --browser / GEMINATION_BROWSER for a dedicated gateway login.");

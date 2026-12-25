@@ -74,6 +74,15 @@ func (cache *continuationCache) remember(entry continuationReceipt, ttl time.Dur
 // Bind persistent conversation settings (model, tools, user) while ignoring
 // per-request sampling/storage/token-limit hints that commonly vary between SDK calls.
 func continuationScope(body []byte) (continuationKey, bool) {
+	return continuationScopeWithIgnored(body, "", nil, []string{
+		"messages", "stream", "stream_options",
+		"max_tokens", "max_completion_tokens", "temperature", "top_p",
+		"stop", "store", "n", "seed",
+		"frequency_penalty", "presence_penalty", "metadata", "service_tier",
+	})
+}
+
+func continuationScopeWithIgnored(body []byte, protocolTag string, extra map[string]any, ignored []string) (continuationKey, bool) {
 	rawFields, ok := receiptObject(body, false)
 	if !ok {
 		return continuationKey{}, false
@@ -81,7 +90,7 @@ func continuationScope(body []byte) (continuationKey, bool) {
 	// The request struct accepts case-insensitive top-level field names. Nested
 	// keys belong to tool schemas and other JSON values, where case is semantic.
 	// Folding those keys could bind a changed tool schema to an earlier chat.
-	fields := make(map[string]any, len(rawFields))
+	fields := make(map[string]any, len(rawFields)+len(extra)+1)
 	for key, value := range rawFields {
 		key = strings.ToLower(key)
 		if _, duplicate := fields[key]; duplicate {
@@ -89,13 +98,14 @@ func continuationScope(body []byte) (continuationKey, bool) {
 		}
 		fields[key] = value
 	}
-	for _, key := range []string{
-		"messages", "stream", "stream_options",
-		"max_tokens", "max_completion_tokens", "temperature", "top_p",
-		"stop", "store", "n", "seed",
-		"frequency_penalty", "presence_penalty", "metadata", "service_tier",
-	} {
+	for _, key := range ignored {
 		delete(fields, key)
+	}
+	if protocolTag != "" {
+		fields["_protocol"] = protocolTag
+	}
+	for k, v := range extra {
+		fields[k] = v
 	}
 	encoded, err := json.Marshal(fields)
 	return sha256.Sum256(encoded), err == nil

@@ -38,17 +38,17 @@ request replay, and limits. This read does not launch a browser or contact Googl
 
 | Capability | Browser contract |
 | --- | --- |
-| Endpoint | `POST /v1/chat/completions`; text input and output |
-| Tools | Function tools; `auto`, `none`, `required`, named choice; multiple calls |
+| Endpoint | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages` (+ `count_tokens`), `POST /v1beta/models/*:{generateContent,streamGenerateContent,countTokens}` (+ Vertex `/v1beta1/projects/...`); text input and output |
+| Tools | Function tools; `auto`, `none`, `required`/`any`, named choice; multiple calls |
 | Tool execution | Client/harness, after argument validation |
 | Tool implementation | Prompt emulation with a request nonce; not native constrained decoding |
 | Structured output | `text`, `json_object`, validated `json_schema` on non-tool replies |
-| Streaming | Buffered SSE after the completed reply is validated |
+| Streaming | Buffered SSE (and JSON array for Gemini `streamGenerateContent` without `?alt=sse`) after the completed reply is validated |
 | Usage | Estimated; not provider-reported or billable token accounting |
 | System/developer roles | Represented in the web prompt, not a native role channel |
 | Generation hints | `temperature`, `top_p`, token-limit hints, `stop`, `seed` and the other controls listed in capabilities are accepted but do not control web generation |
 | Thinking level | Only levels available in the selected web model's menu |
-| Other APIs | Responses, Anthropic Messages and Gemini generateContent are not implemented by this browser gateway |
+| Multi-protocol auth | OpenAI routes require `Authorization: Bearer`; Anthropic accepts `x-api-key` or `Bearer`; Gemini/Vertex accepts `x-goog-api-key` or `Bearer` (URL `?key=` query auth is strictly rejected with 401) |
 
 A 404 capability response means the client must use its existing compatibility
 configuration; it does not establish browser replay support. An advertised browser

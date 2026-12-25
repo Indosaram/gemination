@@ -114,6 +114,8 @@ bun run gui
 
 可用 `TAILSCALE_BIN` 指定 CLI 執行檔，以 `TS_SOCKET` 指定自訂的 tailscaled 通訊端路徑。狀態查詢與 Funnel 會使用同一個通訊端。
 
+連線後若 `tailscaled` 重新啟動，Gemination 會在原位址和連接埠自動重新開啟 Funnel。復原期間 Studio 會顯示正在啟動。停止通道或切換模式會取消重試，且只關閉 Gemination 啟動的連線。
+
 若已安裝並登入 Tailscale，即可在不需自有網域的情況下取得免費的固定 HTTPS 位址（`https://<裝置>.<tailnet>.ts.net`）。
 
 1. 在使用的 OS（macOS／Windows／Linux）上安裝並登入 Tailscale。
@@ -238,6 +240,26 @@ bun run core:test                                 # Rust 核心單元測試
 bun run core:bench                                # 帳號選擇／冷卻／脈絡熱路徑基準測試
 ```
 
+### 2cli 直接呼叫（`gemi` / `gemination ask|repl|status`）
+
+可在腳本或終端機中直接呼叫本機模型閘道（`http://127.0.0.1:8083/v1`）或 Gemini Agent 軌道（`http://127.0.0.1:8084/v1`）（詳見[技能文件](skills/gemination-cli/SKILL.md)）。
+
+```sh
+bun run install-cli --json                        # 安裝 ~/.local/bin/gemi 與 gemination 啟動腳本
+export GEMINATION_PROVIDER_API_KEY="your-key"     # Gemini Web：或使用 --key-file / ~/.config/gemination/provider.key
+gemi status --json                                # Gemini Web：查詢 /v1/capabilities、/v1/models、/v1/pool
+gemi ask --json "總結目前工作"                     # 單次提問（自動附帶 Idempotency-Key）
+git diff | gemi ask -f src/cli.ts --json "審查"   # 組合 stdin 與 -f 檔案附件
+gemi ask -s my-work -a work --json "繼續回答"     # 指定工作階段/帳號，並可用 -o 儲存輸出
+gemi repl -m gemini-web                           # Gemini Web 互動式 REPL（/model, /account, /session, /new, /status）
+
+export GEMINATION_AGENTS_API_KEY="agent-key"      # Gemini Agent：或使用 --key-file / ~/.config/gemination/agents.key
+gemi status --agent --json                        # Gemini Agent：查詢 /v1/capabilities、/v1/models
+gemi ask --agent --json "整理目前工作區"            # Gemini Agent 單次提問（預設模型 gemini-agents，連接埠 8084）
+gemi ask -m gemini-agents:my-agent --json "繼續"  # 模型前綴也會自動選擇 Agent 軌道
+gemi repl --agent                                 # Gemini Agent 互動式 REPL（/new 清空本機紀錄）
+```
+
 ### 網頁多帳號輪替
 
 某個 Google 帳號達到額度或遭封鎖時，會改用下一個帳號。一個帳號 = 一個設定檔
@@ -318,6 +340,8 @@ CLI 優先於環境變數。具名的 Gemination 設定檔可用 `bun run src/cl
 
 預設安裝會自動尋找執行檔。若安裝在外接磁碟或自訂路徑，請在 `GEMINATION_CHROME_BIN` 放入 macOS 應用程式本體 `ego lite.app/Contents/MacOS/ego lite` 或 Windows `Citro Labs\ego lite\Application\ego.exe` 的完整路徑。`ego-browser` 是獨立指令而非應用程式本體，請勿指定。Linux 沒有 ego lite 應用程式。[實際應用程式驗證範圍請見發行說明](docs/release-notes-chromium.md)。
 
+**ABKit** 透過 `GEMINATION_BROWSER=abkit` 為 `provider serve` 和 `provider login` 啟用 [ABKit](https://github.com/stencil-hq/abkit)（通訊協定版本 2 以上）。預設使用 `~/.o2/lib/abkit/ABHost`。`GEMINATION_ABKIT_BIN` 指定執行檔，`GEMINATION_ABKIT_DATA_DIR` 指定專用資料目錄，`GEMINATION_ABKIT_PROFILE` 指定其中的設定檔名稱。macOS 使用者可透過 `provider login --browser abkit` 開啟 ABView 登入，完成後請關閉視窗。[帳號集區](docs/provider-pool.md)中每個帳號必須使用獨立的設定檔。同一帳號的並行請求共用一個 ABHost，各自使用獨立分頁。
+
 ### 使用在 Aside 登入的 Gemini Web 帳號
 
 在 Aside 登入 Gemini Web 後，於 `aside host profiles --host local` 確認要使用的設定檔 ID。需要 Go 1.23 以上。若 Aside 或 Go 不在 `PATH` 中，請在 `GEMINATION_ASIDE_BIN` 或 `GEMINATION_GO_BINARY` 指定執行檔的絕對路徑。
@@ -333,7 +357,13 @@ bun run provider serve
 
 請將帳號值改為你自己的，並在伺服器與用戶端環境設定相同的 API 金鑰。PowerShell 請以 `$env:變數名 = '值'` 設定。若使用 `--config-dir` 或 Gemination 的 `--profile`，請在建置與執行時給予相同選項。
 
+Gemination 將請求專用分頁設為 1280×900，並透過可見的 Google 帳戶選單核對電子郵件地址。即使頂端按鈕隱藏，也能辨識左下角的帳戶連結。若無法確認帳戶或顯示的電子郵件地址不一致，就不會傳送。在保護模式下，新對話還需顯示對話清單，以確認訊息的去向。
+
 伺服器啟動後，可用 `omp models gemination` 確認模型並以 `omp --model gemination/gemini-web` 選擇。若無額外設定，`gemini-web` 會使用 Aside 的 Gemini Web 中所選模型。支援文字與函式呼叫，`stream: true` 會於網頁回應完成後送出 SSE。若回傳 `browser_failed`，請在 Aside 確認設定檔與登入帳號。若 Gemini 回應未在時限內完成，會回傳 504 `browser_timeout`。瀏覽器工作階段失敗的回應（`browser_failed`、`browser_timeout`、`browser_canceled`、`invalid_browser_tool_reply`，以及處理中的 429 `browser_busy`）會附上 `X-Should-Retry: false`，避免用戶端自動重送，因為提示可能已送出。
+
+Gemination 也支援 Gemini 的新版輸入表單，僅讀取緊接在已送出問題之後且已完成的回覆內文。如果表單已有草稿，Gemination 會保留草稿並傳回 `409 conversation_mismatch`。再次傳送前，請先在 Gemini 確認上一個問題是否已送出。
+
+多行提示會保留換行。若送出前輸入內容發生變化，Gemination 會停止傳送。即使回覆延遲出現，也會等待回覆完成，不會重複傳送。
 
 `response_format` 支援 `text`、`json_object` 與 `json_schema`，在生成完成後驗證 JSON 回覆與函式參數。格式錯誤或不支援的 schema 關鍵字會在傳送前回傳 400。除基本型別、範圍、物件與陣列限制外，亦支援 `anyOf`、`oneOf`、`allOf`、`not`、有限的本地 `$ref`、Go RE2 `pattern` 與 `uniqueItems`；不支援 `format`、遠端或遞迴參照。`strict: true` 要求物件根節點、每個物件的 `additionalProperties: false`，並將所有屬性列入 `required`；選擇性資料請用 nullable。完成輸出不符規則時回傳 502，strict 工具批次不會只交付有效部分。完整規則與遷移請見 [Provider 契約](docs/provider-contract.md)。
 
@@ -357,6 +387,8 @@ Aside 閘道會在所有模型的 `/v1/models` 中帶上 `max_model_len` 與 `ma
 
 使用 `GEMINATION_BROWSER_TIMEOUT_MS` 設定每次請求的瀏覽器時限。可填入 30000 到 1800000 的整數，單位為毫秒，預設為 120000。Chromium 預留 5 秒關閉程序，Aside 的驅動程式最多執行 115 秒。更新後請執行 `bun run provider build-browser` 並重新啟動閘道。
 
+開啟模式選單最多使用剩餘請求時間中的 15 秒。如果點選逾時或 Gemini 顯示元素週期表，驅動程式可再次確認帳號和對話網址，然後重試開啟選單一次。此操作不會重新傳送提示詞。可在單一請求驅動程式的標準錯誤輸出中尋找 `PickerTimeout` 查看按鈕狀態。
+
 工具請求不會自動重送。其他請求若已顯示送出的問題、串流回答、思考文字或回應區域的進度指示，驅動程式會繼續等候。若要避免伺服器已接收但畫面尚無進度時重送，請使用 `Idempotency-Key`。
 
 **未使用 key 的重送：** 新對話會在該帳號的對話首頁（`https://gemini.google.com/u/<編號>/app`）開啟一個新分頁。由於 Gemini 有時收到提示卻不開始作答，若送出後已過 40 秒且已超過最小傳送間隔，同時分頁位址沒有對話 ID、沒有回應元素，且距離期限仍有 45 秒以上，則可作為新對話重送一次。開啟新分頁前與關閉第一個分頁前都會再次確認第一個對話。若已產生對話 ID 或回應元素，則從第一個對話讀取答案。若共用冷卻已開始且第一個對話仍停滯，則關閉該對話並以既有期限回傳 429。由於已送出，不會還原所選模式。若重送前剩餘時間不足 30 秒，則以 504 `browser_timeout` 結束。單次驅動程式執行最多向 Gemini 送出 2 次。帳號確認、答案等待、答案讀取只使用所開啟分頁的位址與 DOM。驅動程式結束時會將「送出提示前所開啟的分頁數」以 `navigations=<n>` 寫入 stderr。為還原選擇而開啟的清理分頁不計入。閘道會捨棄驅動程式 stderr，因此直接執行驅動程式時可確認。
@@ -376,7 +408,7 @@ Aside 閘道會在所有模型的 `/v1/models` 中帶上 `max_model_len` 與 `ma
 
 工具結果回來後，閘道會與前次呼叫及請求記錄比對。儲存對話的帳號、答案數、最後答案本文都必須一致，才會將新結果送往該對話。若對話已不同，會在送出前中止。若首次請求無法確認模式選單，或呼叫記錄已過期，則以下次請求的完整記錄開始新對話。
 
-**未使用 key 且沿用舊 OMP 適配器的錯誤重試：** 若 Gemini Web 只顯示自身錯誤語句（`I encountered an error doing what you asked. Could you try again?` 或 `Sorry, something went wrong. Please try your request again.`）而沒有函式呼叫，則回傳 502 `gemini_error_reply`（type `upstream_error`）。由於工具未執行，用戶端可重送相同請求；閘道不會自行重送。若該語句是較長答案的一部分，或與函式呼叫一同出現，則照常處理。連續錯誤語句回合數由閘道計算，出現正常答案即歸零。第一個錯誤語句之後，下次傳送會等該回合結束後經過 `GEMINATION_ERROR_REPLY_RETRY_DELAY`（預設 `15s`，0 以上）才進行，且不會作為新對話重送。連續第 `GEMINATION_ERROR_REPLY_LIMIT`（預設 `2`，1 以上）個錯誤語句，以及驅動程式已作為新對話重送之回合中的錯誤語句，會附上 `X-Should-Retry: false`。達到上限後，在 `GEMINATION_ERROR_REPLY_COOLDOWN`（預設 `15m`，大於 0）期間，所有請求都會不送往 Gemini 而立即回傳 429 `gemini_error_cooldown`（type `rate_limit_error`）、`Retry-After`（剩餘秒數）與 `X-Should-Retry: false`。舊 OMP 預設 HTTP 傳送嘗試預算為 6 次，但上層復原可能啟動另一組嘗試。managed 擴充會另外阻止 keyed 請求自動重新生成。期間使用 Go 格式（`15s`、`15m`），值不正確時閘道不會啟動。此狀態只存在於記憶體，閘道重新啟動即清除。
+**未使用 key 且沿用舊 OMP 適配器的錯誤重試：** 若 Gemini Web 只顯示自身錯誤語句（`I encountered an error doing what you asked. Could you try again?`、`Sorry, something went wrong. Please try your request again.`、`I seem to be encountering an error. Can I try something else for you?` 或 `I'm having a hard time fulfilling your request. Can I help you with something else instead?`）而沒有函式呼叫，則回傳 502 `gemini_error_reply`（type `upstream_error`）。由於工具未執行，用戶端可重送相同請求；閘道不會自行重送。若該語句是較長答案的一部分，或與函式呼叫一同出現，則照常處理。連續錯誤語句回合數由閘道計算，出現正常答案即歸零。第一個錯誤語句之後，下次傳送會等該回合結束後經過 `GEMINATION_ERROR_REPLY_RETRY_DELAY`（預設 `15s`，0 以上）才進行，且不會作為新對話重送。連續第 `GEMINATION_ERROR_REPLY_LIMIT`（預設 `2`，1 以上）個錯誤語句，以及驅動程式已作為新對話重送之回合中的錯誤語句，會附上 `X-Should-Retry: false`。Gemini 拒絕請求時也會用 `I'm having a hard time…` 這一句，因此該語句第一次出現就附上 `X-Should-Retry: false`。達到上限後，在 `GEMINATION_ERROR_REPLY_COOLDOWN`（預設 `15m`，大於 0）期間，所有請求都會不送往 Gemini 而立即回傳 429 `gemini_error_cooldown`（type `rate_limit_error`）、`Retry-After`（剩餘秒數）與 `X-Should-Retry: false`。舊 OMP 預設 HTTP 傳送嘗試預算為 6 次，但上層復原可能啟動另一組嘗試。managed 擴充會另外阻止 keyed 請求自動重新生成。期間使用 Go 格式（`15s`、`15m`），值不正確時閘道不會啟動。此狀態只存在於記憶體，閘道重新啟動即清除。
 
 若 Google 認為此網路的流量異常，而以 `/sorry/` 頁面（驗證碼）取代 Gemini，或在 Gemini 畫面顯示驗證碼，驅動程式會在送出提示前停止，且不碰觸驗證碼。由於此頁面通常依網路（公用 IP）而非帳號觸發，閘道會記錄一個不分帳號·插槽的網路冷卻，時間為 `GEMINATION_GOOGLE_SORRY_COOLDOWN`（預設 `60m`，大於 0），並回傳 429 `google_sorry_cooldown`（type `rate_limit_error`）、`Retry-After` 與 `X-Should-Retry: false`。冷卻期間，此電腦上使用相同狀態目錄的所有閘道都不會以任何帳號開啟 Gemini，並以相同 429 回應，即使切換到其他插槽也一樣。記錄會保存在磁碟（`$XDG_STATE_HOME/gemination/google-cooldown/network`，若不存在則為 `~/.local/state/gemination/google-cooldown/network`），因此閘道重新啟動後仍有效，且不包含帳號位址或設定檔。若無法讀取記錄，則視為冷卻中；即使無法寫入記錄，該閘道仍會在記憶體中遵守冷卻。閘道不會破解或繞過驗證碼，也不會變更 IP、使用代理或切換帳號。冷卻結束前請勿重試。
 
@@ -394,9 +426,19 @@ Gemini Web 會清除程式碼區塊的語言標示，因此閘道會為每次請
 
 在沒有瀏覽器繫結（`GEMINATION_BROWSER`、`GEMINATION_ASIDE_PROFILE`、`GEMINATION_GOOGLE_ACCOUNT`）的情況下執行 `bun run provider serve`，會啟動預設的 `gemini-web2api-go` v4.33.0 閘道。首次執行會下載符合 OS 與 CPU 的二進位檔，並在每次執行前驗證 SHA-256。帳號與資料庫保存在 Gemination 設定資料夾的 `provider/`。若要使用帳號註冊畫面 `http://127.0.0.1:8083/admin`，請在啟動前將 `GEMINATION_PROVIDER_ADMIN_TOKEN` 設為與 API 金鑰不同的值；省略時，每次執行會產生隨機管理權杖。完成註冊後，請從模型清單選擇 ID。[上游發行](https://github.com/zexadev/gemini-web2api-go/releases/tag/v4.33.0) · [MIT 聲明](providers/gemini-web2api-go/LICENSE)
 
-### 用戶端連線
+### 用戶端連線（三協定 + 一鍵 `connect` / `launch` / `relay`）
 
-在 OpenAI 相容用戶端輸入 Base URL `http://127.0.0.1:8083/v1` 與 `GEMINATION_PROVIDER_API_KEY` 中設定的值。模型查詢與對話路徑分別為 `/v1/models` 與 `/v1/chat/completions`。
+瀏覽器閘道（`gemination provider build-browser && gemination provider serve`）同時提供 **OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`、`/v1/messages/count_tokens`）與 Gemini/Vertex（`/v1beta/models*`、`/v1beta1/projects/.../models/*`）**，不讀取個人瀏覽器金鑰圈／Cookie，拒絕 `?key=` 網址查詢金鑰，也不會將明文金鑰寫入設定檔。
+
+```sh
+bun run provider connect codex --write
+bun run provider connect opencode --write
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch claude
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch codex
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch opencode
+GEMINATION_PROVIDER_API_KEY=... bun run provider launch agy
+bun run provider relay install --target all
+```
 
 ```sh
 curl --fail --silent --show-error \
@@ -405,6 +447,30 @@ curl --fail --silent --show-error \
 ```
 
 `bun run provider omp` 會在作用中的 OMP 代理程式資料夾安裝 `extensions/gemination-provider.js`。OMP 平常啟動時會載入此擴充，若 OMP 執行環境中有 `GEMINATION_PROVIDER_API_KEY`，就會尋找並註冊閘道的模型。若 OMP 模型檔中已有相容的 `providers.gemination` 項目，則原樣使用且不修改檔案。OMP 可能會將 `models.json` 移為 `models.yml`，請確認兩者中實際存在的檔案。若使用其他本機埠，請在 `provider serve` 與 `provider omp` 指定相同的 `--port`。若要變更以擴充註冊的位址，請將受管理的擴充檔案移出 `extensions` 資料夾後重新執行註冊。若以模型檔註冊，請修改該檔案的 `providers.gemination.baseUrl`。既有的 HTTPS 閘道可用 `bun run provider omp https://gateway.example/v1` 註冊。MCP 工具請以下方的 `bun run connect omp` 連接。
+
+---
+
+## Gemini Agent 軌道
+
+在保留現有 Gemini Web 瀏覽器閘道與 `/v1/agents`·`/v1/interactions` 介面的同時，Gemination 亦提供與 OpenAI 相容的 Gemini Agent 軌道。
+
+```sh
+export GEMINI_API_KEY=...
+export GEMINATION_AGENTS_ALLOW_PAID=1
+export GEMINATION_AGENTS_API_KEY="$(openssl rand -hex 24)"
+export GEMINATION_AGENT_ID=antigravity-preview-09-2026
+bun run src/cli.ts agents serve --port 8084 --local-mcp
+```
+
+- `POST /v1/chat/completions` — 支援 `gemini-agents` 或 `gemini-agents:<agent-id>`（相容舊別名 `gemini-agent`）、`Idempotency-Key` 冪等重播與 `: waiting` 心跳保活 SSE
+- `POST /v1/responses` · `GET /v1/responses/<id>` · `POST /v1/responses/<id>/cancel` — OpenAI Responses API 文字輸入/`instructions`、心跳保活 SSE、冪等重播、查詢與取消
+- `GET /v1/capabilities` · `/v1/models` — Bot Hub 契約驗證與模型清單
+- `GEMINATION_AGENT_TOOLS_FILE` — 設定 `google_search`、`url_context`、`code_execution` 與 `mcp_server` 工具
+- `GEMINATION_AGENTS_LOCAL_MCP=1` 或 `--local-mcp` — 將 Gemination 的 20 個本機 MCP 工具以 `gemination_local` 提供給遠端代理，自動讀取 `gemination.lock` 即時 HTTPS 通道或 `config.publicUrl`，重複使用 1 小時有效期的 `gma_` OAuth 權杖（`state.json` 僅存雜湊，`revoke` 即時失效），並啟用提示詞注入隔離（不可信輸出定界符與系統護欄）、工作區隔離、Secret Shield 與稽核記錄；`agents serve` 亦支援 `--key-file`、`--config-dir`、`--profile` 與 `<configDir>/agents.key`
+- `GEMINATION_BOTHUB_MCP_URL` + `GEMINATION_BOTHUB_PEER_KEY_FILE` — 透過 Bot Hub 遠端 MCP 實現多機器人雙向協作
+- **Gemini Agent 2CLI**：`gemi status --agent`、`gemi ask --agent`、`gemi repl --agent`、`gemi ask -m gemini-agents:<id>`（預設連接埠 `8084`）
+
+詳細設定與 Bot Hub 連線請參閱 [docs/agent-track.md](docs/agent-track.md)。
 
 ---
 

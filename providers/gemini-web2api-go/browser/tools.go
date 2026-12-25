@@ -48,20 +48,43 @@ type toolPolicy struct {
 	allowParallel bool
 }
 
+type toolDefinitionInput struct {
+	Name        string
+	Description string
+	Parameters  json.RawMessage
+	Strict      bool
+}
+
 func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 	var tools []requestTool
 	if present(request.Tools) && strictJSON(request.Tools, &tools) != nil {
 		return toolPolicy{}, invalidRequest("Tools must be an array of function definitions.")
 	}
-	policy := toolPolicy{
-		definitions:   make([]map[string]any, 0, len(tools)),
-		allowed:       make(map[string]json.RawMessage, len(tools)),
-		strict:        make(map[string]bool, len(tools)),
-		allowParallel: request.ParallelToolCalls == nil || *request.ParallelToolCalls,
-	}
+	inputs := make([]toolDefinitionInput, 0, len(tools))
 	for _, tool := range tools {
-		fn := tool.Function
-		if tool.Type != "function" || !toolNamePattern.MatchString(fn.Name) {
+		if tool.Type != "function" {
+			return toolPolicy{}, invalidRequest("Tools need a function name and bounded JSON object parameters.")
+		}
+		inputs = append(inputs, toolDefinitionInput{
+			Name:        tool.Function.Name,
+			Description: tool.Function.Description,
+			Parameters:  tool.Function.Parameters,
+			Strict:      tool.Function.Strict,
+		})
+	}
+	allowParallel := request.ParallelToolCalls == nil || *request.ParallelToolCalls
+	return buildToolPolicy(inputs, request.ToolChoice, allowParallel)
+}
+
+func buildToolPolicy(inputs []toolDefinitionInput, rawChoice json.RawMessage, allowParallel bool) (toolPolicy, *apiError) {
+	policy := toolPolicy{
+		definitions:   make([]map[string]any, 0, len(inputs)),
+		allowed:       make(map[string]json.RawMessage, len(inputs)),
+		strict:        make(map[string]bool, len(inputs)),
+		allowParallel: allowParallel,
+	}
+	for _, fn := range inputs {
+		if !toolNamePattern.MatchString(fn.Name) {
 			return toolPolicy{}, invalidRequest("Tools need a function name and bounded JSON object parameters.")
 		}
 		if present(fn.Parameters) || fn.Strict {
@@ -85,7 +108,7 @@ func parseTools(request *chatRequest) (toolPolicy, *apiError) {
 			},
 		})
 	}
-	if problem := policy.setChoice(request.ToolChoice); problem != nil {
+	if problem := policy.setChoice(rawChoice); problem != nil {
 		return toolPolicy{}, problem
 	}
 	return policy, nil

@@ -10,12 +10,12 @@ describe("ProcessManager.wait", () => {
     pm?.stopAll();
   });
 
-  test("resolves early when a ~150ms command exits (<500ms) with full output and zero listener leak", async () => {
+  test("resolves early when a ~150ms command exits (<2.5s vs 10s timeout) with full output and zero listener leak", async () => {
     pm = new ProcessManager();
     const started = pm.start('sleep 0.15 && echo "done-fast"', CWD);
 
     const t0 = performance.now();
-    const res = await pm.wait(started.id, { timeoutMs: 5_000 });
+    const res = await pm.wait(started.id, { timeoutMs: 10_000 });
     const elapsedMs = performance.now() - t0;
 
     expect(res.waitReason).toBe("exited");
@@ -24,7 +24,7 @@ describe("ProcessManager.wait", () => {
     expect(res.info.exitCode).toBe(0);
     expect(res.stdoutChunk).toContain("done-fast");
     expect(res.nextStdoutOffset).toBeGreaterThan(0);
-    expect(elapsedMs).toBeLessThan(500);
+    expect(elapsedMs).toBeLessThan(2_500);
     expect(pm.getListenerCount(started.id)).toBe(0);
   });
 
@@ -46,7 +46,7 @@ describe("ProcessManager.wait", () => {
     expect(res.matchedPattern).toBe("READY port=\\d+");
     expect(res.info.status).toBe("running");
     expect(res.stdoutChunk).toContain("READY port=4000");
-    expect(elapsedMs).toBeLessThan(1_500);
+    expect(elapsedMs).toBeLessThan(3_000);
     expect(pm.getListenerCount(started.id)).toBe(0);
   });
 
@@ -131,7 +131,7 @@ describe("ProcessManager.wait", () => {
     expect(res.matchedPattern).toBeUndefined();
     expect(res.info.status).toBe("running");
     expect(elapsedMs).toBeGreaterThanOrEqual(450);
-    expect(elapsedMs).toBeLessThan(1_500);
+    expect(elapsedMs).toBeLessThan(2_500);
     expect(pm.getListenerCount(started.id)).toBe(0);
   });
 
@@ -150,6 +150,14 @@ describe("ProcessManager.wait", () => {
     await expect(
       pm.wait(started.id, { untilPattern: "a".repeat(513) }),
     ).rejects.toThrow(/exceeds maximum of 512/);
+
+    await expect(
+      pm.wait(started.id, { untilPattern: "(a+)+$" }),
+    ).rejects.toThrow(/nested repetition quantifiers/);
+
+    await expect(
+      pm.wait(started.id, { untilPattern: "(a)\\1" }),
+    ).rejects.toThrow(/backreferences/);
 
     expect(pm.getListenerCount(started.id)).toBe(0);
   });

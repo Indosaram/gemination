@@ -5,6 +5,7 @@ export interface RuntimeHotkeyHandlers {
   onRotatePin: () => void | Promise<void>;
   onOpenDashboard: () => void | Promise<void>;
   onOpenGemini: () => void | Promise<void>;
+  onOpenStar?: () => void | Promise<void>;
   onRevokeAll: () => void | Promise<void>;
   onQuit: () => void | Promise<void>;
 }
@@ -58,6 +59,9 @@ export function attachRuntimeHotkeys(handlers: RuntimeHotkeyHandlers): () => voi
         break;
       case "g":
         runSafely(handlers.onOpenGemini);
+        break;
+      case "s":
+        if (handlers.onOpenStar) runSafely(handlers.onOpenStar);
         break;
       case "r":
         runSafely(handlers.onRevokeAll);

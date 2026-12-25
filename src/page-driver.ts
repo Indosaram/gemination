@@ -88,7 +88,10 @@ const submitCode = (step: string) => `{
     if (!await ${step}) console.log(${JSON.stringify(continueFrame)});
   } catch (error) {
     failure = ${pageReason}.test(error?.message) ? error.message : "browser_session_failed";
-    if (failure === "browser_session_failed") console.log(${JSON.stringify(failurePrefix)} + JSON.stringify({
+    if (error?.picker) console.log(${JSON.stringify(failurePrefix)} + JSON.stringify({
+      step: "open_picker", name: "PickerTimeout", message: JSON.stringify(error.picker),
+    }));
+    else if (failure === "browser_session_failed") console.log(${JSON.stringify(failurePrefix)} + JSON.stringify({
       step: String(gemination.step),
       name: typeof error?.name === "string" && error.name ? error.name.slice(0, ${failureNameLimit}) : undefined,
       message: (typeof error?.message === "string" ? error.message : String(error)).slice(0, ${failureMessageLimit}),
@@ -216,7 +219,12 @@ export async function runDriver(request: z.infer<typeof requestSchema>, upstream
     const status = lines.find(line => line.startsWith(submitPrefix))?.match(submitStatus);
     if (!status) throw new BrowserDriverError("missing_verified_browser_submit");
     navigations = Number(status[1]);
-    if (status[2]) throw pageFailure(status[2], reportedFailure(lines));
+    if (status[2]) {
+      const detail = reportedFailure(lines);
+      const failure = pageFailure(status[2], detail);
+      if (detail?.step === "open_picker" && detail.name === "PickerTimeout") failure.detail = detail;
+      throw failure;
+    }
     if (lines.includes("GEMINATION_SNAPSHOT/1")) protectedSession = true;
     const previous = lines.filter(line => line.startsWith(historyPrefix));
     if (previous.length) {

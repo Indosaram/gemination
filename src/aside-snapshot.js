@@ -1,8 +1,7 @@
 // Runs in the driver's local REPL, not in the page. Protected tabs expose the
 // visible UI through Aside's snapshots and locators; never inject page code or
 // read form values, hidden content, clipboard data or the tab's full markup.
-const snapshotAccount = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]';
-const snapshotEditor = 'rich-textarea .ql-editor[role="textbox"][contenteditable="true"]';
+const snapshotEditor = ':is(rich-textarea .ql-editor[role="textbox"][contenteditable="true"], [data-test-id="prompt-input"][role="textbox"][contenteditable="true"])';
 
 function snapshotRequire(ok) {
   if (!ok) throw new Error("aside_scripts_blocked");
@@ -35,9 +34,7 @@ async function snapshotIdentity(chat, deadline, expected) {
     snapshotUnsafe = true;
     throw new Error("account_mismatch");
   }
-  const account = chat.locator(snapshotAccount);
-  snapshotRequire(await account.count() === 1 && await account.isVisible());
-  const label = await readAccountLocatorLabel(account, deadline, chat);
+  const label = await accountLabelAt(chat, deadline);
   checkLabel(label);
   snapshotRequire(snapshotAddress(chat, expected) === href);
   return { href, label };
@@ -54,6 +51,7 @@ async function snapshotAt(chat, expected, selector, deadline) {
   snapshotRequire(urls.length === 1 && urls[0][1] === href && snapshotAddress(chat, expected) === href);
   return tree;
 }
+
 
 async function snapshotAction(chat, target, action, expected, deadline, validate) {
   if (target.beforeSnapshot) await target.beforeSnapshot();
@@ -78,6 +76,12 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
   snapshotRequire(snapshotAddress(chat, expected) === before.href && await located.count() === count);
   // Only picker input issued by restoration can outlive cancellation. An
   // ordinary action already waiting on a ref must not gain that permission.
+  if (action === "fill" && await ref.getAttribute("data-test-id", { timeout: remainingTime(deadline) }) === "prompt-input") {
+    // The section layout's editor is not Quill. Do not overwrite a draft whose
+    // earlier request was never confirmed; legacy Quill keeps its fill behavior.
+    const draft = await ref.innerText({ timeout: remainingTime(deadline) });
+    if (typeof draft !== "string" || draft.trim() !== "") throw conversationMismatch("existing_draft");
+  }
   active(target.forRestore);
   const timeout = remainingTime(deadline);
   try {
@@ -86,7 +90,7 @@ async function snapshotAction(chat, target, action, expected, deadline, validate
     else await ref.click({ timeout });
     // A changed address cannot authorize another action. Even a fresh Send
     // must first be acknowledged in the screen from which we issued it.
-    await snapshotAt(chat, before.href, snapshotAccount, deadline);
+    await snapshotAt(chat, before.href, accountSelector, deadline);
     await snapshotIdentity(chat, deadline, expected);
   } catch (error) {
     snapshotUnsafe = true;
@@ -105,7 +109,7 @@ async function watchSnapshotRoot(chat, deadline) {
   const moved = () => { watch.changed = true; };
   chat.waitForEvent("framenavigated", { timeout: remainingTime(deadline) }).then(moved, moved);
   const location = { root, watch };
-  await snapshotAt(chat, location, snapshotAccount, deadline);
+  await snapshotAt(chat, location, accountSelector, deadline);
   await snapshotIdentity(chat, deadline, location);
   return location;
 }

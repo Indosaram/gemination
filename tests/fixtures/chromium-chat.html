@@ -12,8 +12,10 @@ document.querySelector('[data-test-id="bard-mode-menu-button"]').onclick = () =>
   menu.replaceChildren();
   for (const [id, label] of Object.entries(modes)) {
     const item = document.createElement('button'); item.setAttribute('role','menuitemradio'); item.dataset.modeId = id;
-    item.setAttribute('aria-checked',String(id === current())); item.innerHTML = '<span class="label-container"><span class="label"></span></span>';
-    item.querySelector('.label').textContent = label;
+    item.setAttribute('aria-checked',String(id === current()));
+    const wrap = document.createElement('span'); wrap.className = 'label-container';
+    const text = document.createElement('span'); text.className = 'label'; text.textContent = label;
+    wrap.append(text); item.append(wrap);
     item.onclick = () => { localStorage.setItem('fixture-mode',id); console.log('fixture mode ' + current()); menu.hidden = true; };
     menu.append(item);
   }
@@ -21,6 +23,83 @@ document.querySelector('[data-test-id="bard-mode-menu-button"]').onclick = () =>
 };
 document.addEventListener('keydown', event => { if (event.key === 'Escape') menu.hidden = true; });
 const editor = document.querySelector('[role="textbox"]');
+const mode = document.documentElement.dataset.fixtureMode;
+if (mode) {
+  const form = document.createElement('form');
+  const send = document.querySelector('#send');
+  send.type = 'button';
+  send.dataset.testId = 'send-button';
+  editor.dataset.testId = 'prompt-input';
+  form.append(editor, mode === 'overlap' ? send.closest('[data-test-id="send-button-container"]') : send);
+  document.querySelector('input-area-v2').replaceWith(form);
+  if (mode === 'mismatch') {
+    const other = document.createElement('form'); form.after(other); other.append(send);
+  }
+  if (mode === 'ambiguous') { const second = send.cloneNode(true); second.id = 'other'; send.after(second); }
+  if (mode === 'disabled') send.disabled = true;
+  if (mode === 'aria-disabled') send.setAttribute('aria-disabled', 'true');
+  if (mode === 'stale') editor.textContent = 'An unsent draft';
+  if (mode === 'prevent' || mode === 'replace') {
+    editor.addEventListener('beforeinput', event => {
+      console.log('fixture beforeinput');
+      if (mode === 'prevent') event.preventDefault();
+      else editor.textContent = 'A restored draft';
+    });
+  }
+  if (mode === 'text' || mode === 'flatten') {
+    const policy = document.createElement('meta');
+    policy.httpEquiv = 'Content-Security-Policy'; policy.content = "require-trusted-types-for 'script'";
+    document.head.append(policy);
+    // Controlled form: the app stores the plain model on input, then re-renders it.
+    editor.addEventListener('input', () => {
+      const text = editor.textContent;
+      queueMicrotask(() => { editor.textContent = mode === 'flatten' ? text.replaceAll('\n', '') : text; });
+    });
+  }
+  editor.addEventListener('input', () => console.log('fixture filled'), { once: true });
+  const turns = document.querySelector('#turns');
+  function sectionTurn(prompt, reply) {
+    const query = document.createElement('section'); query.dataset.testId = 'user-query'; query.textContent = prompt;
+    const response = document.createElement('section'); response.dataset.testId = 'model-response';
+    const body = document.createElement('div'); body.setAttribute('data-model-response-turn-id', 'turn');
+    body.append(document.createElement('p'));
+    const toolbar = document.createElement('div'); toolbar.dataset.testid = 'chat-response-action-bar'; toolbar.textContent = 'Copy Share More';
+    response.append(body, toolbar);
+    const finish = () => {
+      response.dataset.turnStatus = 'settled';
+      if (mode === 'hydrate') {
+        const wrapper = document.createElement('div');
+        response.prepend(wrapper);
+        wrapper.append(response.querySelector('[data-model-response-turn-id]'));
+        setTimeout(() => { response.querySelector('p').textContent = reply; }, 400);
+      } else response.querySelector('p').textContent = reply;
+    };
+    turns.append(query, response);
+    if (mode === 'foreign-response') {
+      const other = document.createElement('div'); turns.append(other); other.append(response);
+    }
+    return finish;
+  }
+  const saved = location.pathname.endsWith('/fixture-chat') ? JSON.parse(localStorage.getItem('form-history')) : [];
+  for (const pair of saved) sectionTurn(...pair)();
+  if (saved.length) console.log('fixture restore ' + saved.length);
+  for (const button of document.querySelectorAll('button[data-test-id="send-button"]')) button.onclick = () => {
+    console.log('fixture click');
+    console.log('fixture send ' + current());
+    if (mode === 'text') console.log('fixture model ' + JSON.stringify(editor.textContent));
+    const prompt = editor.innerText, reply = 'Read: ' + prompt.replace(/\s+/g, ' ').trim();
+    const finish = sectionTurn(mode === 'wrong-question' ? 'Different question' : prompt, reply);
+    if (!saved.length) history.pushState({}, '', location.pathname + '/fixture-chat');
+    saved.push([prompt,reply]); localStorage.setItem('form-history', JSON.stringify(saved));
+    const settle = () => { finish(); console.log('fixture settle ' + saved.length); };
+    if (mode === 'late') {
+      const stop = document.createElement('button'); stop.textContent = 'Stop'; form.after(stop);
+      const pending = turns.lastElementChild;
+      pending.dataset.turnStatus = 'generating'; pending.querySelector('p').textContent = 'Still writing';
+      requestAnimationFrame(() => { stop.remove(); console.log('fixture stop hidden'); setTimeout(settle, 250); });
+    } else settle();
+  };
+} else {
 function showTurn(prompt, reply) {
   const query = document.createElement('user-query'); query.innerText = prompt; document.querySelector('#turns').append(query);
   const response = document.createElement('model-response'); response.innerHTML = '<message-content><div class="markdown"></div></message-content><message-actions><copy-button><button>Copy</button></copy-button></message-actions><div class="response-footer complete"></div>';
@@ -35,4 +114,5 @@ document.querySelector('#send').onclick = () => {
   showTurn(prompt, reply); history.push([prompt,reply]); localStorage.setItem('fixture-history',JSON.stringify(history));
   if (fresh) window.history.pushState({},'',location.pathname + '/fixture-chat');
 };
+}
 </script></html>

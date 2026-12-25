@@ -444,6 +444,13 @@
     "toast.clientRegistered": "{label}에 Gemination stdio MCP를 등록했습니다.",
     "toast.clientUnregistered": "{label} 연동을 해제했습니다.",
     "toast.langChanged": "인터페이스 언어를 {label}(으)로 변경했습니다.",
+
+    "topbar.star": "Star",
+    "topbar.starTitle": "GitHub에서 Gemination에 Star 남기기",
+    "starPopup.title": "Gemination이 도움이 되셨나요?",
+    "starPopup.body": "GitHub Star 하나가 크로스 플랫폼 로컬 MCP 개발을 이어가는 데 큰 힘이 됩니다.",
+    "starPopup.cta": "GitHub에서 Star 찍기",
+    "starPopup.later": "닫기",
   };
 
   const en = {
@@ -857,6 +864,13 @@
     "toast.clientRegistered": "Registered the Gemination stdio MCP with {label}.",
     "toast.clientUnregistered": "Unlinked {label}.",
     "toast.langChanged": "Interface language changed to {label}.",
+
+    "topbar.star": "Star",
+    "topbar.starTitle": "Star Gemination on GitHub",
+    "starPopup.title": "Finding Gemination useful?",
+    "starPopup.body": "A quick GitHub Star helps sustain cross-platform local MCP development.",
+    "starPopup.cta": "Star on GitHub",
+    "starPopup.later": "Dismiss",
   };
 
   const zhTW = {
@@ -1262,6 +1276,13 @@
     "toast.clientRegistered": "已將 Gemination stdio MCP 註冊到 {label}。",
     "toast.clientUnregistered": "已解除 {label} 的整合。",
     "toast.langChanged": "介面語言已切換為 {label}。",
+
+    "topbar.star": "Star",
+    "topbar.starTitle": "在 GitHub 上為 Gemination 點選 Star",
+    "starPopup.title": "覺得 Gemination 有幫助嗎？",
+    "starPopup.body": "在 GitHub 點一顆 Star，能持續支持跨平台本機 MCP 的開發。",
+    "starPopup.cta": "前往 GitHub 點 Star",
+    "starPopup.later": "關閉",
   };
 
   const zhCN = {
@@ -1667,6 +1688,13 @@
     "toast.clientRegistered": "已将 Gemination stdio MCP 注册到 {label}。",
     "toast.clientUnregistered": "已解除 {label} 的集成。",
     "toast.langChanged": "界面语言已切换为 {label}。",
+
+    "topbar.star": "Star",
+    "topbar.starTitle": "在 GitHub 上为 Gemination 点亮 Star",
+    "starPopup.title": "觉得 Gemination 有帮助吗？",
+    "starPopup.body": "在 GitHub 点亮一颗 Star，能持续支持跨平台本地 MCP 的开发。",
+    "starPopup.cta": "前往 GitHub 点 Star",
+    "starPopup.later": "关闭",
   };
 
   const DICT = { ko, en, "zh-TW": zhTW, "zh-CN": zhCN };

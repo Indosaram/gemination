@@ -408,7 +408,8 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     });
     expect(oauth.getSummary({ publicBaseUrl: "https://other.example" }).connectionState).toBe("disconnected");
 
-    // Refresh token rotation invalidates old refresh token and old access token.
+    // Refresh token rotation rotates the refresh token and keeps the old access
+    // token valid for a brief grace window so concurrent in-flight MCP calls succeed.
     const refreshRes = await oauth.handleToken(
       new Request(`${BASE_URL}/oauth/token`, {
         method: "POST",
@@ -423,10 +424,10 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     );
     expect(refreshRes.status).toBe(200);
     const rotated = (await refreshRes.json()) as { access_token: string; refresh_token: string };
-    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(false);
+    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(true);
     expect(oauth.verifyBearerToken(`Bearer ${rotated.access_token}`, BASE_URL).ok).toBe(true);
 
-    // Revoke invalidates new access token.
+    // Revoke invalidates both the new access token and the grace-window old access token.
     const revokeRes = await oauth.handleRevoke(
       new Request(`${BASE_URL}/oauth/revoke`, {
         method: "POST",
@@ -436,6 +437,7 @@ describe("OAuthServer authorization, PKCE, RFC 8707, and revocation", () => {
     );
     expect(revokeRes.status).toBe(200);
     expect(oauth.verifyBearerToken(`Bearer ${rotated.access_token}`, BASE_URL).ok).toBe(false);
+    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(false);
   });
 
   test("rate-limits failed PIN attempts with 429 after 5 failures", async () => {
@@ -779,5 +781,145 @@ describe("OAuthServer shared state and DCR active session protection", () => {
     for (const id of activeIds) {
       expect(remainingIds.has(id)).toBe(true);
     }
+  });
+
+  test("replays rotated refresh token pair within grace window and emits sanitized audit events", async () => {
+    const auditEvents: Array<{ tool: string; ok: boolean; clientId?: string; summary: string; error?: string }> = [];
+    oauth.setAuditLogger((entry) => auditEvents.push(entry));
+
+    const clientId = await registerClient(oauth, "Grace Gemini");
+    const tokens = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+
+    const first = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(first.status).toBe(200);
+    const rotated = (await first.json()) as { access_token: string; refresh_token: string };
+
+    // Old access token remains valid during the brief rotation grace window.
+    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(true);
+
+    // Retry with the same old refresh token within the grace window returns the identical rotated pair.
+    const retry = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(retry.status).toBe(200);
+    const retried = (await retry.json()) as { access_token: string; refresh_token: string };
+    expect(retried).toEqual(rotated);
+
+    // Revoking the rotated access token invalidates both the refresh grace entry and the old grace-window access token.
+    const revokeRes = await oauth.handleRevoke(
+      new Request(`${BASE_URL}/oauth/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: rotated.access_token }).toString(),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(false);
+    const afterRevoke = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(afterRevoke.status).toBe(400);
+    expect(await afterRevoke.json()).toMatchObject({ error: "invalid_grant" });
+
+    // Audit trail captures lifecycle + rejection events without leaking raw tokens.
+    const tools = auditEvents.map((e) => e.tool);
+    expect(tools).toContain("oauth:token_issued");
+    expect(tools).toContain("oauth:token_refreshed");
+    expect(tools).toContain("oauth:token_refresh_grace");
+    expect(tools).toContain("oauth:bearer_rejected");
+    expect(tools).toContain("oauth:token_error");
+    expect(tools).toContain("oauth:revoked");
+    const serialized = JSON.stringify(auditEvents);
+    expect(serialized).not.toContain(tokens.access_token);
+    expect(serialized).not.toContain(tokens.refresh_token);
+    expect(serialized).not.toContain(rotated.access_token);
+    expect(serialized).not.toContain(rotated.refresh_token);
+  });
+
+  test("shortens previous access token to 60s rotation grace window and expires it afterward", async () => {
+    const clientId = await registerClient(oauth, "Access Grace Gemini");
+    const tokens = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+
+    const refreshTime = Date.now();
+    const res = await requestRefresh(oauth, clientId, tokens.refresh_token);
+    expect(res.status).toBe(200);
+    const rotated = (await res.json()) as { access_token: string; refresh_token: string };
+
+    // Both old (grace) and new access tokens are accepted immediately after refresh.
+    expect(oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(true);
+    expect(oauth.verifyBearerToken(`Bearer ${rotated.access_token}`, BASE_URL).ok).toBe(true);
+
+    // Persisted old access token expiry is shortened to <= refreshTime + 60_000 (not full 1h TTL).
+    const statePath = join(configDir, "state.json");
+    const persisted = JSON.parse(readFileSync(statePath, "utf8")) as {
+      tokens: Record<string, { kind: string; expiresAt: number; revoked: boolean }>;
+    };
+    const oldAccessRecord = Object.values(persisted.tokens).find(
+      (t) => t.kind === "access" && !t.revoked && t.expiresAt <= refreshTime + 65_000,
+    );
+    expect(oldAccessRecord).toBeDefined();
+    expect(oldAccessRecord!.expiresAt).toBeLessThanOrEqual(refreshTime + 65_000);
+
+    // Once the 60s grace window elapses, the old access token is rejected while the new one stays valid.
+    const realDateNow = Date.now;
+    Date.now = () => refreshTime + 61_000;
+    try {
+      const oldAfterGrace = oauth.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL);
+      expect(oldAfterGrace.ok).toBe(false);
+      if (!oldAfterGrace.ok) {
+        expect(oldAfterGrace.status).toBe(401);
+        expect(oldAfterGrace.error).toBe("invalid_token");
+      }
+      expect(oauth.verifyBearerToken(`Bearer ${rotated.access_token}`, BASE_URL).ok).toBe(true);
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+
+  test("revokes the previous grace access token after an OAuthServer restart", async () => {
+    const cfg = { ...defaultConfig(), roots: [configDir] };
+    const runRotation = async (revokedToken: "access" | "refresh") => {
+      const clientId = await registerClient(oauth, `Restart Grace ${revokedToken}`);
+      const tokens = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+      const rotatedRes = await requestRefresh(oauth, clientId, tokens.refresh_token);
+      expect(rotatedRes.status).toBe(200);
+      const rotated = (await rotatedRes.json()) as { access_token: string; refresh_token: string };
+
+      // A new OAuthServer loses the in-memory refreshGrace map but reloads persisted token links.
+      const restarted = new OAuthServer(configDir, cfg);
+      const token = revokedToken === "access" ? rotated.access_token : rotated.refresh_token;
+      const revokeRes = await restarted.handleRevoke(
+        new Request(`${BASE_URL}/oauth/revoke`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token }).toString(),
+        }),
+      );
+      expect(revokeRes.status).toBe(200);
+      expect(restarted.verifyBearerToken(`Bearer ${tokens.access_token}`, BASE_URL).ok).toBe(false);
+    };
+
+    await runRotation("access");
+    await runRotation("refresh");
+  });
+
+  test("revokes every predecessor after repeated refresh rotation", async () => {
+    const clientId = await registerClient(oauth, "Repeated Grace Gemini");
+    const initial = await exchangeCode(oauth, clientId, await authorizeClient(oauth, clientId));
+    const firstResponse = await requestRefresh(oauth, clientId, initial.refresh_token);
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as { access_token: string; refresh_token: string };
+    const secondResponse = await requestRefresh(oauth, clientId, first.refresh_token);
+    expect(secondResponse.status).toBe(200);
+    const second = (await secondResponse.json()) as { access_token: string; refresh_token: string };
+
+    const restarted = new OAuthServer(configDir, { ...defaultConfig(), roots: [configDir] });
+    const revokeRes = await restarted.handleRevoke(
+      new Request(`${BASE_URL}/oauth/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: second.refresh_token }).toString(),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(restarted.verifyBearerToken(`Bearer ${initial.access_token}`, BASE_URL).ok).toBe(false);
+    expect(restarted.verifyBearerToken(`Bearer ${first.access_token}`, BASE_URL).ok).toBe(false);
+    expect(restarted.verifyBearerToken(`Bearer ${second.access_token}`, BASE_URL).ok).toBe(false);
   });
 });

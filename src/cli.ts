@@ -52,8 +52,9 @@ import { OAuthServer } from "./oauth.ts";
 import { createKeepAwakeController } from "./power.ts";
 import { ProcessManager } from "./process-manager.ts";
 import { runProviderCommand } from "./provider.ts";
+import { is2CliCommand, run2CliCommand } from "./cli-2cli.ts";
 import { attachRuntimeHotkeys } from "./runtime-keys.ts";
-import { getPlatformUiMeta, getTunnelInstallHint, tryCopyToClipboard } from "./platform.ts";
+import { allowDatalessMaterialization, getPlatformUiMeta, getTunnelInstallHint, tryCopyToClipboard } from "./platform.ts";
 import { AuditLogger } from "./security.ts";
 import {
   getBackgroundServiceStatus,
@@ -78,6 +79,8 @@ import {
 } from "./tunnel.ts";
 import { normalizeCustomPublicUrl, promptTunnelSelection } from "./tunnel-selector.ts";
 import type { GeminationConfig, TailscaleFunnelPort } from "./types.ts";
+
+const GEMINATION_REPO_URL = "https://github.com/remorser58/gemination";
 
 export interface ParsedArgs {
   command: string;
@@ -121,6 +124,15 @@ export interface ParsedArgs {
   pollMaxIntervalMs?: number;
   waitMaxMs?: number;
   workKey?: string;
+  write?: boolean;
+  remove?: boolean;
+  dryRun?: boolean;
+  model?: string;
+  target?: string;
+  output?: string;
+  noMcpMerge?: boolean;
+  taskFile?: string;
+  passthroughArgs: string[];
   help: boolean;
 }
 
@@ -144,6 +156,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
     rotateStaticClient: false,
     noCopy: false,
     json: false,
+    passthroughArgs: [],
     help: false,
   };
 
@@ -225,7 +238,27 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.rotatePin = true;
     } else if (token === "--rotate-static-client") {
       parsed.rotateStaticClient = true;
+    } else if (token === "--") {
+      parsed.passthroughArgs.push(...argv.slice(i + 1));
+      break;
+    } else if (token === "--write") {
+      parsed.write = true;
+    } else if (token === "--dry-run") {
+      parsed.dryRun = true;
+    } else if (token === "--no-mcp-merge") {
+      parsed.noMcpMerge = true;
+    } else if (token === "--model" || token === "-m") {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`${token} requires a model ID`);
+      parsed.model = value;
+    } else if (token === "--target" || token === "--output" || token === "--task-file") {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith("-")) throw new Error(`${token} requires a value`);
+      if (token === "--target") parsed.target = value;
+      else if (token === "--output") parsed.output = value;
+      else parsed.taskFile = value;
     } else if (token === "--remove") {
+      parsed.remove = true;
       parsed.subArgs.push("--remove");
     } else if (token === "--json") {
       parsed.json = true;
@@ -319,8 +352,13 @@ Commands:
   gui           Launch Gemination Studio desktop/web GUI (workbench + Chrome login + tunnel control)
   up            One-click start: interactive tunnel/workspace picker, auto-init, probe, dashboard & copy URL
   stdio         Run MCP server over stdio (zero region lock / zero tunnel — for Gemini CLI, Antigravity, omp, Claude, Cursor)
-  connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | agy | omp | claude-desktop | cursor | status | snippet | remove)
-  provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp [base-url])
+  connect       Register/remove Gemination stdio MCP in local clients (gemini-cli | claude | codex | opencode | agy | omp | claude-desktop | cursor | status | snippet | remove)
+  provider      Model API and account pool (serve | validate | login | pool-status | build-browser | omp | connect | launch | mcp-stdio | relay)
+  agents        Google managed agents + OpenAI-compatible Gemini Agent track (list | templates | get | create | run | status | cancel | serve | mcp-stdio)
+  ask           One-shot prompt to local Gemination gateway (web or --agent track; stdin, -f, --json, -o)
+  repl          Interactive Gemination chat REPL (/model, /account, /session, /status, /new)
+  status        Inspect local gateway capabilities, models, and account pool status
+  install-cli   Install or uninstall standalone 'gemi' / 'gemination' CLI shims in ~/.local/bin
   setup         Interactive setup wizard for workspace roots, safety mode, and default tunnel
   serve         Start the local MCP + OAuth server + loopback Studio UI
   config        Inspect or modify saved settings (get | add-root | remove-root | add-readonly-root | remove-readonly-root | read-only | shell | secret-shield | keep-awake | tunnel)
@@ -342,7 +380,8 @@ Options:
   --no-prompt                   Skip interactive selection menu
   --public-url <url>            Use an existing HTTPS URL (e.g. Cloudflare Named Tunnel)
   --profile <name>              Use an isolated named profile under ~/.config/gemination/profiles/<name>
-  --browser <kind>              Provider / profiles open: chrome, edge, brave, chromium or ego-lite (macOS/Windows)
+  --browser <kind>              Provider / profiles open: chrome, edge, brave, chromium or ego-lite (macOS/Windows);
+                                provider only: abkit (ABKit's ABHost; --browser-profile-dir names its data dir)
   --browser-bin <executable>    Installed Chromium-family browser (GEMINATION_CHROME_BIN)
   --browser-profile-dir <dir>   Dedicated user-data directory; never your personal profile
   --headless | --headed         Provider serve only; manual login always opens a window
@@ -986,6 +1025,7 @@ function runServiceCommand(parsed: ParsedArgs): void {
 }
 
 async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = {}): Promise<void> {
+  allowDatalessMaterialization();
   const configDir = resolveConfigDir({ configDir: parsed.configDir, profile: parsed.profile });
   const hasConfig = existsSync(getConfigPath(configDir));
   const hasState = existsSync(join(configDir, "state.json"));
@@ -1137,10 +1177,12 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
     },
   });
 
+  const isServiceMode = process.env.GEMINATION_SERVICE_MODE === "1";
   const tunnelController = new TunnelController({
     config: runtimeConfig,
     configDir,
     serverHandle,
+    watchdog: { enabled: isServiceMode },
     onPersistConfig: () => saveConfig({ ...runtimeConfig, port: persistedPort }, configDir),
     onStateChange: (snap) => {
       lockHandle.update({
@@ -1188,6 +1230,7 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
       mode: plan.mode,
       publicUrl: plan.mode === "custom" ? plan.publicUrl : undefined,
       httpsPort: plan.mode === "tailscale" ? plan.httpsPort : undefined,
+      waitForReadyMs: plan.mode === "tailscale" ? (isServiceMode ? 60_000 : 15_000) : undefined,
       skipProbe: parsed.noProbe,
       persist: false,
       openEnableUrl: Boolean(process.stdin.isTTY),
@@ -1215,7 +1258,6 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
     options.copyMcpUrl && !parsed.noCopy && process.env.CI !== "1" && process.env.CI !== "true"
       ? tryCopyToClipboard(mcpUrl)
       : false;
-  const isServiceMode = process.env.GEMINATION_SERVICE_MODE === "1";
 
   console.log("");
   console.log("============================================================");
@@ -1268,7 +1310,10 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
   console.log("   * 참고: 한국 리전 등 웹 맞춤 앱 미지원 시 -> bun run connect gemini-cli (터널 불필요)");
   console.log("============================================================");
   if (Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY)) {
-    console.log(" 단축키: [c] URL 복사 | [p] 새 PIN 발급 | [d] Studio UI 열기 | [g] Gemini 열기 | [r] 토큰 즉시 폐기 | [q/Ctrl+C] 종료");
+    if (!hasConfig && !isServiceMode) {
+      console.log(` ★ Gemination이 도움이 되셨다면 Star로 응원해 주세요: ${GEMINATION_REPO_URL} ([s] 키로 열기)`);
+    }
+    console.log(" 단축키: [c] URL 복사 | [p] 새 PIN 발급 | [d] Studio UI 열기 | [g] Gemini 열기 | [s] GitHub Star | [r] 토큰 즉시 폐기 | [q/Ctrl+C] 종료");
   }
   console.log(" Press Ctrl+C to stop.");
 
@@ -1294,6 +1339,10 @@ async function runServe(parsed: ParsedArgs, options: { copyMcpUrl?: boolean } = 
     onOpenGemini: () => {
       const opened = openInBrowser(GEMINI_WEB_URL);
       console.log(opened ? `[Gemini Web 열기] ${GEMINI_WEB_URL}` : GEMINI_WEB_URL);
+    },
+    onOpenStar: () => {
+      const opened = openInBrowser(GEMINATION_REPO_URL);
+      console.log(opened ? `[GitHub Star 열기] ${GEMINATION_REPO_URL}` : GEMINATION_REPO_URL);
     },
     onRevokeAll: () => {
       const revoked = oauth.revokeAllTokens();
@@ -1707,6 +1756,9 @@ function runConnectCommand(parsed: ParsedArgs): void {
     console.log("");
     console.log("등록 예시:");
     console.log("  bun run connect gemini-cli       # 한국 리전 Google 계정 로그인 Gemini CLI");
+    console.log("  bun run connect claude           # Claude Code (~/.claude.json)");
+    console.log("  bun run connect codex            # Codex CLI (~/.codex/config.toml 관리 블록)");
+    console.log("  bun run connect opencode         # OpenCode (~/.config/opencode/opencode.json)");
     console.log("  bun run connect agy              # Google Antigravity (설정 후 앱 재시작)");
     console.log("  bun run connect omp              # Oh My Pi (omp) — mcp__gemination__* 도구 + gemination 서브에이전트");
     console.log("  bun run connect claude-desktop   # Claude Desktop");
@@ -1797,6 +1849,14 @@ function runConnectCommand(parsed: ParsedArgs): void {
 }
 
 async function main(argv: string[]): Promise<void> {
+  if (argv[0] === "agents") {
+    return (await import("./agents-cli.ts")).runAgents(argv.slice(1));
+  }
+  if (is2CliCommand(argv[0])) {
+    const code = await run2CliCommand(argv[0], argv.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
+  }
   const parsed = parseCliArgs(argv);
   if (parsed.help || parsed.command === "help") {
     printHelp();
@@ -1813,6 +1873,19 @@ async function main(argv: string[]): Promise<void> {
 async function dispatchCommand(parsed: ParsedArgs): Promise<void> {
   if (parsed.command !== "provider" && (parsed.pool !== undefined || parsed.account !== undefined || parsed.proxyServer !== undefined || parsed.proxyUsernameEnv !== undefined || parsed.proxyPasswordEnv !== undefined)) {
     throw new Error("Pool and proxy flags apply to the provider command.");
+  }
+  if (
+    parsed.command !== "provider" &&
+    (parsed.write ||
+      parsed.dryRun ||
+      parsed.model !== undefined ||
+      parsed.target !== undefined ||
+      parsed.output !== undefined ||
+      parsed.noMcpMerge ||
+      parsed.taskFile !== undefined ||
+      parsed.passthroughArgs.length > 0)
+  ) {
+    throw new Error("Provider connect/launch/relay flags apply only to the provider command.");
   }
   switch (parsed.command) {
     case "gui":

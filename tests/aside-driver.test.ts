@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Script } from "node:vm";
+import { createContext, Script } from "node:vm";
 import { makeMockCli, prepareMockCli, removeMockCliDir } from "./helpers/mock-cli.ts";
 import { readAsideProgram } from "../src/aside-program.ts";
+import { runDriver as runPageDriver } from "../src/page-driver.ts";
 import { longPrompt, scriptRefusals } from "./helpers/snapshot-chat.ts";
 import { seeded } from "./helpers/seeded.ts";
 
@@ -103,7 +104,7 @@ function chatTurns(): ChatTurns {
     },
     // Self-contained: driver-process tests serialize this fixture into the mock Aside.
     ask(prompt: string) {
-      chat.add({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: prompt }], matches: selector => selector === "user-query",
+      chat.add({ nodeType: 1, childNodes: [{ nodeType: 3, textContent: prompt }], matches: selector => selector.split(", ").includes("user-query"),
         querySelectorAll: () => [], getClientRects: () => [{ width: 120, height: 20 }],
         // A turn the document removed is no longer connected.
         get isConnected() { return chat.nodes.includes(this); } });
@@ -118,6 +119,7 @@ function chatTurns(): ChatTurns {
         querySelectorAll: selector => selector === "message-content .markdown" ? [block()] : [] });
     },
     select(selector: string, ownerDocument: object): object[] | undefined {
+      selector = selector.replace(/, section\[data-test-id="(?:user-query|model-response)"\]/g, "");
       if (selector === "model-response" || selector === "user-query") return chat.nodes.filter(turn => turn.matches(selector));
       if (selector === "user-query, model-response") return chat.nodes;
       if (!selector.includes("recaptcha")) return undefined;
@@ -171,6 +173,7 @@ function evaluateInPage<T>(read: (input: never) => T, href: string, {
     },
     querySelector: (candidate: string) => candidate.startsWith("a.mavatar-footer-left") ? account : null,
     querySelectorAll: (candidate: string): object[] => {
+      if (candidate.startsWith("a.mavatar-footer-left")) return account ? [account] : [];
       const turns = chat.select(candidate, page);
       if (turns) return turns;
       if (!candidate.includes("send-button-container") || !send || ready?.() === false) return [];
@@ -418,6 +421,19 @@ test("waits within the account window when aria-labelledby hydrates from placeho
   expect(seen).toEqual({ fills: 1, clicks: 0, closed: 0 });
 });
 
+test("a labelled sidebar that keeps showing another account ends with account_mismatch", async () => {
+  const { state, seen } = labelledByState({ frames: [{ name: { text: "Other (other@example.org)" } }] });
+  let now = 0;
+  state.Date = { now: () => now };
+  state.setTimeout = (run: () => void, ms: number) => {
+    if (ms <= 100) queueMicrotask(() => { now += ms; run(); });
+  };
+  await pageScript.runInNewContext(state);
+  await expect(state.gemination!.prepare()).rejects.toThrow("account_mismatch");
+  expect(now).toBe(12_000);
+  expect(seen).toEqual({ fills: 0, clicks: 0, closed: 1 });
+});
+
 test.each<{ readonly scenario: string; readonly directLabel: string | null; readonly frame: LabelledByMap }>([
   { scenario: "points inside user-query", directLabel: "Google 계정", frame: { "ogb-spoof": { text: `Spoof (${email})`, inChat: true } } },
   { scenario: "conflicts with another address in aria-label", directLabel: "Google Account (other@example.org)", frame: { "ogb-name": { text: `Real (${email})` } } },
@@ -463,7 +479,7 @@ test.each([
         waitFor: () => fail("account"), count: () => 0,
         getAttribute: () => "Google Account: Example (" + email + ")",
       }),
-      getByRole: () => ({ waitFor: () => fail("editor"), fill: () => fail("fill") }),
+      getByRole: () => ({ ...enteredComposer, waitFor: () => fail("editor"), fill: () => fail("fill") }),
     }),
     closeTab: () => { closed++; },
   };
@@ -560,6 +576,22 @@ test.each([
   if (error) await expect(dispatchPrepared(state)).rejects.toThrow(error);
   else await expect(dispatchPrepared(state)).resolves.toBe(true);
   expect({ navigations: page.navigations, sends, closed }).toEqual({ navigations: 1, sends: error ? 0 : 1, closed: error ? 1 : 0 });
+});
+
+test("an owned tab that reaches Google's refusal while resizing reports it before closing", async () => {
+  const closed: string[] = [];
+  let address = savedRoot;
+  await expect(runPage({
+    URL, request: { email, prompt: "fixture" },
+    googleAccounts: { list: () => [{ email, accountId: 1 }] },
+    openTab: () => ({
+      url: () => address,
+      setViewportSize() { address = sorryPage; throw new Error("tab navigated"); },
+      evaluate() { throw new Error("execution context destroyed"); },
+    }),
+    closeTab: () => { closed.push(address); },
+  })).rejects.toThrow("google_sorry");
+  expect(closed).toEqual([sorryPage]);
 });
 
 test.each(["account", "editor"])("preserves google_sorry when the $scenario wait redirects before send", async stage => {
@@ -693,7 +725,7 @@ test.each([
             if (sent && selector.includes("response-footer")) now = 109_500;
             if (sent && step === "waitFor" && selector.includes("mavatar")) timedOut(step, timeout);
           },
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: (_name: string, options?: { timeout?: number }) => {
             if (sent && step === "getAttribute") timedOut(step, options?.timeout);
             return "Google Account: Example (" + email + ")";
@@ -736,7 +768,7 @@ test("opens one chat tab at the account's chat root per request and moves no tab
         goto: navigate, reload: navigate, goBack: navigate, goForward: navigate,
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -858,7 +890,7 @@ async function renderedReply(root: FakeElement): Promise<string> {
           } }),
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -872,6 +904,39 @@ async function renderedReply(root: FakeElement): Promise<string> {
   expect(output).toHaveLength(1);
   return JSON.parse(output[0].slice("GEMINATION_REPLY/1 ".length)).text;
 }
+
+test("ignores Gemini's late follow-up suggestion block when rendering a reply", async () => {
+  const plain = element("div", element("p", "apple"));
+  const suggested = element("div", element("p", "apple"),
+    new FakeElement("div", { class: "attachment-container unknown md-has-block-component" }, [
+      element("response-element",
+        new FakeElement("elicitations", { class: "lm-enabled ng-star-inserted" }, [
+          new FakeElement("div", { class: "elicitations-container hide-from-message-actions ng-star-inserted" }, [
+            new FakeElement("div", { "aria-level": "2", role: "heading", class: "elicitations-message gds-headline-s ng-star-inserted" }, [" To take this further: "]),
+            new FakeElement("button", { class: "elicitation-item lm-enabled ng-star-inserted" }, ["Explore facts about apples"]),
+          ]),
+        ])),
+    ]));
+  expect(await renderedReply(suggested)).toBe(await renderedReply(plain));
+});
+
+test("a continuation keeps its previous-answer hash stable while Gemini removes its suggestion block", async () => {
+  const page = historyPage({ fresh: false });
+  const suggestions = new FakeElement("div", { class: "attachment-container unknown md-has-block-component" }, [
+    element("response-element", new FakeElement("elicitations", { class: "lm-enabled ng-star-inserted" }, [
+      new FakeElement("div", { class: "elicitations-container hide-from-message-actions ng-star-inserted" }, [
+        new FakeElement("div", { role: "heading", class: "elicitations-message gds-headline-s ng-star-inserted" }, [" To take this further: "]),
+      ]),
+    ])),
+  ]);
+  page.transcript[0].childNodes.push(suggestions);
+  page.duringReply(() => { page.transcript[0].childNodes.pop(); });
+  await runPage(page.state);
+  const replies = page.trace.frames.filter(frame => frame.startsWith("GEMINATION_REPLY/1 "));
+  expect(replies.map(frame => JSON.parse(frame.slice("GEMINATION_REPLY/1 ".length)))).toEqual([
+    { text: "new answer", conversation: { id: savedId, turns: 2 } },
+  ]);
+});
 
 test("renders fences inside list items indented so they cannot pair with a top-level fence", async () => {
   const listed = '{"nonce":"n","name":"lookup","arguments":{"query":"listed"}}';
@@ -938,7 +1003,7 @@ test.each([
         }),
         locator: (selector: string) => ({
           waitFor: () => {},
-          count: () => Number(sent && selector === "model-response"),
+          count: () => Number(sent && selector.startsWith("model-response,")),
           getAttribute: () => "Google Account: Example (" + email + ")",
         }),
         getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -1069,7 +1134,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
               getClientRects: () => [{ width: 40, height: 20 }] }];
           }
         }
-        if (!first && selector === "user-query" && turnScanDelay) {
+        if (!first && selector.startsWith("user-query, section") && !selector.includes("model-response") && turnScanDelay) {
           now += turnScanDelay;
           turnScanDelay = 0;
         }
@@ -1163,7 +1228,7 @@ function resendPage({ allowResend = true, minSendIntervalMs = 0, sendAt = 0, ove
             timeouts.push(timeout);
             return expire(timeout, `Locator@${selector} to be visible`);
           },
-          count: () => selector === "model-response" ? responseCount()
+          count: () => selector.startsWith("model-response,") ? responseCount()
             : !selector.includes("response-footer") ? 0
             : first && tieReadHangs ? new Promise<number>(() => {}) : Number(toolbarShown()),
           getAttribute: () => "Google Account: Example (" + email + ")",
@@ -1948,6 +2013,7 @@ type SimpleSelector = {
   tag?: string;
   readonly ids: string[];
   readonly classes: string[];
+  readonly groups: { negate: boolean; selectors: ComplexSelector[] }[];
   readonly attributes: { readonly name: string; readonly op?: string; readonly value?: string }[];
 };
 // combinators[i] joins parts[i] and parts[i + 1].
@@ -1961,7 +2027,7 @@ function pickerPage({
   onPickerOpen, onPickerEscape, onCheckedModeRead, visiblePage,
   onModeRead, beforeMenuInput,
   onLevelRead, onLevelChecked, onComposerReady,
-  allowResend = true, elapsedBeforePage = 0,
+  allowResend = true, elapsedBeforePage = 0, menuReadyAt = 0, periodicAt,
   replacementHrefOnFill, replacementAccountOnFill, slowPreparation,
 }: {
   webModel?: { id: string; label: string; thinking?: string }; listModels?: boolean; picker?: boolean; sticky?: boolean;
@@ -1987,6 +2053,8 @@ function pickerPage({
   accountChangesBeforeChoice?: boolean;
   allowResend?: boolean;
   elapsedBeforePage?: number;
+  menuReadyAt?: number;
+  periodicAt?: number;
   replacementHrefOnFill?: string;
   replacementAccountOnFill?: string;
   slowPreparation?: "fill" | "account visibility" | "account label";
@@ -1997,7 +2065,7 @@ function pickerPage({
 
   // Parses the selector syntax the page uses: type, #id, .class and [name],
   // [name="v"], [name^="v"], [name$="v"] or [name*="v"] compounds joined by descendant or child
-  // combinators, in a comma-separated list. Anything else fails the test.
+  // combinators, with * and :is()/:not() groups. Anything else fails the test.
   function parseSelectorList(list: string): ComplexSelector[] {
     const known = parsedSelectors.get(list);
     if (known) return known;
@@ -2012,11 +2080,11 @@ function pickerPage({
       compound = undefined;
       combinator = undefined;
     };
-    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\$=|\*=|=)"([^"]*)")?\]/y;
+    const pattern = /(\s*,\s*)|(\s*>\s*)|(\s+)|([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\^=|\$=|\*=|=)"([^"]*)")?\]|:(is|not)\(/y;
     while (pattern.lastIndex < list.length) {
       const match = pattern.exec(list);
       if (!match) throw new Error("unsupported selector: " + list);
-      const [, comma, child, space, tag, id, className, name, op, value] = match;
+      const [, comma, child, space, tag, id, className, name, op, value, group] = match;
       if (comma !== undefined) {
         close();
         result.push(complex);
@@ -2028,8 +2096,22 @@ function pickerPage({
         close();
         combinator ??= " ";
       } else {
-        compound ??= { ids: [], classes: [], attributes: [] };
-        if (tag) compound.tag = tag.toLowerCase();
+        compound ??= { ids: [], classes: [], attributes: [], groups: [] };
+        if (group) {
+          const start = pattern.lastIndex;
+          const delimiters = /"(?:\\.|[^"\\])*"|[()]/g;
+          delimiters.lastIndex = start;
+          let depth = 1;
+          while (depth) {
+            const token = delimiters.exec(list)?.[0];
+            if (!token) throw new Error("unterminated selector: " + list);
+            if (token === "(") depth++;
+            if (token === ")") depth--;
+          }
+          pattern.lastIndex = delimiters.lastIndex;
+          compound.groups.push({ negate: group === "not", selectors: parseSelectorList(list.slice(start, pattern.lastIndex - 1)) });
+        }
+        if (tag && tag !== "*") compound.tag = tag.toLowerCase();
         if (id) compound.ids.push(id);
         if (className) compound.classes.push(className);
         if (name) compound.attributes.push({ name, op, value });
@@ -2044,6 +2126,7 @@ function pickerPage({
   function compoundMatches(node: PickerNode, simple: SimpleSelector): boolean {
     if (simple.tag !== undefined && node.tag !== simple.tag) return false;
     if (simple.ids.some(id => node.id !== id)) return false;
+    if (simple.groups.some(group => group.selectors.some(s => complexMatches(node, s)) === group.negate)) return false;
     if (simple.classes.some(name => !node.classList.contains(name))) return false;
     return simple.attributes.every(({ name, op, value = "" }) => {
       const actual = node.getAttribute(name);
@@ -2123,6 +2206,8 @@ function pickerPage({
   }
 
   let now = elapsedBeforePage;
+  const menuAttempts: number[] = [];
+  const panelKeys: string[] = [];
   let checked = checkedMode.id;
   let open = false;
   let submenuOpen = false;
@@ -2330,8 +2415,12 @@ function pickerPage({
           if (afterLevelRestore?.account) visibleAccount = afterLevelRestore.account;
         }
       };
+      const panel = new PickerNode("compact-periodic-picker", {});
+      let panelVisible = false;
       const buttonClick = () => {
         trace.menuClicks++;
+        if (trace.menuClicks === periodicAt) panelVisible = true;
+        if (panelVisible) return;
         if (open) return closeMenu();
         open = true;
         if (restoring() && ++restoreOpens === 2) changePicker("mode reopen");
@@ -2346,10 +2435,11 @@ function pickerPage({
       // elements, so a node read in one call is the node another call finds.
       let rendering: { readonly document: object; readonly key: string; readonly nodes: PickerNode[] } | undefined;
       const rendered = (): PickerNode[] => {
-        const key = JSON.stringify([checked, open, submenuOpen, picker, labelAfterFill, thinking.selected, levels]);
+        const key = JSON.stringify([checked, open, submenuOpen, picker, labelAfterFill, thinking.selected, levels, panelVisible]);
         const document = documentOf();
         if (rendering?.document === document && rendering.key === key) return rendering.nodes;
         const nodes = pickerTree({ shown: checked, menu: open, submenu: submenuOpen, button: picker });
+        if (panelVisible) nodes.push(panel);
         for (const [index, node] of nodes.entries()) {
           node.left = index * 24;
           node.documentOf = () => document;
@@ -2373,8 +2463,9 @@ function pickerPage({
           return rendered().find(node => node.matches(selector)) ?? null;
         },
         querySelectorAll(selector: string): object[] {
+          if (selector.startsWith("a.mavatar-footer-left")) return [{ getAttribute: accountLabel }];
           // Gemini shows its response after the user turn it sent.
-          if ((selector === "model-response" || selector === "user-query, model-response") &&
+          if ((selector.startsWith("model-response,") || selector.includes(", model-response,")) &&
               responseCount() && !chat.select("model-response", pickerDocument)!.length) {
             chat.answer(() => answer() ?? "");
           }
@@ -2395,6 +2486,17 @@ function pickerPage({
       };
       const locator = (selector: string) => {
         const found = () => rendered().filter(node => node.matches(selector));
+        if (panelVisible && panel.matches(selector)) {
+          return {
+            press: (key: string) => {
+              panelKeys.push(key);
+              if (key === "Escape") panelVisible = false;
+            },
+            waitFor: ({ state }: { state: string }) => {
+              if (state !== "hidden" || found().length) timedOut("waitFor");
+            },
+          };
+        }
         const target = locatorTarget(selector);
         const evaluateFound = <T>(read: (node: unknown, argument?: unknown) => T, argument?: unknown) => {
           if (argument && typeof argument === "object" && "input" in argument) {
@@ -2410,7 +2512,12 @@ function pickerPage({
         if (target === "button") {
           return {
             evaluate: evaluateFound,
-            click: () => {
+            click: ({ timeout }: { timeout: number }) => {
+              menuAttempts.push(now);
+              if (now < menuReadyAt) {
+                now = Math.min(menuReadyAt, now + timeout);
+                if (now < menuReadyAt) timedOut("click");
+              }
               beforeMenuInput?.(id, "button");
               (found()[0] ?? timedOut("click")).click();
             },
@@ -2544,7 +2651,7 @@ function pickerPage({
               return promise;
             }
           },
-          count: () => selector === "model-response" ? responseCount() : 0,
+          count: () => selector.startsWith("model-response,") ? responseCount() : 0,
           getAttribute: (_name: string, options?: { timeout: number }) => {
             if (trace.fills.length && selector.startsWith("a.mavatar-footer-left")) {
               delayPreparation("account label", options?.timeout);
@@ -2587,7 +2694,7 @@ function pickerPage({
     },
   };
   const state: PageState = browser;
-  return { state, openTab: browser.openTab, trace, thinking, changeSelection, clickedIn,
+  return { state, openTab: browser.openTab, trace, thinking, changeSelection, clickedIn, menuAttempts, panelKeys,
     elapsed: () => now, advance: (ms: number) => { now += ms; },
     startFirst: (answer: string) => { lateFirstReply = answer; },
     setPickerOpen(value: boolean, levelsVisible = false) { open = value; submenuOpen = value && levelsVisible; },
@@ -2656,6 +2763,7 @@ type HistoryView = {
   sendVisible: boolean; challenge: boolean; onNavigate?: (next: string, commit: () => void) => void;
   pickerCovered?: boolean;
   editorHidden?: boolean;
+  formEditor?: boolean;
   foreignSendButton?: boolean;
   withoutComposerOwner?: boolean;
   editorReadOnly?: boolean;
@@ -2831,6 +2939,7 @@ function historyPage(options: HistoryFixture = {}) {
       location,
       querySelector: (selector: string) => fakeDocument("Account (" + view.email + ")").querySelector(selector) ?? tab.pickerDocument.querySelector(selector),
       querySelectorAll(selector: string): object[] {
+        if (selector.startsWith("a.mavatar-footer-left")) return [new FakeElement("a", { "aria-label": "Account (" + view.email + ")" }, [])];
         if (selector.includes('[aria-busy="true"]') && page.elapsed() < (options.busyUntilMs ?? 0)) {
           return [{ closest: () => null, getClientRects: () => [{ width: 12, height: 12 }] }];
         }
@@ -2842,6 +2951,7 @@ function historyPage(options: HistoryFixture = {}) {
         if (selector.includes("recaptcha")) {
           return view.challenge ? [{ ownerDocument: doc, isConnected: true, closest: () => null, getClientRects: () => [{ width: 300, height: 400 }] }] : [];
         }
+        selector = selector.replace(/, section\[data-test-id="(?:user-query|model-response)"\]/g, "");
         if (selector === "model-response") return responsesOf(transcript).map(turnNode);
         if (selector === "user-query") return transcript.filter(block => block.tag === "user-query");
         if (selector === "user-query, model-response") return transcript.map(turnNode);
@@ -2864,9 +2974,11 @@ function historyPage(options: HistoryFixture = {}) {
     const makeEditor = () => ({
       ownerDocument: doc,
       get isContentEditable() { return !view.editorReadOnly; },
+      get textContent() { return view.prompt; },
       parentElement: editorContainer,
       classList: { contains: (name: string) => name === "ql-editor" },
       closest(selector: string) {
+        if (view.formEditor && selector === "form") return composer;
         if (!view.withoutComposerOwner && selector.includes("input-area-v2")) return composer;
         return view.editorHidden && selector.includes("aria-hidden") ? composer : null;
       },
@@ -2906,7 +3018,7 @@ function historyPage(options: HistoryFixture = {}) {
         return snapshot;
       },
       locator(selector: string) {
-        if (selector === "model-response") return {
+        if (selector.startsWith("model-response,")) return {
           count: () => responsesOf(transcript).length,
           nth: (index: number) => ({
             waitFor: ({ timeout }: { timeout: number }) => {
@@ -2996,6 +3108,14 @@ test.each([
     expect({ draft: page.view.prompt, sends: page.trace.sends }).toEqual({ draft: prompt, sends: [fresh ? primary.id : quick.id] });
   },
 );
+
+test.each([true, false])("a restored form draft survives a new request without a send (bound %s)", async bound => {
+  const page = historyPage({ fresh: true, includeConversation: bound, staleDraft: "unfinished question" });
+  page.view.formEditor = true;
+  await pageScript.runInNewContext(page.state);
+  await expect(page.state.gemination!.prepare()).rejects.toThrow("conversation_mismatch");
+  expect({ draft: page.view.prompt, sends: page.trace.sends }).toEqual({ draft: "unfinished question", sends: [] });
+});
 
 // One text input reads nothing back, as Aside's fill did. An unbound request
 // has no other draft check before Send, and a bound one stops at the step that
@@ -3978,7 +4098,7 @@ test.each(["another prompt", "fixture report", "fixture"])("reads a plain reques
       } }),
       locator: (selector: string) => ({
         waitFor: () => {},
-        count: () => Number(sent && selector === "model-response"),
+        count: () => Number(sent && selector.startsWith("model-response,")),
         getAttribute: () => label,
       }),
       getByRole: () => ({ ...enteredComposer, waitFor: () => {}, fill: () => {} }),
@@ -4722,6 +4842,49 @@ test.each(["fill", "account visibility", "account label"] as const)("restores th
     closed: ["tab-1 " + primary.id], sends: [], level: "Low",
   });
   expect(page.elapsed()).toBeLessThan(115_000);
+});
+
+test("mode picker recovery dismisses the periodic table on reopening and sends exactly once", async () => {
+  const page = pickerPage({ webModel: quick, periodicAt: 2 });
+  await runPage(page.state);
+  expect(page.panelKeys).toEqual(["Escape"]);
+  expect(page.trace.fills).toEqual([quick.id]);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test("mode picker recovery waits through a 12 s delay and sends exactly once", async () => {
+  const page = pickerPage({ webModel: quick, menuReadyAt: 12_000 });
+  await runPage(page.state);
+  expect(page.menuAttempts.filter(at => at < 12_000)).toEqual([0, 7_500]);
+  expect(page.trace.fills).toEqual([quick.id]);
+  expect(page.trace.sends).toEqual([quick.id]);
+});
+
+test("mode picker recovery reports PickerTimeout after two attempts without sending", async () => {
+  const page = pickerPage({ webModel: quick, menuReadyAt: Infinity });
+  // The driver supplies an absolute deadline. Only the page clock advances on a blocked click.
+  const epoch = Date.now();
+  page.state.Date = { now: () => epoch + page.elapsed() };
+  const context = createContext(page.state);
+  const result = runPageDriver({
+    prompt: "fixture", webModel: quick, allowResend: false, minSendIntervalMs: 0,
+    cooldownPath: join(tmpdir(), crypto.randomUUID()),
+  }, new AbortController().signal, {
+    email, async connect() {}, async close() {},
+    async repl(code) {
+      const start = page.trace.frames.length;
+      await new Script("(async () => {\n" + code + "\n})()").runInContext(context);
+      return page.trace.frames.slice(start);
+    },
+  });
+  await expect(result).rejects.toMatchObject({
+    message: "browser_timeout", exitCode: 124,
+    detail: { step: "open_picker", name: "PickerTimeout" },
+  });
+  expect(page.menuAttempts).toEqual([0, 7_500]);
+  expect(page.elapsed()).toBe(15_000);
+  expect(page.trace.fills).toEqual([]);
+  expect(page.trace.sends).toEqual([]);
 });
 
 test.each([

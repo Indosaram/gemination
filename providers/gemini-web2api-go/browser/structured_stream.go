@@ -180,7 +180,7 @@ func failTurnResponse(w http.ResponseWriter, sse sseStreamWriter, noRetry bool, 
 
 func (g *gateway) runDriverWithKeepalive(
 	ctx context.Context, w http.ResponseWriter, stream bool, model string,
-	continuationHit bool, compactedTurns int, input driverInput, lease *os.File,
+	continuationHit bool, compactedTurns int, input driverInput, lease *os.File, responder protocolResponder,
 ) (driverReply, sseStreamWriter, error) {
 	done := make(chan driverOutcome, 1)
 	go func() {
@@ -191,7 +191,10 @@ func (g *gateway) runDriverWithKeepalive(
 		out := <-done
 		return out.reply, nil, out.err
 	}
-	sse := app.NewSSEWriter(w, app.NewCompletionID(), g.now().Unix(), model)
+	if responder == nil {
+		responder = openAIChatResponder{}
+	}
+	sse := responder.newSSE(w, model, g.now())
 	ticker := time.NewTicker(g.streamKeepalive)
 	defer ticker.Stop()
 	for {

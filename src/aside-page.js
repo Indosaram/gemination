@@ -75,9 +75,15 @@ const candidateReadBudget = 2_000;
 // to be attached again, for at most settleBudget and never past its deadline,
 // and reads again.
 const settleBudget = 3_000;
-// Gemini marks a response's footer complete once it has finished writing it.
-// The mark need not be displayed, so waits require it attached.
-const replyComplete = ".response-footer.complete";
+// The form UI renders adjacent section turns; older chats use custom elements.
+// Locators and the isolated document use the same turn order, including on resume.
+const querySelector = 'user-query, section[data-test-id="user-query"]';
+const responseSelector = 'model-response, section[data-test-id="model-response"]';
+const sectionBody = '[data-model-response-turn-id]';
+// A settled section may wrap its sole turn body in a layout container.
+const settledBody = 'section[data-test-id="model-response"][data-turn-status="settled"] ' + sectionBody;
+const replyComplete = 'model-response .response-footer.complete, ' + settledBody;
+const sendButton = ':is([data-test-id="send-button-container"] .send-button.has-input.submit button, form button[data-test-id="send-button"]):enabled:not([aria-disabled="true"])';
 const stopButton = /^(?:Stop(?: generating| response)?|(?:대답|답변|응답|생성|모델)\s*(?:생성\s*)?(?:중지|멈추기)|停止(?:回應|回答|生成)?)$/i;
 // A dedicated Chromium profile has one login, at /u/0. The slot is only
 // a route: the visible account and the document that clicks Send prove identity.
@@ -253,7 +259,59 @@ async function chatStarted(chat, deadline) {
   return false;
 }
 
-const accountSelector = 'a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]';
+const accountSelector = sidebarAccount + ", " + headerAccount;
+
+// Limit each control read so a disappearing label cannot use up the whole turn.
+const accountObservationMs = 750;
+
+// A narrow window can keep a hidden sidebar in the document. Wait for the
+// first visible control, then check every visible account before continuing.
+function visibleAccounts(chat, selector) {
+  const links = chat.locator(selector);
+  return links.filter ? links.filter({ visible: true }) : links;
+}
+
+function firstVisibleAccount(chat, selector = accountSelector) {
+  const links = chat.locator(selector);
+  return links.filter ? links.filter({ visible: true }).nth(0) : links;
+}
+
+async function accountLabelAt(chat, deadline, settleUntil) {
+  const sidebar = visibleAccounts(chat, sidebarAccount);
+  const header = visibleAccounts(chat, headerAccount);
+  // Older locator adapters can only wait on the original sidebar link.
+  if (!header.filter) return readAccountLocatorLabel(sidebar, deadline, chat, settleUntil);
+  const nested = chat.locator('user-query #gb, model-response #gb, section[data-test-id="user-query"] #gb, section[data-test-id="model-response"] #gb, message-content #gb, rich-textarea #gb, [role="textbox"] #gb');
+  const counts = () => withinDeadline(() => Promise.all([sidebar.count(), header.count()]), deadline);
+  // The visible control can change between count and getAttribute. Bound each
+  // observation and retry only when the layout actually changed.
+  for (;;) {
+    const [sideCount, topCount] = await counts();
+    if (sideCount > 1 || topCount > 1) throw new Error("account_mismatch");
+    if (!sideCount && !topCount) {
+      await beforeDeadline(timeout => firstVisibleAccount(chat).waitFor({ state: "visible", timeout }), deadline, chat);
+      continue;
+    }
+    if (topCount && await withinDeadline(() => nested.count(), deadline)) throw new Error("account_mismatch");
+    let label;
+    try {
+      for (const [control, count] of [[sidebar, sideCount], [header, topCount]]) {
+        if (!count) continue;
+        const settling = sideCount && topCount ? undefined : settleUntil;
+        label = await readAccountLocatorLabel(control, deadline, chat, settling, control === header);
+        checkLabel(label);
+      }
+    } catch (error) {
+      if (error?.message !== "browser_timeout") throw error;
+      remainingTime(deadline);
+      const [side, top] = await counts();
+      if (sideCount === side && topCount === top) throw error;
+      continue;
+    }
+    const [side, top] = await counts();
+    if (sideCount === side && topCount === top) return label;
+  }
+}
 
 // Throws account_mismatch unless the account link's label names this account.
 function checkLabel(label) {
@@ -270,7 +328,9 @@ function checkLabel(label) {
 // never names this account still ends the request with account_mismatch.
 async function settleAccountLink(until, deadline) {
   const address = ("(" + request.email + ")").replace(/["\\]/g, "\\$&");
-  const named = tab.locator(`a.mavatar-footer-left[aria-label$="${address}"][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]`);
+  const sidebar = `:is(${sidebarAccount}):is([aria-label$="${address}"], [aria-label*="${address},"], [aria-labelledby])`;
+  const top = headerAccount + `[aria-label*="${address}"]`;
+  const named = firstVisibleAccount(tab, sidebar + ", " + top);
   const wait = Math.min(until - Date.now(), remainingTime(deadline));
   if (wait <= 0) return false;
   try {
@@ -287,14 +347,20 @@ async function settleAccountLink(until, deadline) {
 // Resolves the account link's accessible label from aria-label and WAI-ARIA
 // aria-labelledby, ignoring any labelledby targets inside user/assistant turns
 // or the composer, and rejecting conflicting email addresses.
-async function readAccountLocatorLabel(account, deadline = actionDeadline, chat = tab, settleUntil = undefined) {
-  let direct = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline, chat);
-  if (direct && /\(([^()\s]+@[^()\s]+)\)\s*$/.test(direct)) return direct;
-  if (typeof account.getAttribute !== "function") return direct;
-  const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-  const unsafeScope = id => 'user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
+async function readAccountLocatorLabel(account, deadline, chat, settleUntil, header = false) {
+  // Re-resolve a moved control rather than waiting out the entire request on
+  // its old locator. Hydrating a label still has the full account window.
+  const attribute = name => beforeDeadline(timeout => account.getAttribute(name, {
+    timeout: account.filter ? Math.min(accountObservationMs, timeout) : timeout,
+  }), deadline, chat);
+  let direct = await attribute("aria-label");
+  if (!account.filter && direct) {
+    const identity = accountIdentity(direct, [], header);
+    if (identity.label || identity.conflict) return identity.label;
+  }
+  const unsafeScope = id => 'section[data-test-id="user-query"] [id="' + id + '"], section[data-test-id="model-response"] [id="' + id + '"], user-query [id="' + id + '"], model-response [id="' + id + '"], message-content [id="' + id + '"], rich-textarea [id="' + id + '"], [role="textbox"] [id="' + id + '"]';
   const resolveOnce = async () => {
-    const rawIds = await beforeDeadline(timeout => account.getAttribute("aria-labelledby", { timeout }), deadline, chat);
+    const rawIds = await attribute("aria-labelledby");
     const ids = typeof rawIds === "string" && rawIds !== direct
       ? rawIds.trim().split(/\s+/).filter(id => /^[\w:-]+$/.test(id))
       : [];
@@ -304,17 +370,10 @@ async function readAccountLocatorLabel(account, deadline = actionDeadline, chat 
       if (typeof item.textContent !== "function") continue;
       if (await withinDeadline(() => item.count(), deadline) !== 1) continue;
       if (await withinDeadline(() => chat.locator(unsafeScope(id)).count(), deadline) !== 0) continue;
-      const text = ((await beforeDeadline(timeout => item.textContent({ timeout }), deadline, chat)) ?? "").replace(/\s+/g, " ").trim();
+      const text = ((await beforeDeadline(timeout => item.textContent({ timeout: Math.min(accountObservationMs, timeout) }), deadline, chat)) ?? "").replace(/\s+/g, " ").trim();
       if (text) parts.push(text);
     }
-    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-    if (emails.length > 1) return { label: null, conflict: true };
-    return {
-      label: candidates.find(emailOf) ?? (parts.join(" ") || direct),
-      email: emails[0],
-      conflict: false,
-    };
+    return accountIdentity(direct, parts, header);
   };
   let observed = await resolveOnce();
   while (settleUntil !== undefined && !observed.conflict && observed.email !== request.email) {
@@ -323,7 +382,7 @@ async function readAccountLocatorLabel(account, deadline = actionDeadline, chat 
     await new Promise(resolve => setTimeout(resolve, wait));
     checkGooglePage(chat.url());
     remainingTime(deadline);
-    direct = await beforeDeadline(timeout => account.getAttribute("aria-label", { timeout }), deadline, chat);
+    direct = await attribute("aria-label");
     observed = await resolveOnce();
   }
   return observed.label;
@@ -334,14 +393,17 @@ async function readAccountLocatorLabel(account, deadline = actionDeadline, chat 
 async function verifyAccount(freshChat, expectedHref = savedHref, deadline = actionDeadline, settle = false) {
   const until = Date.now() + 12_000;
   checkAddress(tab.url(), freshChat, expectedHref);
-  const account = tab.locator(accountSelector);
+  const account = firstVisibleAccount(tab);
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: freshChat || settle ? Math.min(12_000, timeout) : timeout }), deadline);
   let settled = false;
   if (settle) {
     settled = await settleAccountLink(until, deadline);
     checkAddress(tab.url(), freshChat, expectedHref);
   }
-  const label = await readAccountLocatorLabel(account, deadline, tab, settle && settled ? until : undefined);
+  // A named-link wait can consume the window. Still classify an already
+  // loaded wrong account without giving a vanished control the reply budget.
+  const readBy = settle ? until + accountObservationMs : until;
+  const label = await accountLabelAt(tab, freshChat || settle ? Math.min(readBy, deadline) : deadline, settle && settled ? until : undefined);
   checkLabel(label);
 }
 
@@ -358,21 +420,7 @@ const isolatedWorld = { world: "isolated" };
 async function readDocument(chat, deadline) {
   if (usingSnapshots) return withinDeadline(() => snapshotIdentity(chat, deadline), deadline);
   const current = await beforeDeadline(() => evaluateBeforeDeadline(() => chat.evaluate(selector => {
-    const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const label = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => document.getElementById?.(id))
-        .filter(node => node && !node.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(node => (node.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const label = readDocumentAccount(document);
     const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
       !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
       Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
@@ -455,6 +503,7 @@ async function withinDeadline(run, deadline = actionDeadline) {
 const modeMenu = '[data-test-id="bard-mode-menu-button"]';
 const modeItems = '[role="menuitemradio"][data-mode-id]';
 const checkedMode = modeItems + '[aria-checked="true"]';
+const periodicPanel = 'compact-periodic-picker, .compact-periodic-picker, [data-test-id="compact-periodic-picker"]';
 const levelRow = '.cdk-overlay-pane [value="thinking_level"]';
 function pickerTimeout(deadline = actionDeadline) {
   const end = cancelled ? Math.min(deadline, actionDeadline) : deadline;
@@ -472,7 +521,7 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   }
   if (pageScriptsBlocked) throw new Error("aside_scripts_blocked");
   const locator = tab.locator(selector);
-  const timeout = pickerTimeout(deadline);
+  const timeout = selector === modeMenu && !forRestore ? Math.min(7_500, remainingTime(deadline)) : pickerTimeout(deadline);
   if (typeof location?.root !== "string") {
     if (input === "Escape") await locator.press(input, { timeout });
     else await locator.click({ timeout });
@@ -482,21 +531,7 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   const state = await evaluateBeforeDeadline(() => locator.evaluate((node, expected) => {
     const page = node.ownerDocument;
     const view = page.defaultView;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const label = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => page.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const label = readDocumentAccount(page);
     const state = { href: page.location.href, account: label };
     if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
         !item.closest('[aria-hidden="true"], [inert]') && view?.getComputedStyle(item).visibility === "visible" &&
@@ -527,12 +562,69 @@ async function pickerInput(selector, location, deadline, input, forRestore) {
   if (!state.delivered) throw conversationMismatch("picker_document_changed");
 }
 
-async function openPicker(deadline, location, forRestore) {
+// Collect only control state, never the chat, account label or covering element's text.
+async function inspectPicker(deadline) {
+  return evaluateBeforeDeadline(() => tab.evaluate(({ button, panel }) => {
+    const buttons = document.querySelectorAll(button);
+    const node = buttons.length === 1 ? buttons[0] : null;
+    const visible = el => getComputedStyle(el).visibility === "visible" &&
+      Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+    const periodic = Array.from(document.querySelectorAll(panel)).some(visible);
+    if (!node) return { count: buttons.length, periodic };
+    const box = node.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return {
+      count: 1, periodic, visible: visible(node), disabled: Boolean(node.disabled) || node.getAttribute("aria-disabled") === "true",
+      hit: !hit ? "none" : node.contains(hit) ? "button" : hit.closest(".cdk-overlay-pane") ? "overlay" : "other",
+    };
+  }, { button: modeMenu, panel: periodicPanel }, isolatedWorld), deadline);
+}
+
+async function openPicker(deadline = actionDeadline, location, forRestore) {
   const checked = tab.locator(checkedMode);
-  if (!(await withinDeadline(() => checked.isVisible(), deadline))) {
-    await pickerInput(modeMenu, location, deadline, "click", forRestore);
+  const alreadyOpen = await withinDeadline(() => checked.isVisible(), deadline);
+  if (alreadyOpen || forRestore || usingSnapshots) {
+    if (!alreadyOpen) await pickerInput(modeMenu, location, deadline, "click", forRestore);
+    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
+    return checked;
   }
-  return checked;
+
+  // Retry only opening the menu. A timed-out click may already have opened it.
+  const expected = location ?? savedHref ?? tab.url();
+  const end = Math.min(deadline, Date.now() + 15_000);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    active();
+    let clicked = false;
+    try {
+      await pickerInput(modeMenu, location, end, "click", false);
+      clicked = true;
+      await checked.waitFor({ state: "visible", timeout: pickerTimeout(end) });
+      return checked;
+    } catch (error) {
+      if (!isTimeout(error)) throw error;
+      active();
+      checkAddress(tab.url(), false, expected);
+      remainingTime(deadline);
+      const state = await inspectPicker(Math.min(deadline, Date.now() + finalReadBudget));
+      if (await withinDeadline(() => checked.isVisible(), deadline)) return checked;
+      // A normal menu that was dismissed is handled by readPicker's own checks.
+      if (clicked && !state.periodic) throw error;
+      if (attempt === 2 || Date.now() >= end || (!state.periodic && state.count !== 1)) {
+        const failure = new Error(state.count === 1 ? "browser_timeout" : "web_model_mismatch");
+        failure.picker = { ...state, attempt };
+        throw failure;
+      }
+      await verifyDispatchAccount(false, expected, end);
+      active();
+      if (state.periodic) {
+        const panel = tab.locator(periodicPanel);
+        await panel.press("Escape", { timeout: pickerTimeout(end) });
+        await panel.waitFor({ state: "hidden", timeout: pickerTimeout(end) });
+        await verifyDispatchAccount(false, expected, end);
+      }
+      if (await withinDeadline(() => checked.isVisible(), end)) return checked;
+    }
+  }
 }
 
 // Closes the open picker.
@@ -570,21 +662,7 @@ async function openLevels(deadline, location, forRestore) {
   // Bind all levels, the owning mode and the account to the same DOM read.
   const observed = usingSnapshots ? await withinDeadline(() => snapshotLevels(menu, deadline), deadline) : await evaluateBeforeDeadline(() => first.evaluate((node, menuId) => {
     const page = node.ownerDocument;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const resolvedAccountLabel = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => page.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const resolvedAccountLabel = readDocumentAccount(page);
     const checked = page.querySelectorAll('[role="menuitemradio"][data-mode-id][aria-checked="true"]');
     const row = page.querySelector('.cdk-overlay-pane [value="thinking_level"]');
     const menu = page.getElementById(menuId);
@@ -611,21 +689,7 @@ function readMode(node, includeDocument) {
   };
   if (!includeDocument) return mode;
   const page = node.ownerDocument;
-  const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-  const accountLabel = (() => {
-    if (!account) return undefined;
-    const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-    const direct = account.getAttribute("aria-label");
-    const rawIds = account.getAttribute("aria-labelledby");
-    const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-    const parts = ids.map(id => page.getElementById?.(id))
-      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-      .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-    if (emails.length > 1) return null;
-    return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-  })();
+  const accountLabel = readDocumentAccount(page);
   // The token of a cleanup tab's bound root document, until it navigates.
   const bound = page[Symbol.for("gemination.rootRestoration")];
   return { ...mode, href: page.location.href, account: accountLabel, rootToken: bound && !bound.moved ? bound.token : undefined };
@@ -669,7 +733,6 @@ async function readPickerOnce(levelsOf, { original, deadline, expectedLocation, 
   let levels;
   const listed = [];
   try {
-    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
     // Navigation may change the saved preference before the menu finishes loading.
     const selected = await observeMode(checked, true, deadline);
     checkAddress(selected.href, freshRoot, requiredLocation);
@@ -754,21 +817,7 @@ async function clickPickerOption(option, target, { restoring, deadline, location
     label: restoring ? undefined : wanted.label, level: restoring?.level?.selected };
   const current = usingSnapshots ? await withinDeadline(() => snapshotPickerOption(target, expected, clickDeadline, Boolean(restoring)), clickDeadline) : await evaluateBeforeDeadline(() => option.evaluate((node, expected) => {
     const page = node.ownerDocument;
-    const account = page.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const resolvedAccountLabel = (() => {
-      if (!account) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = account.getAttribute("aria-label");
-      const rawIds = account.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => page.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const resolvedAccountLabel = readDocumentAccount(page);
     const state = { href: page.location.href, account: resolvedAccountLabel, clicked: false };
     const view = page.defaultView;
     if (Array.from(page.querySelectorAll(expected.challenge)).some(item => item.isConnected && item.ownerDocument === page &&
@@ -892,7 +941,7 @@ async function readWebModel(deadline = actionDeadline) {
 
 function pickerFailure(error, deadline) {
   checkGooglePage(tab.url());
-  if (isVerificationFailure(error) || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
+  if (isVerificationFailure(error) || error?.picker || error?.message === "browser_timeout" || error?.message === "browser_cancelled") throw error;
   remainingTime(deadline);
   throw new Error("web_model_mismatch");
 }
@@ -915,7 +964,6 @@ async function armDispatchPicker(deadline, observedDrift = false) {
     // Leave the menu open for the same-document check after the host rereads
     // the cooldown. The earlier read may have retried a dismissed menu.
     const checked = await openPicker(deadline);
-    await checked.waitFor({ state: "visible", timeout: pickerTimeout(deadline) });
     if (wanted.thinking !== undefined) {
       const selected = await observeMode(checked, true, deadline);
       checkAddress(selected.href, true);
@@ -1081,26 +1129,12 @@ async function openRootTab() {
   checkGooglePage(tab.url());
   // The account link shows once Gemini has loaded. This wait only paces the
   // read below, which checks the document it binds.
-  const account = tab.locator(accountSelector);
+  const account = firstVisibleAccount(tab);
   await beforeDeadline(timeout => account.waitFor({ state: "visible", timeout: Math.min(12_000, timeout) }));
   if (usingSnapshots) return withinDeadline(() => watchSnapshotRoot(tab, actionDeadline));
   const roots = accountId === 0 ? [chatRoot, "https://gemini.google.com/app"] : [chatRoot];
   const bound = await evaluateBeforeDeadline(() => tab.evaluate(({ email, roots, selector }) => {
-    const link = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-    const label = (() => {
-      if (!link) return undefined;
-      const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-      const direct = link.getAttribute("aria-label");
-      const rawIds = link.getAttribute("aria-labelledby");
-      const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-      const parts = ids.map(id => document.getElementById?.(id))
-        .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-        .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-      const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-      const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-      if (emails.length > 1) return null;
-      return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-    })();
+    const label = readDocumentAccount(document);
     const challenge = Array.from(document.querySelectorAll(selector)).some(node => node.isConnected && node.ownerDocument === document &&
       !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
       Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
@@ -1133,9 +1167,44 @@ function inspectTurn(root, spec) {
     spec = root;
     root = spec.action === "send" && !spec.legacy ? document[Symbol.for("gemination.verifiedTurn")]?.editor : undefined;
   }
-  // Right after the ordinary path enters the prompt: does the composer hold
-  // it line for line?
-  if (spec.action === "entered") return draftMatches(root);
+  // In plain form editors Chromium's insertText splits lines into sibling
+  // elements. A form that stores textContent then silently loses every LF.
+  // Keep one literal text node, without parsing prompt data as HTML or typing
+  // Enter. Let the form cancel the edit and re-check ownership after its events.
+  if (spec.action === "prepareInput") {
+    if (!root.closest("form")) return false;
+    const occupied = () => Boolean((root.value ?? root.textContent ?? "").trim());
+    if (occupied()) return "existing_draft";
+    if (!spec.prompt || !root.isContentEditable || root.classList.contains("ql-editor")) return false;
+    const data = spec.prompt.replace(/\r\n/g, "\n");
+    const input = { inputType: "insertText", data, bubbles: true, composed: true };
+    function editable() {
+      const bound = document[Symbol.for("gemination.verifiedTurn")];
+      const address = readDocumentAccount(document)?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1];
+      if (address?.toLowerCase() !== spec.email) return "account_mismatch";
+      if (Date.now() >= spec.deadline || !root.isConnected || !root.isContentEditable || occupied() ||
+          !root.closest("form") || location.href !== spec.href || document.activeElement !== root ||
+          (!spec.legacy && (bound?.editor !== root || bound.sent || bound.href !== spec.href))) return "composer_changed";
+    }
+    root.focus();
+    const problem = editable();
+    if (problem) return problem;
+    if (!root.dispatchEvent(new InputEvent("beforeinput", { ...input, cancelable: true }))) return "composer_changed";
+    const changed = editable();
+    if (changed) return changed;
+    const text = document.createTextNode(data);
+    root.replaceChildren(text);
+    document.getSelection()?.collapse(text, data.length);
+    root.dispatchEvent(new InputEvent("input", input));
+    return "inserted";
+  }
+  if (spec.action === "entered") {
+    if (!draftMatches(root)) return false;
+    if (spec.legacy && root.closest("form")) {
+      document[Symbol.for("gemination.verifiedTurn")] = { editor: root, href: location.href, sent: false };
+    }
+    return true;
+  }
   // Recover fenced code as well as prose. Gemini renders fences as HTML and
   // drops their labels. The gateway runs only a column-0 fence carrying the
   // request nonce, so quoted and listed content keeps its markdown prefix.
@@ -1150,7 +1219,9 @@ function inspectTurn(root, spec) {
   }
   function render(node) {
     if (node.nodeType === Node.TEXT_NODE) return (node.textContent || "").replaceAll(own, "");
-    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"]')) return "";
+    // Gemini inserts follow-up suggestions inside the answer Markdown after
+    // completion and removes them on the next send. They are UI, not model text.
+    if (!(node instanceof Element) || node.matches('button,script,style,[aria-hidden="true"],elicitations,[data-testid="chat-response-action-bar"]')) return "";
     if (node.matches("code-block,pre")) {
       const pre = node.matches("pre") ? node : node.querySelector("pre");
       if (pre) {
@@ -1235,21 +1306,7 @@ function inspectTurn(root, spec) {
     return draftText(editor)?.replace(/\r\n/g, "\n") === spec.prompt.replace(/\r\n/g, "\n");
   }
 
-  const account = document.querySelector('a.mavatar-footer-left[aria-label][href^="https://accounts.google.com/"], a.mavatar-footer-left[aria-labelledby][href^="https://accounts.google.com/"]');
-  const resolvedAccount = (() => {
-    if (!account) return undefined;
-    const emailOf = text => text?.match(/\(([^()\s]+@[^()\s]+)\)\s*$/)?.[1]?.toLowerCase();
-    const direct = account.getAttribute("aria-label");
-    const rawIds = account.getAttribute("aria-labelledby");
-    const ids = (rawIds && rawIds !== direct ? rawIds : "").trim().split(/\s+/).filter(Boolean);
-    const parts = ids.map(id => document.getElementById?.(id))
-      .filter(item => item && !item.closest?.('user-query, model-response, message-content, rich-textarea, [role="textbox"]'))
-      .map(item => (item.textContent ?? "").replace(/\s+/g, " ").trim()).filter(Boolean);
-    const candidates = [...parts, parts.join(" "), direct].filter(Boolean);
-    const emails = [...new Set(candidates.map(emailOf).filter(Boolean))];
-    if (emails.length > 1) return null;
-    return candidates.find(emailOf) ?? (parts.join(" ") || direct);
-  })();
+  const resolvedAccount = readDocumentAccount(document);
   const identity = { href: location.href, label: resolvedAccount };
   const visible = node => node.isConnected && node.ownerDocument === document &&
     !node.closest('[aria-hidden="true"], [inert]') && getComputedStyle(node).visibility === "visible" &&
@@ -1273,7 +1330,7 @@ function inspectTurn(root, spec) {
     return { ...identity, error: "conversation_mismatch", check: "editor_document" };
   }
   if (spec.href && identity.href !== spec.href) return { ...identity, error: "conversation_mismatch", check: "address_changed" };
-  const responses = document.querySelectorAll("model-response");
+  const responses = document.querySelectorAll(spec.responseSelector);
   const turns = responses.length;
   // Gemini adds the user turn it sends, then its response. The first user turn
   // that was not in this document before Send is this request's turn only if
@@ -1304,7 +1361,7 @@ function inspectTurn(root, spec) {
     if (spec.action === "reply" && turns < whole) return { ...identity, settling: true };
     const response = responses[spec.turns];
     if (response) {
-      const order = Array.from(document.querySelectorAll("user-query, model-response"));
+      const order = Array.from(document.querySelectorAll(spec.querySelector + ", " + spec.responseSelector));
       const at = order.indexOf(response);
       const query = order[at - 1];
       if (!bound.query) return mismatch("turn_not_recorded");
@@ -1319,21 +1376,29 @@ function inspectTurn(root, spec) {
         // below, as for the element Send mounted.
         const invalidNonce = spec.nonce !== undefined &&
           (typeof spec.nonce !== "string" || !/^gm-[a-f0-9]{32}$/.test(spec.nonce) || !spec.prompt.includes(spec.nonce));
-        if (invalidNonce || bound.query.isConnected || !query?.matches("user-query") || !bound.earlier || bound.earlier.has(query) ||
-            !bound.chatPath || turns !== whole || document.querySelectorAll("user-query").length !== whole) {
+        if (invalidNonce || bound.query.isConnected || !query?.matches(spec.querySelector) || !bound.earlier || bound.earlier.has(query) ||
+            !bound.chatPath || turns !== whole || document.querySelectorAll(spec.querySelector).length !== whole) {
           return mismatch("turn_replaced");
         }
         bound.query = query;
       }
+      if (response.matches('section[data-test-id="model-response"]') || query.matches('section[data-test-id="user-query"]')) {
+        if (!query.matches('section[data-test-id="user-query"]') || !response.matches('section[data-test-id="model-response"]') ||
+            response.previousElementSibling !== query) {
+          return mismatch("turn_pair");
+        }
+        // Completion may have been invalidated between the locator wait and this read.
+        if (spec.action === "reply" && response.getAttribute("data-turn-status") !== "settled") return { ...identity, settling: true };
+      }
       if (words(shownText(query)) !== words(spec.prompt)) return mismatch("turn_text_differs");
-      if (order.slice(at + 1).some(node => node.matches("user-query"))) return mismatch("later_turn");
+      if (order.slice(at + 1).some(node => node.matches(spec.querySelector))) return mismatch("later_turn");
     }
   }
   if (spec.action === "progress") {
     // A new chat can start rendering before the response host or URL appears.
     // Ignore app-wide spinners and the Stop button, which can appear on a lost send.
-    const generating = Array.from(document.querySelectorAll(
-      'user-query, message-content, model-thoughts, .thoughts-content, .thinking-content',
+    const generating = bound?.query?.matches('section[data-test-id="user-query"]') || Array.from(document.querySelectorAll(
+      spec.querySelector + ', message-content, model-thoughts, .thoughts-content, .thinking-content',
     )).some(node => visible(node) && !node.closest('nav, aside, [role="navigation"], rich-textarea, [role="textbox"]') &&
       words(node.textContent ?? "").length > 0) ||
       Array.from(document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(node =>
@@ -1349,7 +1414,22 @@ function inspectTurn(root, spec) {
   }
   if (spec.legacy && turns && spec.action !== "reply") return { ...identity, error: "expected_new_chat" };
   if (turns !== spec.turns + Number(spec.action === "reply")) return { ...identity, error: "conversation_mismatch", check: "turn_count" };
-  const read = response => Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
+  function read(response) {
+    if (response.matches('section[data-test-id="model-response"]')) {
+      const bodies = response.querySelectorAll(spec.sectionBody);
+      if (response.getAttribute("data-turn-status") !== "settled" || bodies.length !== 1) return "";
+      const body = bodies[0];
+      if (!visible(body) || body.querySelector("input, textarea, select, iframe, [contenteditable]")) return "";
+      // Only neutral layout wrappers may intervene. Never lift a quoted block,
+      // a response action or a nested turn to a top-level answer.
+      for (let node = body; node !== response; node = node.parentElement) {
+        if (node !== body && !node.matches("div")) return "";
+        if (node.matches('[data-testid="chat-response-action-bar"], [hidden], [aria-hidden="true"], [inert], [contenteditable], [role="button"], [role="toolbar"]')) return "";
+      }
+      return renderBlock(body);
+    }
+    return Array.from(response.querySelectorAll("message-content .markdown"), renderBlock).filter(Boolean).join("\n\n");
+  }
   const previous = spec.turns ? read(responses[spec.turns - 1]) : undefined;
   // This tab belongs to one request. Keep the authenticated text and editor in
   // their own document so navigation or locator re-resolution loses the binding.
@@ -1377,6 +1457,12 @@ function inspectTurn(root, spec) {
       return { ...identity, error: "conversation_mismatch", check: "composer_changed" };
     }
     const buttons = Array.from(document.querySelectorAll(spec.sendButton)).filter(visible);
+    if (buttons.length === 1 && buttons[0].closest("form") && buttons[0].getAttribute("data-test-id") === "send-button") {
+      const editor = bound?.editor;
+      const form = editor?.closest("form");
+      if (!form || buttons[0].form !== form || !form.contains(buttons[0]) || bound.sent ||
+          !visible(editor) || !draftMatches(editor)) return { ...identity, error: "conversation_mismatch", check: "composer_owner" };
+    }
     if (!spec.legacy && buttons.length === 1) {
       const composerOf = node => node.closest("input-area-v2") ?? node.form ?? node.closest("form");
       const button = buttons[0];
@@ -1452,7 +1538,7 @@ function inspectTurn(root, spec) {
     };
     if (navigation) {
       const path = location.pathname;
-      const earlier = new Set(document.querySelectorAll("user-query"));
+      const earlier = new Set(document.querySelectorAll(spec.querySelector));
       sent.earlier = earlier;
       const isNew = node => node && !earlier.has(node);
       // A link and a navigation name the same chat when their paths do after
@@ -1492,7 +1578,7 @@ function inspectTurn(root, spec) {
           return;
         }
         if (!sent.query) {
-          sent.query = Array.from(document.querySelectorAll("user-query")).find(isNew);
+          sent.query = Array.from(document.querySelectorAll(spec.querySelector)).find(isNew);
           observer.disconnect();
           if (!sent.query) {
             sent.chatChanged = true;
@@ -1507,7 +1593,7 @@ function inspectTurn(root, spec) {
         for (const { addedNodes } of records) {
           for (const node of addedNodes) {
             if (node.nodeType !== 1) continue;
-            const query = node.matches("user-query") ? node : node.querySelectorAll("user-query")[0];
+            const query = node.matches(spec.querySelector) ? node : node.querySelectorAll(spec.querySelector)[0];
             if (!isNew(query)) continue;
             sent.query = query;
             observer.disconnect();
@@ -1539,7 +1625,12 @@ function inspectTurn(root, spec) {
     buttons[0].click();
     return { ...identity, clicked: true };
   }
-  return { ...identity, turns, text: read(responses[spec.turns]) };
+  const response = responses[spec.turns];
+  const text = read(response);
+  // Gemini can mark a section settled before it has painted the answer.
+  // Re-read only this already dispatched turn within the existing settle budget.
+  if (!text && response.matches('section[data-test-id="model-response"]')) return { ...identity, settling: true, waitingForText: true };
+  return { ...identity, turns, text };
 }
 
 // freshUntil limits a replacement's send to the time its cooldown read stays fresh.
@@ -1554,7 +1645,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
     action, legacy, href: freshReply ? undefined : savedHref ?? reportedHref, email: request.email, turns: continuation?.turns ?? 0,
     replyHash: continuation?.replyHash, prompt: request.prompt, nonce: request.turnNonce, deadline, challengeSelector, freshUntil,
     model: action === "send" ? wanted : undefined,
-    sendButton: '[data-test-id="send-button-container"] .send-button.has-input.submit button:enabled:not([aria-disabled="true"])',
+    querySelector, responseSelector, sectionBody, sendButton,
   };
   if (legacy && dispatch) spec.sendButton += ', button.send-button:enabled:not([aria-disabled="true"])';
   if (snapshotTurn) {
@@ -1589,7 +1680,7 @@ async function inspectChat(action, deadline = replyDeadline, chat = tab, freshUn
 }
 
 async function verifySavedHistory() {
-  const previous = tab.locator("model-response").nth(continuation.turns - 1).locator(replyComplete);
+  const previous = tab.locator(responseSelector).nth(continuation.turns - 1).locator(replyComplete);
   for (;;) {
     try {
       await previous.waitFor({ state: "attached", timeout: Math.min(12_000, remainingTime()) });
@@ -1642,7 +1733,22 @@ async function openOwnedTab(url) {
   const opening = openTab(url);
   openings.add(opening);
   try {
-    return await opening;
+    const chat = await opening;
+    // Gemini hides both account controls once a narrow tab leaves the chat
+    // root. Size only our own Aside tabs like the dedicated browser drivers.
+    if (chat.setViewportSize) {
+      try {
+        await withinDeadline(() => chat.setViewportSize({ width: 1280, height: 900 }));
+      } catch (error) {
+        try {
+          await checkForRefusal(chat, Math.min(restorationDeadline, Date.now() + finalReadBudget));
+        } finally {
+          await closeAll([chat]);
+        }
+        throw error;
+      }
+    }
+    return chat;
   } finally {
     openings.delete(opening);
   }
@@ -1737,7 +1843,7 @@ async function originalEligible(original) {
 // wait fails and one of them ran out, the request keeps its timeout
 // classification.
 async function firstCompleted(chats) {
-  const completed = chat => chat.tab.locator("model-response " + replyComplete);
+  const completed = chat => chat.tab.locator(replyComplete);
   let first;
   try {
     first = await beforeDeadline(timeout => Promise.any(chats.map(async chat => {
@@ -1772,7 +1878,7 @@ async function readReply(deadline) {
     const until = settleBy === undefined ? limit : Math.min(limit, settleBy);
     try {
       if (settleBy !== undefined) {
-        await beforeDeadline(timeout => tab.locator("model-response").nth(index).waitFor({ state: "attached", timeout }), until);
+        await beforeDeadline(timeout => tab.locator(responseSelector).nth(index).waitFor({ state: "attached", timeout }), until);
       }
       await beforeDeadline(timeout => completedReply().waitFor({ state: "attached", timeout }), until);
       const stop = tab.getByRole("button", { name: stopButton });
@@ -1790,13 +1896,14 @@ async function readReply(deadline) {
       return result;
     }
     settleBy ??= Date.now() + settleBudget;
+    if (result.waitingForText) await new Promise(resolve => setTimeout(resolve, Math.min(70, remainingTime(Math.min(limit, settleBy)))));
   }
 }
 
 function completedReply() {
   return continuation
-    ? tab.locator("model-response").nth(continuation.turns).locator(replyComplete)
-    : tab.locator("model-response " + replyComplete);
+    ? tab.locator(responseSelector).nth(continuation.turns).locator(replyComplete)
+    : tab.locator(replyComplete);
 }
 
 // A chat whose reply is not read still stops the request and starts the
@@ -1899,11 +2006,20 @@ function deferSubmit(frame) {
 // Aside 2.26.1208's fill inserts all but the last character and then types the
 // last one at the caret. After a long multiline insert, Gemini's Quill editor
 // leaves the caret short of the end, so that character lands inside the text
-// and Aside refuses the draft. Clear the editor with fill(""), then insert the
-// whole prompt as one text input at the caret. That input reads nothing back,
-// so prepareDraft compares the composer with the prompt line by line on both
-// paths. A dedicated Chromium profile's fill inserts it once.
+// and Aside refuses the draft. Quill needs its own paragraph model, so
+// insert its text at the caret in one operation. Plain multiline form input
+// is handled by prepareInput before either driver's default fill.
 async function enterPrompt(editor, chat, deadline) {
+  // A restored form can still contain an unconfirmed earlier request. Preserve it.
+  if (!usingSnapshots) {
+    const input = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, {
+      action: "prepareInput", href: chat.url(), email: request.email, deadline, legacy: !bindEditor,
+      prompt: request.prompt.includes("\n") ? request.prompt : undefined,
+    }), deadline), deadline, chat);
+    if (input === "inserted") return;
+    if (input === "existing_draft" || input === "composer_changed") throw conversationMismatch(input);
+    if (input === "account_mismatch") throw new Error(input);
+  }
   if (request.dedicatedProfile) return beforeDeadline(timeout => editor.fill(request.prompt, { timeout }), deadline, chat);
   await beforeDeadline(timeout => editor.fill("", { timeout }), deadline, chat);
   await withinDeadline(() => chat.keyboard.insertText(request.prompt), deadline);
@@ -1947,7 +2063,7 @@ async function prepareDraft(editor) {
     // found here is reported with the step that entered the text. Like every
     // page read, Aside's script refusal and timeouts keep their own reasons.
     if (!request.dedicatedProfile) {
-      const entered = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "entered", prompt: request.prompt })));
+      const entered = await beforeDeadline(() => evaluateBeforeDeadline(() => editor.evaluate(inspectTurn, { action: "entered", prompt: request.prompt, legacy: !bindEditor })));
       if (entered !== true) throw new Error("The composer does not hold the entered prompt");
     }
   }
@@ -2063,7 +2179,7 @@ globalThis.gemination = {
         await inspectChat("history");
       } else {
         step = "check_new_chat";
-        if (await tab.locator("model-response").count()) throw new Error("expected_new_chat");
+        if (await tab.locator(responseSelector).count()) throw new Error("expected_new_chat");
       }
       return await prepareDraft(editor);
     } catch (error) {

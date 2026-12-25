@@ -3,7 +3,15 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export type LocalMcpClientId = "gemini-cli" | "claude-desktop" | "cursor" | "omp" | "antigravity";
+export type LocalMcpClientId =
+  | "gemini-cli"
+  | "claude-desktop"
+  | "claude-code"
+  | "codex"
+  | "opencode"
+  | "cursor"
+  | "omp"
+  | "antigravity";
 
 export interface StdioServerEntry {
   command: string;
@@ -32,13 +40,22 @@ export interface ClientPathOptions {
 const VALID_CLIENT_IDS: readonly LocalMcpClientId[] = [
   "gemini-cli",
   "claude-desktop",
+  "claude-code",
+  "codex",
+  "opencode",
   "cursor",
   "omp",
   "antigravity",
 ];
 
-/** `agy` is what the Antigravity CLI and its users call the app; both spellings register the same file. */
-const CLIENT_ALIASES: Readonly<Record<string, LocalMcpClientId>> = { agy: "antigravity" };
+/** Aliases map common CLI names (`agy`, `claude`) to their canonical client ID. */
+const CLIENT_ALIASES: Readonly<Record<string, LocalMcpClientId>> = {
+  agy: "antigravity",
+  claude: "claude-code",
+};
+
+const CODEX_MCP_BEGIN = "# >>> gemination-mcp begin >>>";
+const CODEX_MCP_END = "# <<< gemination-mcp end <<<";
 
 export function isLocalMcpClientId(value: unknown): value is LocalMcpClientId {
   return typeof value === "string" && (VALID_CLIENT_IDS as readonly string[]).includes(value);
@@ -94,6 +111,16 @@ export function getClientConfigPath(
         return join(appData, "Claude", "claude_desktop_config.json");
       }
       return join(env.XDG_CONFIG_HOME?.trim() || join(home, ".config"), "Claude", "claude_desktop_config.json");
+    case "claude-code":
+      return join(env.CLAUDE_CONFIG_DIR?.trim() || home, ".claude.json");
+    case "codex":
+      return join(env.CODEX_HOME?.trim() || join(home, ".codex"), "config.toml");
+    case "opencode":
+      if (platform === "win32") {
+        const appData = env.APPDATA?.trim() || join(home, "AppData", "Roaming");
+        return join(appData, "opencode", "opencode.json");
+      }
+      return join(env.XDG_CONFIG_HOME?.trim() || join(home, ".config"), "opencode", "opencode.json");
     case "cursor":
       return join(home, ".cursor", "mcp.json");
     case "omp": {
@@ -118,6 +145,12 @@ function getClientLabel(clientId: LocalMcpClientId): string {
       return "Gemini CLI (@google/gemini-cli)";
     case "claude-desktop":
       return "Claude Desktop";
+    case "claude-code":
+      return "Claude Code";
+    case "codex":
+      return "Codex CLI";
+    case "opencode":
+      return "OpenCode";
     case "cursor":
       return "Cursor";
     case "omp":
@@ -131,22 +164,133 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// OMP distinguishes transports explicitly; the other clients infer stdio from a command entry.
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function splitManagedTomlBlock(
+  raw: string,
+  beginMarker: string,
+  endMarker: string,
+): { before: string; block: string | null; after: string; malformed: boolean } {
+  const beginIdx = raw.indexOf(beginMarker);
+  const endIdx = raw.indexOf(endMarker);
+  if (beginIdx === -1 && endIdx === -1) {
+    return { before: raw, block: null, after: "", malformed: false };
+  }
+  if (beginIdx === -1 || endIdx === -1 || endIdx < beginIdx) {
+    return { before: raw, block: null, after: "", malformed: true };
+  }
+  const blockEnd = endIdx + endMarker.length;
+  return {
+    before: raw.slice(0, beginIdx),
+    block: raw.slice(beginIdx, blockEnd),
+    after: raw.slice(blockEnd),
+    malformed: false,
+  };
+}
+
+export function upsertManagedTomlBlock(
+  raw: string,
+  beginMarker: string,
+  endMarker: string,
+  sectionHeaderPattern: RegExp,
+  blockBodyLines: readonly string[],
+  unmanagedSectionName: string,
+  filePath: string,
+): string {
+  const split = splitManagedTomlBlock(raw, beginMarker, endMarker);
+  if (split.malformed) {
+    throw new Error(`기존 TOML 관리 블록 마커가 손상되어 수정하지 않았습니다 (${filePath}).`);
+  }
+  const outside = `${split.before}\n${split.after}`;
+  if (sectionHeaderPattern.test(outside)) {
+    throw new Error(
+      `관리 블록 밖의 기존 ${unmanagedSectionName} 설정을 보호하기 위해 수정하지 않았습니다 (${filePath}).`,
+    );
+  }
+  const managed = `${[beginMarker, ...blockBodyLines, endMarker].join("\n")}\n`;
+  if (split.block !== null) {
+    const trimmedBefore = split.before.replace(/\s+$/u, "");
+    const trimmedAfter = split.after.replace(/^\s+/u, "");
+    return [trimmedBefore, managed.trimEnd(), trimmedAfter].filter(Boolean).join("\n\n") + "\n";
+  }
+  const trimmedRaw = raw.replace(/\s+$/u, "");
+  return trimmedRaw ? `${trimmedRaw}\n\n${managed}` : managed;
+}
+
+export function removeManagedTomlBlock(
+  raw: string,
+  beginMarker: string,
+  endMarker: string,
+  sectionHeaderPattern: RegExp,
+  unmanagedSectionName: string,
+  filePath: string,
+): { next: string; removed: boolean } {
+  const split = splitManagedTomlBlock(raw, beginMarker, endMarker);
+  if (split.malformed) {
+    throw new Error(`기존 TOML 관리 블록 마커가 손상되어 해제하지 않았습니다 (${filePath}).`);
+  }
+  if (split.block === null) {
+    if (sectionHeaderPattern.test(raw)) {
+      throw new Error(
+        `관리 블록 밖의 기존 ${unmanagedSectionName} 설정은 자동으로 제거하지 않습니다 (${filePath}).`,
+      );
+    }
+    return { next: raw, removed: false };
+  }
+  const outside = `${split.before}\n${split.after}`;
+  if (sectionHeaderPattern.test(outside)) {
+    throw new Error(
+      `관리 블록 밖의 기존 ${unmanagedSectionName} 설정은 자동으로 제거하지 않습니다 (${filePath}).`,
+    );
+  }
+  const trimmedBefore = split.before.replace(/\s+$/u, "");
+  const trimmedAfter = split.after.replace(/^\s+/u, "");
+  const joined = [trimmedBefore, trimmedAfter].filter(Boolean).join("\n\n");
+  return { next: joined ? `${joined}\n` : "", removed: true };
+}
+
+function buildCodexMcpBlockLines(entry: StdioServerEntry): string[] {
+  return [
+    "[mcp_servers.gemination]",
+    `command = ${JSON.stringify(entry.command)}`,
+    `args = ${JSON.stringify(entry.args)}`,
+  ];
+}
+
+const CODEX_MCP_HEADER_RE = /^\s*\[mcp_servers\.gemination(?:\.|\s*\]|$)/mu;
+
 function buildClientServerEntry(
   clientId: LocalMcpClientId,
   entry: StdioServerEntry,
 ): Record<string, unknown> {
-  if (clientId === "omp") {
+  if (clientId === "omp" || clientId === "claude-code") {
     return { type: "stdio", command: entry.command, args: entry.args };
+  }
+  if (clientId === "opencode") {
+    return { type: "local", command: [entry.command, ...entry.args], enabled: true };
   }
   return { command: entry.command, args: entry.args };
 }
 
-function entriesEqual(a: unknown, b: StdioServerEntry): boolean {
-  if (!isPlainRecord(a)) return false;
-  if (a.command !== b.command) return false;
-  if (!Array.isArray(a.args) || a.args.length !== b.args.length) return false;
-  return a.args.every((item, idx) => item === b.args[idx]);
+function entriesEqual(clientId: LocalMcpClientId, existing: unknown, target: StdioServerEntry): boolean {
+  if (!isPlainRecord(existing)) return false;
+  if (clientId === "opencode") {
+    if (existing.type !== "local" || existing.enabled === false) return false;
+    const cmd = existing.command;
+    if (!Array.isArray(cmd) || cmd.length !== target.args.length + 1) {
+      return false;
+    }
+    return cmd[0] === target.command && target.args.every((item, idx) => cmd[idx + 1] === item);
+  }
+  if (existing.command !== target.command) return false;
+  if (!Array.isArray(existing.args) || existing.args.length !== target.args.length) return false;
+  return existing.args.every((item, idx) => item === target.args[idx]);
+}
+
+function jsonServersContainerKey(clientId: LocalMcpClientId): "mcp" | "mcpServers" {
+  return clientId === "opencode" ? "mcp" : "mcpServers";
 }
 
 function readExistingConfigNonThrowing(configPath: string): Record<string, unknown> | null {
@@ -160,12 +304,37 @@ function readExistingConfigNonThrowing(configPath: string): Record<string, unkno
   }
 }
 
-function writeJsonAtomic(targetPath: string, payload: unknown): void {
+export function writeTextAtomic(targetPath: string, content: string): void {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = join(dir, `.gemination-tmp-${process.pid}-${randomBytes(6).toString("hex")}.json`);
-  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  const tmpPath = join(dir, `.gemination-tmp-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
+  writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
   renameSync(tmpPath, targetPath);
+}
+
+export function writeJsonAtomic(targetPath: string, payload: unknown): void {
+  writeTextAtomic(targetPath, `${JSON.stringify(payload, null, 2)}\n`);
+}
+
+function detectCodexClientStatus(configPath: string, entry: StdioServerEntry): { registered: boolean; upToDate: boolean } {
+  if (!existsSync(configPath)) {
+    return { registered: false, upToDate: false };
+  }
+  let raw = "";
+  try {
+    raw = readFileSync(configPath, "utf8");
+  } catch {
+    return { registered: false, upToDate: false };
+  }
+  const split = splitManagedTomlBlock(raw, CODEX_MCP_BEGIN, CODEX_MCP_END);
+  if (split.block !== null) {
+    const expected = `${[CODEX_MCP_BEGIN, ...buildCodexMcpBlockLines(entry), CODEX_MCP_END].join("\n")}`;
+    return { registered: true, upToDate: split.block.trim() === expected.trim() };
+  }
+  return {
+    registered: CODEX_MCP_HEADER_RE.test(raw),
+    upToDate: false,
+  };
 }
 
 export function detectLocalClients(
@@ -194,11 +363,20 @@ export function detectLocalClients(
       overridePath: options?.overrides?.[id],
     });
     const configExists = existsSync(configPath);
-    const parsed = readExistingConfigNonThrowing(configPath);
-    const servers = parsed && isPlainRecord(parsed.mcpServers) ? parsed.mcpServers : null;
-    const gemEntry = servers ? servers.gemination : undefined;
-    const registered = Boolean(gemEntry && isPlainRecord(gemEntry));
-    const upToDate = registered && entriesEqual(gemEntry, stdioEntry);
+    let registered = false;
+    let upToDate = false;
+    if (id === "codex") {
+      const codexState = detectCodexClientStatus(configPath, stdioEntry);
+      registered = codexState.registered;
+      upToDate = codexState.upToDate;
+    } else {
+      const parsed = readExistingConfigNonThrowing(configPath);
+      const containerKey = jsonServersContainerKey(id);
+      const servers = parsed && isPlainRecord(parsed[containerKey]) ? parsed[containerKey] : null;
+      const gemEntry = servers ? servers.gemination : undefined;
+      registered = Boolean(gemEntry && isPlainRecord(gemEntry));
+      upToDate = registered && entriesEqual(id, gemEntry, stdioEntry);
+    }
 
     return {
       id,
@@ -230,6 +408,26 @@ export function registerLocalClient(
   const configPath = getClientConfigPath(clientId, options);
   const entry = buildStdioServerEntry(projectRoot, configDir, { bunPath: options?.bunPath });
 
+  if (clientId === "codex") {
+    const rawExisting = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+    const next = upsertManagedTomlBlock(
+      rawExisting,
+      CODEX_MCP_BEGIN,
+      CODEX_MCP_END,
+      CODEX_MCP_HEADER_RE,
+      buildCodexMcpBlockLines(entry),
+      "[mcp_servers.gemination]",
+      configPath,
+    );
+    let backupPath: string | undefined;
+    if (rawExisting.trim().length > 0) {
+      backupPath = `${configPath}.gemination.bak`;
+      writeFileSync(backupPath, rawExisting, { encoding: "utf8", mode: 0o600 });
+    }
+    writeTextAtomic(configPath, next);
+    return { configPath, ...(backupPath ? { backupPath } : {}), entry };
+  }
+
   let rootObj: Record<string, unknown> = {};
   let rawExisting: string | null = null;
 
@@ -254,9 +452,10 @@ export function registerLocalClient(
     }
   }
 
-  const existingServers = rootObj.mcpServers;
+  const containerKey = jsonServersContainerKey(clientId);
+  const existingServers = rootObj[containerKey];
   if (existingServers !== undefined && !isPlainRecord(existingServers)) {
-    throw new Error(`기존 설정 파일의 mcpServers 필드가 객체가 아닙니다 (${configPath}).`);
+    throw new Error(`기존 설정 파일의 ${containerKey} 필드가 객체가 아닙니다 (${configPath}).`);
   }
 
   let backupPath: string | undefined;
@@ -265,7 +464,7 @@ export function registerLocalClient(
     writeFileSync(backupPath, rawExisting, { encoding: "utf8", mode: 0o600 });
   }
 
-  rootObj.mcpServers = {
+  rootObj[containerKey] = {
     ...(isPlainRecord(existingServers) ? existingServers : {}),
     gemination: buildClientServerEntry(clientId, entry),
   };
@@ -283,6 +482,23 @@ export function unregisterLocalClient(
     return { configPath, removed: false };
   }
   const raw = readFileSync(configPath, "utf8");
+
+  if (clientId === "codex") {
+    const { next, removed } = removeManagedTomlBlock(
+      raw,
+      CODEX_MCP_BEGIN,
+      CODEX_MCP_END,
+      CODEX_MCP_HEADER_RE,
+      "[mcp_servers.gemination]",
+      configPath,
+    );
+    if (!removed) {
+      return { configPath, removed: false };
+    }
+    writeTextAtomic(configPath, next);
+    return { configPath, removed: true };
+  }
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -290,16 +506,18 @@ export function unregisterLocalClient(
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`설정 파일 JSON 형식이 올바르지 않아 해제하지 않았습니다 (${configPath}): ${msg}`);
   }
-  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.mcpServers)) {
+  const containerKey = jsonServersContainerKey(clientId);
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed[containerKey])) {
     return { configPath, removed: false };
   }
-  if (!Object.prototype.hasOwnProperty.call(parsed.mcpServers, "gemination")) {
+  const container = parsed[containerKey];
+  if (!Object.prototype.hasOwnProperty.call(container, "gemination")) {
     return { configPath, removed: false };
   }
 
-  const nextServers = { ...parsed.mcpServers };
+  const nextServers = { ...container };
   delete nextServers.gemination;
-  const nextRoot = { ...parsed, mcpServers: nextServers };
+  const nextRoot = { ...parsed, [containerKey]: nextServers };
   writeJsonAtomic(configPath, nextRoot);
   return { configPath, removed: true };
 }

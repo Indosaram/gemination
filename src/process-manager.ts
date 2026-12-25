@@ -32,7 +32,7 @@ export interface WaitProcessResult {
   matchedPattern?: string;
 }
 
-type ProcessEvent = "output" | "exit";
+type ProcessEvent = "stdout" | "stderr" | "exit";
 type ProcessEventListener = (event: ProcessEvent) => void;
 
 interface StreamBuffer {
@@ -120,6 +120,95 @@ function readStreamSlice(
     text: new TextDecoder("utf-8", { fatal: false }).decode(slice),
     nextOffset: buf.baseOffset + relativeEnd,
   };
+}
+
+function compileSafeWaitPattern(untilPattern: string): RegExp {
+  if (untilPattern.length === 0) {
+    throw new Error("Invalid untilPattern: pattern must not be empty");
+  }
+  if (untilPattern.length > MAX_WAIT_PATTERN_LENGTH) {
+    throw new Error(
+      `Invalid untilPattern: length ${untilPattern.length} exceeds maximum of ${MAX_WAIT_PATTERN_LENGTH} characters`,
+    );
+  }
+  const groupStack: Array<{ quantified: boolean }> = [];
+  let inClass = false;
+  let classStart = false;
+  let lastClosedGroup: { quantified: boolean } | null = null;
+  let i = 0;
+
+  while (i < untilPattern.length) {
+    const ch = untilPattern[i] ?? "";
+    if (ch === "\\") {
+      const next = untilPattern[i + 1] ?? "";
+      if (!inClass && next >= "1" && next <= "9") {
+        throw new Error(`Invalid untilPattern regex "${untilPattern}": backreferences are not allowed`);
+      }
+      lastClosedGroup = null;
+      i += 2;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]" && !classStart) {
+        inClass = false;
+      }
+      classStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      classStart = true;
+      lastClosedGroup = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ quantified: false });
+      lastClosedGroup = null;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      lastClosedGroup = groupStack.pop() ?? null;
+      if (lastClosedGroup?.quantified && groupStack.length > 0) {
+        const outer = groupStack[groupStack.length - 1];
+        if (outer) outer.quantified = true;
+      }
+      i += 1;
+      continue;
+    }
+    const isBraceQuantifier = ch === "{" && /^\{\d+,(?:\d+)?\}/.test(untilPattern.slice(i));
+    if (ch === "+" || ch === "*" || isBraceQuantifier) {
+      if (lastClosedGroup?.quantified) {
+        throw new Error(
+          `Invalid untilPattern regex "${untilPattern}": nested repetition quantifiers are not allowed`,
+        );
+      }
+      for (const frame of groupStack) {
+        frame.quantified = true;
+      }
+      lastClosedGroup = null;
+      if (isBraceQuantifier) {
+        const end = untilPattern.indexOf("}", i);
+        i = end >= i ? end + 1 : i + 1;
+      } else {
+        i += 1;
+      }
+      if (untilPattern[i] === "?") i += 1;
+      continue;
+    }
+    lastClosedGroup = null;
+    i += 1;
+  }
+
+  try {
+    return new RegExp(untilPattern);
+  } catch (err) {
+    throw new Error(
+      `Invalid untilPattern regex "${untilPattern}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 function clampWaitTimeout(timeoutMs?: number): number {
@@ -249,9 +338,8 @@ export class ProcessManager {
     };
     this.entries.set(id, entry);
 
-    const onChunk = () => this.notifyListeners(entry, "output");
-    entry.stdoutDrained = drainReadable(proc.stdout, entry.stdout, onChunk);
-    entry.stderrDrained = drainReadable(proc.stderr, entry.stderr, onChunk);
+    entry.stdoutDrained = drainReadable(proc.stdout, entry.stdout, () => this.notifyListeners(entry, "stdout"));
+    entry.stderrDrained = drainReadable(proc.stderr, entry.stderr, () => this.notifyListeners(entry, "stderr"));
     entry.exitSettled = proc.exited.then(async (code) => {
       if (entry.status === "running") {
         entry.status = "exited";
@@ -277,25 +365,8 @@ export class ProcessManager {
     const stderrOffset = options.stderrOffset ?? 0;
     const maxBytes = options.maxBytes ?? DEFAULT_POLL_BYTES;
 
-    let pattern: RegExp | undefined;
     const untilPattern = options.untilPattern;
-    if (untilPattern !== undefined) {
-      if (untilPattern.length === 0) {
-        throw new Error("Invalid untilPattern: pattern must not be empty");
-      }
-      if (untilPattern.length > MAX_WAIT_PATTERN_LENGTH) {
-        throw new Error(
-          `Invalid untilPattern: length ${untilPattern.length} exceeds maximum of ${MAX_WAIT_PATTERN_LENGTH} characters`,
-        );
-      }
-      try {
-        pattern = new RegExp(untilPattern);
-      } catch (err) {
-        throw new Error(
-          `Invalid untilPattern regex "${untilPattern}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    const pattern = untilPattern !== undefined ? compileSafeWaitPattern(untilPattern) : undefined;
 
     const buildResult = (waitReason: WaitProcessReason): WaitProcessResult => {
       const stdoutSlice = readStreamSlice(entry.stdout, stdoutOffset, maxBytes);
@@ -314,19 +385,26 @@ export class ProcessManager {
       return result;
     };
 
-    const matchesPattern = (): boolean => {
+    let checkedStdoutTotal = -1;
+    let checkedStderrTotal = -1;
+    const matchesStream = (stream: "stdout" | "stderr"): boolean => {
       if (!pattern) return false;
-      const stdoutFull = readStreamSlice(entry.stdout, stdoutOffset, MAX_STREAM_BUFFER_BYTES);
-      if (pattern.test(stdoutFull.text)) return true;
-      const stderrFull = readStreamSlice(entry.stderr, stderrOffset, MAX_STREAM_BUFFER_BYTES);
-      return pattern.test(stderrFull.text);
+      if (stream === "stdout") {
+        if (entry.stdout.totalBytes === checkedStdoutTotal) return false;
+        checkedStdoutTotal = entry.stdout.totalBytes;
+        return pattern.test(readStreamSlice(entry.stdout, stdoutOffset, MAX_STREAM_BUFFER_BYTES).text);
+      }
+      if (entry.stderr.totalBytes === checkedStderrTotal) return false;
+      checkedStderrTotal = entry.stderr.totalBytes;
+      return pattern.test(readStreamSlice(entry.stderr, stderrOffset, MAX_STREAM_BUFFER_BYTES).text);
     };
+    const matchesAnyStream = (): boolean => matchesStream("stdout") || matchesStream("stderr");
 
     if (entry.exitCode !== null && !entry.exitedAndDrained) {
       await entry.exitSettled;
     }
 
-    if (matchesPattern()) {
+    if (matchesAnyStream()) {
       return buildResult("pattern_matched");
     }
 
@@ -347,12 +425,12 @@ export class ProcessManager {
         };
 
         listener = (event: ProcessEvent) => {
-          if (event === "output") {
-            if (matchesPattern()) {
+          if (event === "stdout" || event === "stderr") {
+            if (matchesStream(event)) {
               finish("pattern_matched");
             }
           } else if (event === "exit") {
-            if (matchesPattern()) {
+            if (matchesAnyStream()) {
               finish("pattern_matched");
             } else {
               finish("exited");

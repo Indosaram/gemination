@@ -74,6 +74,9 @@
         <circle cx="12" cy="12" r="8.5" />
         <path d="M3.5 12h17M12 3.5c2.2 2.4 3.4 5.4 3.4 8.5S14.2 18.1 12 20.5c-2.2-2.4-3.4-5.4-3.4-8.5S9.8 5.9 12 3.5Z" />
       </g>
+      <g id="i-star">
+        <path d="M12 3.5l2.6 5.3 5.9.85-4.25 4.14 1 5.86L12 16.9l-5.25 2.75 1-5.86L3.5 9.65l5.9-.85Z" />
+      </g>
     </defs>
   </svg>
 
@@ -162,6 +165,10 @@
             <option value="zh-CN" lang="zh-Hans">简体中文</option>
           </select>
         </label>
+        <a class="btn btn-compact topbar-star" id="topbarStarLink" href="https://github.com/remorser58/gemination" target="_blank" rel="noopener noreferrer" title="GitHub에서 Gemination에 Star 남기기" data-i18n-title="topbar.starTitle" aria-label="GitHub에서 Gemination에 Star 남기기" data-i18n-aria-label="topbar.starTitle">
+          <svg class="ico ico-star" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star" /></svg>
+          <span data-i18n="topbar.star">Star</span>
+        </a>
         <button class="btn-icon" id="themeToggle" type="button" aria-label="테마 전환" data-i18n-aria-label="topbar.toggleTheme" title="라이트/다크 테마 전환" data-i18n-title="topbar.toggleThemeTitle">
           <svg class="ico" id="themeIcon" viewBox="0 0 24 24"><use href="#i-sun" /></svg>
         </button>
@@ -731,6 +738,24 @@
       </section>
     </main>
   </div>
+
+  <aside class="star-popup" id="starPromptPopup" role="region" aria-labelledby="starPopupTitle" hidden>
+    <div class="star-popup-head">
+      <span class="star-popup-badge" aria-hidden="true"><svg class="ico ico-star" viewBox="0 0 24 24"><use href="#i-star" /></svg></span>
+      <strong id="starPopupTitle" data-i18n="starPopup.title">Gemination이 도움이 되셨나요?</strong>
+      <button class="btn-icon star-popup-close" id="starPopupClose" type="button" aria-label="닫기" data-i18n-aria-label="starPopup.later">
+        <svg class="ico" viewBox="0 0 24 24"><use href="#i-x" /></svg>
+      </button>
+    </div>
+    <p class="star-popup-body" data-i18n="starPopup.body">GitHub Star 하나가 크로스 플랫폼 로컬 MCP 개발을 이어가는 데 큰 힘이 됩니다.</p>
+    <div class="star-popup-actions">
+      <a class="btn btn-primary btn-compact" id="starPopupCta" href="https://github.com/remorser58/gemination" target="_blank" rel="noopener noreferrer">
+        <svg class="ico ico-star" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star" /></svg>
+        <span data-i18n="starPopup.cta">GitHub에서 Star 찍기</span>
+      </a>
+      <button class="btn btn-compact" id="starPopupDismiss" type="button" data-i18n="starPopup.later">닫기</button>
+    </div>
+  </aside>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   <script src="/_local/assets/i18n.js"></script>
