@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsPromises,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -2167,6 +2168,203 @@ console.log("written");`;
           }
         }
       }
+      await close();
+    }
+  });
+
+  test.if(process.platform === "darwin")(
+    "read_file recovers from darwin iCloud EDEADLK via brctl download on retry 2",
+    async () => {
+      const filePath = join(workspaceDir, "icloud-evicted.txt");
+      writeFileSync(filePath, "hello from materialized iCloud file\n");
+      const realTarget = realpathSync(filePath);
+
+      const origReadFile = fsPromises.readFile.bind(fsPromises);
+      const origSpawn = Bun.spawn;
+      const origWhich = Bun.which;
+      let readCalls = 0;
+      const brctlInvocations: string[][] = [];
+
+      const readSpy = spyOn(fsPromises, "readFile").mockImplementation((async (
+        pathArg: Parameters<typeof fsPromises.readFile>[0],
+        ...rest: unknown[]
+      ) => {
+        if (pathArg === realTarget) {
+          readCalls += 1;
+          if (readCalls <= 2) {
+            throw Object.assign(new Error("Resource deadlock avoided"), { code: "EDEADLK" });
+          }
+          return Buffer.from("hello from materialized iCloud file\n", "utf8");
+        }
+        return (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
+      }) as typeof fsPromises.readFile);
+
+      const whichSpy = spyOn(Bun, "which").mockImplementation((cmd, opts) =>
+        cmd === "brctl" ? "/usr/bin/brctl" : origWhich(cmd, opts),
+      );
+
+      const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((
+        cmd: string[],
+        opts?: Parameters<typeof Bun.spawn>[1],
+      ) => {
+        if (Array.isArray(cmd) && cmd[0] === "/usr/bin/brctl") {
+          brctlInvocations.push(cmd);
+          return {
+            pid: 0,
+            exited: Promise.resolve(0),
+            kill: () => {},
+          } as unknown as ReturnType<typeof Bun.spawn>;
+        }
+        return origSpawn(cmd, opts);
+      }) as typeof Bun.spawn);
+
+      const { client, close } = await connectTestClient();
+      try {
+        const res = await client.callTool({
+          name: "read_file",
+          arguments: { path: "icloud-evicted.txt" },
+        });
+        expect(res.isError).not.toBe(true);
+        const body = parseToolJson(res);
+        expect(body.content).toBe("hello from materialized iCloud file\n");
+        expect(readCalls).toBe(3);
+        expect(brctlInvocations).toEqual([["/usr/bin/brctl", "download", realTarget]]);
+      } finally {
+        readSpy.mockRestore();
+        whichSpy.mockRestore();
+        spawnSpy.mockRestore();
+        await close();
+      }
+    },
+    10_000,
+  );
+
+  test.if(process.platform === "darwin")(
+    "read_file exhausts bounded async EDEADLK retry within 8s and logs shielded error to audit.jsonl",
+    async () => {
+      const fakeToken = ["ghp", "123456789012345678901234567890123456"].join("_");
+      const fileName = `evicted-${fakeToken}.txt`;
+      const filePath = join(workspaceDir, fileName);
+      writeFileSync(filePath, "placeholder\n");
+      const realTarget = realpathSync(filePath);
+
+      const origReadFile = fsPromises.readFile.bind(fsPromises);
+      const origSpawn = Bun.spawn;
+      const origWhich = Bun.which;
+      let readCalls = 0;
+
+      const readSpy = spyOn(fsPromises, "readFile").mockImplementation((async (
+        pathArg: Parameters<typeof fsPromises.readFile>[0],
+        ...rest: unknown[]
+      ) => {
+        if (pathArg === realTarget) {
+          readCalls += 1;
+          throw Object.assign(new Error("Resource deadlock avoided"), { code: "EDEADLK" });
+        }
+        return (origReadFile as (...args: unknown[]) => Promise<unknown>)(pathArg, ...rest);
+      }) as typeof fsPromises.readFile);
+
+      const whichSpy = spyOn(Bun, "which").mockImplementation((cmd, opts) =>
+        cmd === "brctl" ? "/usr/bin/brctl" : origWhich(cmd, opts),
+      );
+
+      const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((
+        cmd: string[],
+        opts?: Parameters<typeof Bun.spawn>[1],
+      ) => {
+        if (Array.isArray(cmd) && cmd[0] === "/usr/bin/brctl") {
+          return {
+            pid: 0,
+            exited: Promise.resolve(0),
+            kill: () => {},
+          } as unknown as ReturnType<typeof Bun.spawn>;
+        }
+        return origSpawn(cmd, opts);
+      }) as typeof Bun.spawn);
+
+      let ticks = 0;
+      const ticker = setInterval(() => {
+        ticks += 1;
+      }, 50);
+
+      const { client, close } = await connectTestClient();
+      try {
+        const startedAt = Date.now();
+        const res = await client.callTool({
+          name: "read_file",
+          arguments: { path: fileName },
+        });
+        const elapsedMs = Date.now() - startedAt;
+
+        expect(res.isError).toBe(true);
+        expect(elapsedMs).toBeLessThanOrEqual(8_000);
+        expect(readCalls).toBe(4);
+        expect(ticks).toBeGreaterThan(0);
+
+        const body = parseToolJson(res);
+        const errText = String(body.error ?? "");
+        expect(errText).toContain("EDEADLK");
+        expect(errText).toContain("brctl download");
+        expect(errText).not.toContain(fakeToken);
+        expect(errText).toContain("[GitHub token hidden]");
+
+        const recent = new AuditLogger(configDir).readRecent(10);
+        const entry = recent.find((e) => e.tool === "read_file");
+        expect(entry).toBeDefined();
+        expect(entry?.ok).toBe(false);
+        expect(entry?.error).toContain("EDEADLK");
+        expect(entry?.error).toContain("[GitHub token hidden]");
+        expect(entry?.error).not.toContain(fakeToken);
+      } finally {
+        clearInterval(ticker);
+        readSpy.mockRestore();
+        whichSpy.mockRestore();
+        spawnSpy.mockRestore();
+        await close();
+      }
+    },
+    10_000,
+  );
+
+  test("runTool logs non-empty secret-shielded error messages in audit.jsonl on edit_file isError failures", async () => {
+    const fakeToken = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
+    const fileName = `notes-${fakeToken}.txt`;
+    writeFileSync(join(workspaceDir, fileName), "dup line\ndup line\n");
+
+    const { client, close } = await connectTestClient();
+    try {
+      const notFoundRes = await client.callTool({
+        name: "edit_file",
+        arguments: { path: fileName, target: "missing-snippet", replacement: "updated" },
+      });
+      expect(notFoundRes.isError).toBe(true);
+
+      const multiMatchRes = await client.callTool({
+        name: "edit_file",
+        arguments: { path: fileName, target: "dup line", replacement: "updated", replaceAll: false },
+      });
+      expect(multiMatchRes.isError).toBe(true);
+
+      const recent = new AuditLogger(configDir).readRecent(10);
+      const editEntries = recent.filter((e) => e.tool === "edit_file");
+      expect(editEntries.length).toBeGreaterThanOrEqual(2);
+
+      // readRecent returns newest-first: [0] = multi-match, [1] = target-not-found
+      const multiEntry = editEntries[0]!;
+      const notFoundEntry = editEntries[1]!;
+
+      expect(multiEntry.ok).toBe(false);
+      expect(multiEntry.error).toBeTruthy();
+      expect(multiEntry.error).toContain("matched 2 times");
+      expect(multiEntry.error).toContain("[GitHub token hidden]");
+      expect(multiEntry.error).not.toContain(fakeToken);
+
+      expect(notFoundEntry.ok).toBe(false);
+      expect(notFoundEntry.error).toBeTruthy();
+      expect(notFoundEntry.error).toContain("Target snippet not found");
+      expect(notFoundEntry.error).toContain("[GitHub token hidden]");
+      expect(notFoundEntry.error).not.toContain(fakeToken);
+    } finally {
       await close();
     }
   });

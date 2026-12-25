@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  promises as fsPromises,
   readdirSync,
   readFileSync,
   statSync,
@@ -28,6 +29,7 @@ import { registerLifecycleTools } from "./tools-lifecycle.ts";
 import { registerChatImagesTool } from "./tools-chat-images.ts";
 import { createCodeModeToolCollector, registerCodeModeTools } from "./code-mode.ts";
 import {
+  allowDatalessMaterialization,
   killProcessGracefully,
   resolveShellCommand,
 } from "./platform.ts";
@@ -114,6 +116,116 @@ function errorResult(message: string): CallToolResult {
   return {
     isError: true,
     content: [{ type: "text", text: JSON.stringify({ error: message }) }],
+  };
+}
+
+function extractToolErrorMessage(result: CallToolResult): string | undefined {
+  if (!result.isError) return undefined;
+  const first = result.content[0];
+  const rawText =
+    first && first.type === "text"
+      ? first.text
+      : result.content.find((item): item is { type: "text"; text: string } => item.type === "text")?.text;
+  if (!rawText) return undefined;
+  const trimmed = rawText.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown };
+      if (typeof parsed?.error === "string" && parsed.error.trim().length > 0) {
+        return parsed.error;
+      }
+    } catch {
+      // Fall back to raw text below.
+    }
+  }
+  return trimmed;
+}
+
+const ICLOUD_MATERIALIZE_MAX_RETRIES = 3;
+const ICLOUD_MATERIALIZE_TIMEOUT_MS = 8_000;
+const ICLOUD_MATERIALIZE_BACKOFF_MS = [250, 750, 1500] as const;
+
+function isEdeadlkError(err: unknown): boolean {
+  return (
+    typeof err === "object"
+    && err !== null
+    && "code" in err
+    && (err as NodeJS.ErrnoException).code === "EDEADLK"
+  );
+}
+
+async function triggerBrctlDownload(target: string, maxWaitMs: number): Promise<void> {
+  const brctlBin = Bun.which("brctl") ?? (existsSync("/usr/bin/brctl") ? "/usr/bin/brctl" : null);
+  if (!brctlBin || maxWaitMs <= 0) return;
+  try {
+    const proc = Bun.spawn([brctlBin, "download", target], {
+      stdout: "ignore",
+      stderr: "ignore",
+      stdin: "ignore",
+    });
+    const waitMs = Math.min(maxWaitMs, 1000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const raced = await Promise.race([
+        proc.exited.then(() => "exited" as const).catch(() => "exited" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), waitMs);
+        }),
+      ]);
+      if (raced === "timeout") {
+        killProcessGracefully(proc, true);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {
+    // Best-effort materialization request; bounded retry loop handles failure.
+  }
+}
+
+async function readFileWithIcloudFallback(
+  target: string,
+  targetPlatform: string = process.platform,
+): Promise<{ ok: true; data: Buffer } | { ok: false; error: string }> {
+  try {
+    const data = await fsPromises.readFile(target);
+    return { ok: true, data };
+  } catch (err) {
+    if (targetPlatform !== "darwin" || !isEdeadlkError(err)) {
+      throw err;
+    }
+  }
+
+  // Defense-in-depth on darwin alongside platform.ts allowDatalessMaterialization():
+  // re-assert VFS dataless policy, ask bird to download via brctl, and retry asynchronously.
+  allowDatalessMaterialization(targetPlatform);
+  const deadline = Date.now() + ICLOUD_MATERIALIZE_TIMEOUT_MS;
+  await triggerBrctlDownload(target, deadline - Date.now());
+
+  for (let attempt = 1; attempt <= ICLOUD_MATERIALIZE_MAX_RETRIES; attempt += 1) {
+    const remainingBeforeSleep = deadline - Date.now();
+    if (remainingBeforeSleep <= 0) break;
+    const delayMs = ICLOUD_MATERIALIZE_BACKOFF_MS[attempt - 1] ?? 1500;
+    await Bun.sleep(Math.min(delayMs, remainingBeforeSleep));
+
+    if (Date.now() > deadline) break;
+    try {
+      const data = await fsPromises.readFile(target);
+      return { ok: true, data };
+    } catch (err) {
+      if (!isEdeadlkError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    error:
+      `iCloud file is evicted (EDEADLK) and could not be materialized within ${ICLOUD_MATERIALIZE_TIMEOUT_MS / 1000}s `
+      + `(${ICLOUD_MATERIALIZE_MAX_RETRIES} retries): ${target}. `
+      + `Run \`brctl download "${target}"\` or download the file in Finder, then retry.`,
   };
 }
 
@@ -535,12 +647,14 @@ export function createGeminationMcpServer(
         ? shieldToolResult(rawRes)
         : { result: rawRes, masked: [] as string[] };
       const uniqueMasked = shielded.masked.length > 0 ? [...new Set(shielded.masked)] : undefined;
+      const toolError = extractToolErrorMessage(shielded.result);
       ctx.audit.log({
         tool: toolName,
         clientId: ctx.authInfo?.clientId,
         ok: !shielded.result.isError,
         durationMs: Date.now() - started,
         summary: auditSummary,
+        error: toolError,
         maskedSecrets: uniqueMasked,
       });
       return wrapAgentUntrustedToolResult(toolName, shielded.result);
@@ -672,19 +786,23 @@ export function createGeminationMcpServer(
       annotations: readOnlyAnn,
     },
     ({ path, startLine, endLine, maxBytes }) =>
-      runTool("read_file", `read ${path}`, () => {
+      runTool("read_file", `read ${path}`, async () => {
         const target = resolveSafePath(path, ctx.config.roots, ctx.defaultCwd, {
           readonlyRoots: ctx.config.readonlyRoots,
           configDir: ctx.configDir,
         });
-        const st = statSync(target);
+        const st = await fsPromises.stat(target);
         if (!st.isFile()) {
           return errorResult(`Not a regular file: ${target}`);
         }
         if (st.size > MAX_EDITABLE_FILE_BYTES) {
           return errorResult(`File too large (${st.size} bytes; max ${MAX_EDITABLE_FILE_BYTES}): ${target}`);
         }
-        const raw = readFileSync(target);
+        const readRes = await readFileWithIcloudFallback(target);
+        if (!readRes.ok) {
+          return errorResult(readRes.error);
+        }
+        const raw = readRes.data;
         const sample = raw.subarray(0, Math.min(raw.byteLength, 8192));
         if (sample.includes(0)) {
           return errorResult(`Binary file detected (${st.size} bytes): ${target}`);
