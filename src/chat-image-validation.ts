@@ -19,6 +19,13 @@ export interface ExtractedChatImage {
   readonly height: number;
   readonly srcHost: string;
   readonly base64?: string;
+  readonly skipReason?: string;
+}
+
+export interface SkippedChatImage {
+  readonly index: number;
+  readonly alt: string;
+  readonly reason: string;
 }
 
 export interface ChatImageExtractorOptions {
@@ -38,6 +45,7 @@ export type ChatImageExtractor = (options: ChatImageExtractorOptions) => Promise
   readonly transport: "aside" | "cdp";
   readonly resolvedUrl: string;
   readonly images: readonly ExtractedChatImage[];
+  readonly skipped?: readonly SkippedChatImage[];
 }>;
 
 export function isValidAsideProfileId(profile: string): boolean {
