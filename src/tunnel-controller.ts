@@ -42,6 +42,7 @@ export interface TunnelWatchdogOptions {
   probeTimeoutMs?: number;
   consecutiveFailureLimit?: number;
   restartCooldownMs?: number;
+  degradedLogIntervalMs?: number;
 }
 
 export interface TunnelControllerDeps {
@@ -49,12 +50,25 @@ export interface TunnelControllerDeps {
   probePublicEndpoint?: typeof probePublicEndpoint;
   inspectTailscaleFunnelRoute?: typeof inspectTailscaleFunnelRouteAsync;
   checkLocalHealthy?: (localBaseUrl: string) => Promise<boolean>;
+  now?: () => number;
+  logError?: (message: string) => void;
 }
 
 const DEFAULT_PROBE_INTERVAL_MS = 30_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 6_000;
 const DEFAULT_CONSECUTIVE_FAILURE_LIMIT = 3;
 const DEFAULT_RESTART_COOLDOWN_MS = 120_000;
+const DEFAULT_DEGRADED_LOG_INTERVAL_MS = 10 * 60 * 1000;
+
+function getDegradedSignature(result: PublicProbeResult): string {
+  const failingIps = result.targets
+    ?.filter((entry) => !entry.ok)
+    .map((entry) => entry.ip);
+  if (failingIps && failingIps.length > 0) {
+    return `ips:${[...new Set(failingIps)].sort().join(",")}`;
+  }
+  return `detail:${result.detail}`;
+}
 
 async function defaultCheckLocalHealthy(localBaseUrl: string): Promise<boolean> {
   const controller = new AbortController();
@@ -85,10 +99,16 @@ export class TunnelController {
   private probeInFlight = false;
   private consecutiveProbeFailures = 0;
   private lastRestartAt = 0;
+  private degradedLogState: {
+    signature: string;
+    lastLoggedAt: number;
+  } | null = null;
   private readonly startTailscale: typeof startTailscaleFunnel;
   private readonly probeEndpoint: typeof probePublicEndpoint;
   private readonly inspectFunnelRoute: typeof inspectTailscaleFunnelRouteAsync;
   private readonly checkLocalHealthy: (localBaseUrl: string) => Promise<boolean>;
+  private readonly now: () => number;
+  private readonly logError: (message: string) => void;
 
   constructor(
     private readonly options: {
@@ -110,6 +130,8 @@ export class TunnelController {
     this.probeEndpoint = options.deps?.probePublicEndpoint ?? probePublicEndpoint;
     this.inspectFunnelRoute = options.deps?.inspectTailscaleFunnelRoute ?? inspectTailscaleFunnelRouteAsync;
     this.checkLocalHealthy = options.deps?.checkLocalHealthy ?? defaultCheckLocalHealthy;
+    this.now = options.deps?.now ?? Date.now;
+    this.logError = options.deps?.logError ?? ((message: string) => console.error(message));
   }
 
   private clearWatchdogTimer(): void {
@@ -118,6 +140,7 @@ export class TunnelController {
       this.probeTimer = null;
     }
     this.probeInFlight = false;
+    this.degradedLogState = null;
   }
 
   private startTailscaleWatchdog(
@@ -131,20 +154,25 @@ export class TunnelController {
     const timeoutMs = Math.max(200, this.options.watchdog.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS);
     const failureLimit = Math.max(1, this.options.watchdog.consecutiveFailureLimit ?? DEFAULT_CONSECUTIVE_FAILURE_LIMIT);
     const cooldownMs = Math.max(0, this.options.watchdog.restartCooldownMs ?? DEFAULT_RESTART_COOLDOWN_MS);
+    const degradedLogIntervalMs = Math.max(
+      0,
+      this.options.watchdog.degradedLogIntervalMs ?? DEFAULT_DEGRADED_LOG_INTERVAL_MS,
+    );
     const localPort = this.options.serverHandle.port;
 
     const triggerRestart = (reason: string): void => {
       if (myEpoch !== this.epoch) return;
-      const elapsed = Date.now() - this.lastRestartAt;
+      const nowMs = this.now();
+      const elapsed = nowMs - this.lastRestartAt;
       if (this.lastRestartAt > 0 && elapsed < cooldownMs) {
-        console.error(
-          `[${new Date().toISOString()}] [tunnel-watchdog] 재시작 쿨다운 중 (${Math.ceil((cooldownMs - elapsed) / 1000)}초 남음)`,
+        this.logError(
+          `[${new Date(nowMs).toISOString()}] [tunnel-watchdog] 재시작 쿨다운 중 (${Math.ceil((cooldownMs - elapsed) / 1000)}초 남음)`,
         );
         return;
       }
-      console.error(`[${new Date().toISOString()}] [tunnel-watchdog] Tailscale Funnel 재시작: ${reason}`);
+      this.logError(`[${new Date(nowMs).toISOString()}] [tunnel-watchdog] Tailscale Funnel 재시작: ${reason}`);
       this.consecutiveProbeFailures = 0;
-      this.lastRestartAt = Date.now();
+      this.lastRestartAt = nowMs;
       // End only the current session. The handle reopens it and keeps retrying,
       // so a reopen that fails cannot leave the tunnel without recovery.
       void handle.restart();
@@ -174,24 +202,40 @@ export class TunnelController {
         });
         if (myEpoch !== this.epoch) return;
         if (result.ok) {
+          const nowMs = this.now();
           if (result.degraded) {
-            console.error(`[${new Date().toISOString()}] [tunnel-watchdog] 부분 저하 감지: ${result.detail}`);
+            const signature = getDegradedSignature(result);
+            const prev = this.degradedLogState;
+            const shouldLog =
+              prev === null
+              || prev.signature !== signature
+              || nowMs - prev.lastLoggedAt >= degradedLogIntervalMs;
+            if (shouldLog) {
+              this.logError(`[${new Date(nowMs).toISOString()}] [tunnel-watchdog] 부분 저하 감지: ${result.detail}`);
+              this.degradedLogState = {
+                signature,
+                lastLoggedAt: nowMs,
+              };
+            }
+          } else if (this.degradedLogState !== null) {
+            this.logError(`[${new Date(nowMs).toISOString()}] [tunnel-watchdog] 부분 저하 복구됨: ${result.detail}`);
+            this.degradedLogState = null;
           }
           this.consecutiveProbeFailures = 0;
           this.publish({ ...this.snapshot, probeStatus: result });
           return;
         }
         this.consecutiveProbeFailures += 1;
-        console.error(
-          `[${new Date().toISOString()}] [tunnel-watchdog] 프로브 실패 ${this.consecutiveProbeFailures}/${failureLimit}: ${result.detail}`,
+        this.logError(
+          `[${new Date(this.now()).toISOString()}] [tunnel-watchdog] 프로브 실패 ${this.consecutiveProbeFailures}/${failureLimit}: ${result.detail}`,
         );
         this.publish({ ...this.snapshot, probeStatus: result });
         if (this.consecutiveProbeFailures < failureLimit) return;
         const localOk = await this.checkLocalHealthy(this.options.serverHandle.localBaseUrl);
         if (myEpoch !== this.epoch) return;
         if (!localOk) {
-          console.error(
-            `[${new Date().toISOString()}] [tunnel-watchdog] 로컬 서버(/healthz)도 비정상이라 터널 재시작을 건너뜁니다.`,
+          this.logError(
+            `[${new Date(this.now()).toISOString()}] [tunnel-watchdog] 로컬 서버(/healthz)도 비정상이라 터널 재시작을 건너뜁니다.`,
           );
           return;
         }
@@ -200,7 +244,7 @@ export class TunnelController {
         .catch((err) => {
           if (myEpoch !== this.epoch) return;
           const msg = err instanceof Error ? err.message : String(err);
-          console.error(`[${new Date().toISOString()}] [tunnel-watchdog] 프로브 예외: ${msg}`);
+          this.logError(`[${new Date(this.now()).toISOString()}] [tunnel-watchdog] 프로브 예외: ${msg}`);
         })
         .finally(() => {
           if (myEpoch === this.epoch) this.probeInFlight = false;

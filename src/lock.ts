@@ -1,8 +1,16 @@
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, ensureDirSecure } from "./config.ts";
 
 export const LOCK_FILENAME = "gemination.lock";
+export const STALE_LOCK_TMP_MIN_AGE_MS = 60_000;
+const LOCK_TMP_FILE_RE = /^gemination\.lock\.tmp-(\d+)-.+$/;
+
+export interface SweepStaleLockTempFilesOptions {
+  minAgeMs?: number;
+  now?: () => number;
+  isPidAlive?: (pid: number) => boolean;
+}
 
 export interface InstanceLockRecord {
   pid: number;
@@ -62,6 +70,43 @@ function writeLockReplace(lockPath: string, record: InstanceLockRecord): void {
   atomicWriteFile(lockPath, `${JSON.stringify(record, null, 2)}\n`, 0o600);
 }
 
+export function sweepStaleLockTempFiles(
+  configDir: string,
+  options: SweepStaleLockTempFilesOptions = {},
+): string[] {
+  const minAgeMs = Math.max(0, options.minAgeMs ?? STALE_LOCK_TMP_MIN_AGE_MS);
+  const nowMs = (options.now ?? Date.now)();
+  const checkPidAlive = options.isPidAlive ?? isPidAlive;
+
+  let entries: string[];
+  try {
+    entries = readdirSync(configDir);
+  } catch {
+    return [];
+  }
+
+  const removed: string[] = [];
+  for (const name of entries) {
+    const match = LOCK_TMP_FILE_RE.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (checkPidAlive(pid)) continue;
+
+    const fullPath = join(configDir, name);
+    try {
+      const st = lstatSync(fullPath);
+      if (!st.isFile()) continue;
+      if (nowMs - st.mtimeMs < minAgeMs) continue;
+      rmSync(fullPath, { force: true });
+      removed.push(name);
+    } catch {
+      // Ignore concurrent removals or permission errors during startup hygiene.
+    }
+  }
+  return removed;
+}
+
 export function acquireInstanceLock(
   configDir: string,
   initial: Omit<InstanceLockRecord, "pid" | "instanceId" | "startedAt"> & { instanceId?: string },
@@ -114,6 +159,8 @@ export function acquireInstanceLock(
       throw retryErr;
     }
   }
+
+  sweepStaleLockTempFiles(configDir);
 
   let released = false;
 
