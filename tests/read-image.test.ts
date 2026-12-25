@@ -130,7 +130,7 @@ describe("read_image MCP tool", () => {
     }
   });
 
-  test("rejects paths outside allowed workspace roots", async () => {
+  test("rejects paths outside allowed workspace roots including /tmp", async () => {
     const { client, close } = await connectTestClient();
     try {
       const res = await client.callTool({
@@ -138,6 +138,12 @@ describe("read_image MCP tool", () => {
         arguments: { path: "../outside.png" },
       });
       expect(res.isError).toBe(true);
+
+      const tmpRes = await client.callTool({
+        name: "read_image",
+        arguments: { path: "/tmp/test.png" },
+      });
+      expect(tmpRes.isError).toBe(true);
     } finally {
       await close();
     }
